@@ -1,0 +1,197 @@
+"""High-level codegen entrypoints (single-module bundle or split package modules)."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import Any
+
+from tapeout.codegen.nodes_gen import generate_nodes_code, render_node_block
+from tapeout.codegen.params_gen import (
+    collect_param_structs,
+    generate_params_code,
+    render_param_struct,
+)
+from tapeout.codegen.registry import (
+    RegistrySpec,
+    load_registry,
+    require_module_path,
+    resolve_node_ports,
+)
+from tapeout.codegen.types_gen import generate_types_code, render_type_class
+
+
+def generate_bundle(source: RegistrySpec | dict[str, Any] | str | Path) -> str:
+    """Generate a single self-contained Python module with types, param structs, and nodes."""
+    registry = source if isinstance(source, RegistrySpec) else load_registry(source)
+
+    known_types = {t.name for t in registry.types}
+    type_py_names = {t.name: t.python_name for t in registry.types}
+    param_structs = collect_param_structs(registry)
+    resolved = [(node, resolve_node_ports(node, known_types)) for node in registry.nodes]
+
+    has_types = bool(registry.types)
+    has_nodes = bool(resolved)
+    has_param_fields = any(bool(s.fields) for s in param_structs)
+    needs_data_of = any(bool(ports.scalar_inputs) for _, ports in resolved)
+
+    header: list[str] = [
+        '"""Generated Tapeout types, params, and node factories — DO NOT EDIT."""',
+        "",
+        "from __future__ import annotations",
+    ]
+
+    stdlib_imports: list[str] = []
+    if param_structs:
+        stdlib_imports.append("from dataclasses import dataclass as _to_dataclass")
+    if has_types:
+        stdlib_imports.append("from typing import Generic as _to_Generic")
+    if stdlib_imports:
+        header.append("")
+        header.extend(stdlib_imports)
+
+    if has_types:
+        header.extend(["", "from typing_extensions import TypeVar as _to_TypeVar"])
+
+    local_imports: list[str] = []
+    if has_types or has_nodes:
+        local_imports.append("import tapeout as _to")
+    if has_nodes or has_param_fields:
+        local_imports.append("import tapeout.codegen.runtime as _to_rt")
+    if needs_data_of:
+        local_imports.append("from tapeout.ir.refs import data_of as _to_data_of")
+    if has_types:
+        local_imports.append("from tapeout.ir.tags import Tags as _to_Tags")
+    if local_imports:
+        header.append("")
+        header.extend(local_imports)
+
+    preamble = [f'REGISTRY_HASH = "{registry.fingerprint}"']
+    if has_types:
+        preamble.append(
+            '_to_L = _to_TypeVar("_to_L", covariant=True, bound=_to.Value, default=_to.Value)'
+        )
+
+    body_blocks = ["\n".join(preamble)]
+    all_exports: list[str] = ["REGISTRY_HASH"]
+
+    for spec in registry.types:
+        body_blocks.append(render_type_class(spec, type_py_names))
+        all_exports.append(spec.python_name)
+
+    for pspec in param_structs:
+        body_blocks.append(render_param_struct(pspec))
+        all_exports.append(pspec.python_struct_name)
+
+    for node, ports in resolved:
+        code, exports = render_node_block(node, ports, type_py_names)
+        body_blocks.append(code)
+        all_exports.extend(exports)
+
+    body_blocks.append(
+        "\n".join(["__all__ = [", *(f'    "{name}",' for name in sorted(all_exports)), "]"])
+    )
+    return "\n".join(header) + "\n\n" + "\n\n\n".join(body_blocks) + "\n"
+
+
+def generate_split_init_code(registry: RegistrySpec) -> str:
+    """Generate ``__init__.py`` re-exporting symbols from split types/params/nodes modules."""
+    known_types = {t.name for t in registry.types}
+    type_names = sorted(t.python_name for t in registry.types)
+    param_names = sorted(s.python_struct_name for s in collect_param_structs(registry))
+
+    node_names: list[str] = []
+    for node in registry.nodes:
+        node_names.append(node.name)
+        ports = resolve_node_ports(node, known_types)
+        if len(ports.outputs) > 1:
+            node_names.append(f"{node.name}Outputs")
+    node_names.sort()
+
+    header = [
+        '"""Generated Tapeout package exports — DO NOT EDIT."""',
+        "",
+        "from __future__ import annotations",
+    ]
+    rel_imports: list[str] = []
+    if node_names:
+        rel_imports.extend(["from .nodes import (", *(f"    {n}," for n in node_names), ")"])
+    if param_names:
+        rel_imports.extend(["from .params import (", *(f"    {n}," for n in param_names), ")"])
+    if type_names:
+        rel_imports.extend(["from .types import (", *(f"    {n}," for n in type_names), ")"])
+    if rel_imports:
+        header.append("")
+        header.extend(rel_imports)
+
+    all_exports = sorted(["REGISTRY_HASH", *type_names, *param_names, *node_names])
+    body = [
+        f'REGISTRY_HASH = "{registry.fingerprint}"',
+        "\n".join(["__all__ = [", *(f'    "{n}",' for n in all_exports), "]"]),
+    ]
+    return "\n".join(header) + "\n\n" + "\n\n\n".join(body) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m tapeout.codegen",
+        description=(
+            "Generate typed Python value types, param structs, and nodes from registry JSON."
+        ),
+    )
+    parser.add_argument(
+        "input",
+        nargs="?",
+        default="-",
+        help="Path to registry JSON file (default: '-' for stdin).",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Output Python file path for single-module bundle (default: stdout).",
+    )
+    parser.add_argument(
+        "--split-dir",
+        type=Path,
+        default=None,
+        help="Write split __init__.py, types.py, params.py, and nodes.py into this directory.",
+    )
+    parser.add_argument(
+        "--package",
+        default=None,
+        help="Package prefix for split-mode imports (e.g. 'my_lib'; default: relative imports).",
+    )
+    args = parser.parse_args(argv)
+
+    if args.output is not None and args.split_dir is not None:
+        parser.error("cannot combine --output and --split-dir")
+    if args.package is not None:
+        require_module_path(args.package, context="--package")
+
+    raw = sys.stdin.read() if args.input == "-" else Path(args.input).read_text(encoding="utf-8")
+    registry = load_registry(raw)
+
+    if args.split_dir is not None:
+        out_dir: Path = args.split_dir
+        out_dir.mkdir(parents=True, exist_ok=True)
+        types_mod = f"{args.package}.types" if args.package else ".types"
+        params_mod = f"{args.package}.params" if args.package else ".params"
+        (out_dir / "__init__.py").write_text(generate_split_init_code(registry), encoding="utf-8")
+        (out_dir / "types.py").write_text(generate_types_code(registry), encoding="utf-8")
+        (out_dir / "params.py").write_text(generate_params_code(registry), encoding="utf-8")
+        (out_dir / "nodes.py").write_text(
+            generate_nodes_code(registry, types_module=types_mod, params_module=params_mod),
+            encoding="utf-8",
+        )
+        return 0
+
+    code = generate_bundle(registry)
+    if args.output is None or args.output == "-":
+        sys.stdout.write(code)
+    else:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(code, encoding="utf-8")
+    return 0

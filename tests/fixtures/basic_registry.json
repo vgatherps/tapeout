@@ -1,0 +1,265 @@
+{
+  "schema_version": 2,
+  "types": [
+    {
+      "name": "F64",
+      "cpp_type": "double",
+      "kind": "builtin"
+    },
+    {
+      "name": "Unit",
+      "cpp_type": "tapeout::Unit",
+      "kind": "builtin"
+    }
+  ],
+  "nodes": [
+    {
+      "name": "Add",
+      "cpp_type": "tapeout_test::Add",
+      "has_state": false,
+      "methods": [
+        {
+          "kind": "compute",
+          "name": "compute",
+          "static": true,
+          "ports": [
+            {
+              "name": "a",
+              "access": "read",
+              "kind": "scalar",
+              "type": "F64"
+            },
+            {
+              "name": "b",
+              "access": "read",
+              "kind": "scalar",
+              "type": "F64"
+            },
+            {
+              "name": "output",
+              "access": "write",
+              "kind": "scalar",
+              "type": "F64"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Constant",
+      "cpp_type": "tapeout_test::Constant",
+      "has_state": false,
+      "params": {
+        "cpp_type": "tapeout_test::ConstantInit",
+        "type": "struct",
+        "fields": [
+          {
+            "name": "value",
+            "type": "f64"
+          }
+        ]
+      },
+      "methods": [
+        {
+          "kind": "init",
+          "name": "init",
+          "static": true,
+          "ports": [
+            {
+              "name": "init_data",
+              "access": "read",
+              "kind": "param",
+              "type": "struct"
+            },
+            {
+              "name": "output",
+              "access": "write",
+              "kind": "scalar",
+              "type": "F64"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Counter",
+      "cpp_type": "tapeout_test::Counter",
+      "has_state": true,
+      "params": {
+        "cpp_type": "double",
+        "type": "f64"
+      },
+      "methods": [
+        {
+          "kind": "init",
+          "name": "init",
+          "static": true,
+          "ports": [
+            {
+              "name": "initial",
+              "access": "read",
+              "kind": "param",
+              "type": "f64"
+            },
+            {
+              "name": "value",
+              "access": "write",
+              "kind": "scalar",
+              "type": "F64"
+            }
+          ]
+        },
+        {
+          "kind": "event",
+          "name": "on_increment",
+          "static": false,
+          "event_port": "trigger",
+          "ports": [
+            {
+              "name": "trigger",
+              "access": "read",
+              "kind": "event_payload",
+              "type": "Unit"
+            },
+            {
+              "name": "value",
+              "access": "write",
+              "kind": "scalar",
+              "type": "F64"
+            }
+          ]
+        },
+        {
+          "kind": "event",
+          "name": "on_reset",
+          "static": false,
+          "event_port": "new_value",
+          "ports": [
+            {
+              "name": "new_value",
+              "access": "read",
+              "kind": "event_payload",
+              "type": "F64"
+            },
+            {
+              "name": "value",
+              "access": "write",
+              "kind": "scalar",
+              "type": "F64"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "EventLogger",
+      "cpp_type": "tapeout_test::EventLogger",
+      "has_state": true,
+      "methods": [
+        {
+          "kind": "init",
+          "name": "init",
+          "static": true,
+          "ports": [
+            {
+              "name": "last",
+              "access": "write",
+              "kind": "scalar",
+              "type": "F64"
+            }
+          ]
+        },
+        {
+          "kind": "event",
+          "name": "on_log",
+          "static": false,
+          "event_port": "log",
+          "ports": [
+            {
+              "name": "log",
+              "access": "read",
+              "kind": "event_payload",
+              "type": "F64"
+            },
+            {
+              "name": "last",
+              "access": "write",
+              "kind": "scalar",
+              "type": "F64"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Interleaved",
+      "cpp_type": "tapeout_test::Interleaved",
+      "has_state": false,
+      "methods": [
+        {
+          "kind": "compute",
+          "name": "compute",
+          "static": true,
+          "ports": [
+            {
+              "name": "negated",
+              "access": "write",
+              "kind": "scalar",
+              "type": "F64"
+            },
+            {
+              "name": "input",
+              "access": "read",
+              "kind": "scalar",
+              "type": "F64"
+            },
+            {
+              "name": "doubled",
+              "access": "write",
+              "kind": "scalar",
+              "type": "F64"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "ThresholdAlert",
+      "cpp_type": "tapeout_test::ThresholdAlert",
+      "has_state": false,
+      "methods": [
+        {
+          "kind": "compute",
+          "name": "compute",
+          "static": true,
+          "ports": [
+            {
+              "name": "threshold",
+              "access": "read",
+              "kind": "scalar",
+              "type": "F64"
+            },
+            {
+              "name": "value",
+              "access": "read",
+              "kind": "scalar",
+              "type": "F64"
+            },
+            {
+              "name": "output",
+              "access": "write",
+              "kind": "scalar",
+              "type": "F64"
+            },
+            {
+              "name": "alert",
+              "access": "write",
+              "kind": "event",
+              "type": "F64"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
