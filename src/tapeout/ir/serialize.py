@@ -1,10 +1,14 @@
-"""Deterministic graph.json v2 serialization (strict JSON, no raw NaN/Inf)."""
+"""Deterministic graph.json v2 serialization (strict RFC-8259 JSON, no raw NaN/Inf)."""
 
 from __future__ import annotations
 
+import json
+import math
 from typing import Any
 
-from tapeout.ir.graph import Graph, _encode_wire_value
+import numpy as np
+
+from tapeout.ir.graph import Graph
 from tapeout.ir.nodes import (
     DimIndex,
     DimRange,
@@ -21,6 +25,47 @@ from tapeout.ir.nodes import (
     TensorTranspose,
 )
 from tapeout.ir.refs import EventRef, ExternalRef, Link, OutputRef
+
+
+def _encode_wire_value(value: Any) -> Any:
+    """Convert floats/NumPy scalars/arrays into strict JSON-safe values (no raw NaN/Inf)."""
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        f = float(value)
+        if math.isnan(f):
+            return "NaN"
+        if math.isinf(f):
+            return "Infinity" if f > 0 else "-Infinity"
+        return f
+    if isinstance(value, np.ndarray):
+        arr = np.asfortranarray(value)
+        return {
+            "shape": [int(d) for d in arr.shape],
+            "data": [_encode_wire_value(x) for x in arr.ravel(order="F")],
+        }
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError(f"JSON object keys must be str, got {type(k).__name__}: {k!r}")
+            out[k] = _encode_wire_value(v)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_encode_wire_value(v) for v in value]
+    return value
+
+
+def encode_wire_json(value: Any) -> str:
+    """Encode a parameter structure into a canonical, strict RFC-8259 JSON string."""
+    return json.dumps(
+        _encode_wire_value(value),
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
 
 
 def _ser_endpoint(ref: OutputRef | ExternalRef) -> dict[str, Any]:
@@ -62,24 +107,24 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
         payload: dict[str, Any] = {
             "kind": "NodeCall",
             "definition": node.definition,
-            "inputs": {k: _ser_link(v) for k, v in sorted(node.inputs)},
-            "tensor_inputs": {k: _ser_tensor_spec(v) for k, v in sorted(node.tensor_inputs)},
+            "inputs": {k: _ser_link(v) for k, v in node.inputs},
+            "tensor_inputs": {k: _ser_tensor_spec(v) for k, v in node.tensor_inputs},
             "aggregate_inputs": {
-                k: [_ser_link(item) for item in vs] for k, vs in sorted(node.aggregate_inputs)
+                k: [_ser_link(item) for item in vs] for k, vs in node.aggregate_inputs
             },
             "aggregate_tensor_inputs": {
                 k: [_ser_tensor_spec(item) for item in vs]
-                for k, vs in sorted(node.aggregate_tensor_inputs)
+                for k, vs in node.aggregate_tensor_inputs
             },
-            "events": {k: _ser_link(v) for k, v in sorted(node.events)},
+            "events": {k: _ser_link(v) for k, v in node.events},
             "tensor_events": {
-                k: _ser_event_tensor_spec(v) for k, v in sorted(node.tensor_events)
+                k: _ser_event_tensor_spec(v) for k, v in node.tensor_events
             },
         }
         if node.nttp_args:
-            payload["nttp_args"] = {k: _encode_wire_value(v) for k, v in sorted(node.nttp_args)}
+            payload["nttp_args"] = {k: _encode_wire_value(v) for k, v in node.nttp_args}
         if node.params_json is not None:
-            payload["params_json"] = _encode_wire_value(node.params_json)
+            payload["params_json"] = json.loads(node.params_json)
         if node.map_variant is not None:
             payload["map_variant"] = node.map_variant
         payload.update(meta)
@@ -150,13 +195,11 @@ def serialize_graph(graph: Graph) -> dict[str, Any]:
     for ext in graph.externals.values():
         entry: dict[str, Any] = {
             "name": ext.name,
-            "kind": ext.kind,
+            "kind": "tensor" if ext.is_tensor else "scalar",
             "type": ext.type_name,
         }
         if ext.shape is not None:
             entry["shape"] = [int(d) for d in ext.shape]
-        if ext.default_json is not None:
-            entry["default_json"] = _encode_wire_value(ext.default_json)
         externals.append(entry)
 
     nodes = []

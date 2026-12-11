@@ -24,7 +24,7 @@ from tapeout.ir.refs import (
     data_node_id,
     data_of,
 )
-from tapeout.ir.serialize import serialize_graph
+from tapeout.ir.serialize import encode_wire_json, serialize_graph
 from tapeout.ir.tags import MutableNodeState, Tags, TagSet
 
 __all__ = [
@@ -54,6 +54,7 @@ __all__ = [
     "active_graph",
     "data_node_id",
     "data_of",
+    "encode_wire_json",
     "resolve_graph",
     "serialize_graph",
 ]
