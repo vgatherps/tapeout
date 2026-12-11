@@ -42,3 +42,16 @@ endforeach()
 
 tapeout_doctest(reflect_test tapeout_reflect)
 tapeout_doctest(name_test tapeout_headers)
+
+tapeout_doctest(port_test tapeout_headers)
+
+tapeout_compile_fail(wrong_storage_type "conversion function from 'const float' to 'tapeout::In<double>' invokes a deleted function")
+tapeout_compile_fail(temporary_storage "conversion function from 'double' to 'tapeout::In<double>' invokes a deleted function")
+tapeout_compile_fail(volatile_storage "no viable conversion from 'volatile double' to 'tapeout::In<double>'")
+tapeout_compile_fail(const_rvalue_storage "conversion function from .*const double.* to 'tapeout::In<double>' invokes a deleted function")
+tapeout_compile_fail(wrong_param_type "no viable conversion from 'const float' to 'const tapeout::Param<double>'")
+tapeout_compile_fail(proxy_event_out "no matching constructor for initialization of 'tapeout::EventOut<double>'")
+tapeout_compile_fail(braced_trigger_event_out "no matching constructor for initialization of 'tapeout::EventOut<double>'")
+tapeout_compile_fail(not_a_value_type "tapeout: a port value type needs a ValueSpec specialization")
+tapeout_compile_fail(unit_in "tapeout: an empty value type carries no data and can only be an event payload")
+tapeout_compile_fail(unit_out "tapeout: an empty value type carries no data and can only be an event payload")

@@ -1,0 +1,373 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include <tapeout/port.hpp>
+
+#include <memory>
+#include <optional>
+#include <string>
+#include <type_traits>
+
+namespace port_fixture {
+
+struct Reading {
+    int count;
+};
+
+struct HiddenAddress {
+    double value;
+    const HiddenAddress* operator&() const { return nullptr; }
+    HiddenAddress* operator&() { return nullptr; }
+};
+
+struct MoveOnly {
+    std::unique_ptr<int> value;
+};
+
+struct ThrowingCopy {
+    std::string text;
+};
+
+struct CopyWithoutMove {
+    double value;
+    explicit CopyWithoutMove(double v) : value(v) {}
+    explicit CopyWithoutMove(const CopyWithoutMove&) = default;
+    CopyWithoutMove(CopyWithoutMove&&) = delete;
+    CopyWithoutMove& operator=(const CopyWithoutMove&) = default;
+};
+
+struct Settings {
+    double gain;
+    std::string label;
+};
+
+struct Flags {
+    bool enabled : 1;
+    bool verbose;
+};
+
+struct AddressHidden {
+    double gain;
+    const AddressHidden* operator&() const { return nullptr; }
+};
+
+}  // namespace port_fixture
+
+template <>
+struct tapeout::ValueSpec<port_fixture::Reading> {
+    static port_fixture::Reading invalid() noexcept { return {-1}; }
+    static void invalidate(port_fixture::Reading& v) noexcept { v = invalid(); }
+    static bool is_valid(const port_fixture::Reading& r) noexcept { return r.count >= 0; }
+};
+
+template <>
+struct tapeout::ValueSpec<port_fixture::HiddenAddress> {
+    static port_fixture::HiddenAddress invalid() noexcept { return {-1.0}; }
+    static void invalidate(port_fixture::HiddenAddress& v) noexcept { v.value = -1.0; }
+    static bool is_valid(const port_fixture::HiddenAddress& v) noexcept { return v.value >= 0.0; }
+};
+
+template <>
+struct tapeout::AlwaysLoadable<port_fixture::HiddenAddress> : std::true_type {};
+
+template <>
+struct tapeout::ValueSpec<port_fixture::MoveOnly> {
+    static port_fixture::MoveOnly invalid() noexcept { return {}; }
+    static void invalidate(port_fixture::MoveOnly& v) noexcept { v.value.reset(); }
+    static bool is_valid(const port_fixture::MoveOnly& v) noexcept { return v.value != nullptr; }
+};
+
+template <>
+struct tapeout::ValueSpec<port_fixture::ThrowingCopy> {
+    static port_fixture::ThrowingCopy invalid() noexcept { return {}; }
+    static void invalidate(port_fixture::ThrowingCopy& v) noexcept { v.text.clear(); }
+    static bool is_valid(const port_fixture::ThrowingCopy& v) noexcept { return !v.text.empty(); }
+};
+
+template <>
+struct tapeout::ValueSpec<port_fixture::CopyWithoutMove> {
+    static port_fixture::CopyWithoutMove invalid() noexcept { return port_fixture::CopyWithoutMove{-1.0}; }
+    static void invalidate(port_fixture::CopyWithoutMove& v) noexcept { v.value = -1.0; }
+    static bool is_valid(const port_fixture::CopyWithoutMove& v) noexcept { return v.value >= 0.0; }
+};
+
+using port_fixture::AddressHidden;
+using port_fixture::CopyWithoutMove;
+using port_fixture::Flags;
+using port_fixture::HiddenAddress;
+using port_fixture::MoveOnly;
+using port_fixture::Reading;
+using port_fixture::ThrowingCopy;
+
+template <class P>
+concept HasGet = requires(const P& p) { p.get(); };
+template <class P>
+concept HasDeref = requires(const P& p) { *p; };
+template <class P>
+concept HasValidCopy = requires(const P& p) { p.valid_copy(); };
+template <class P, class T>
+concept HasSet = requires(P& p, const T& v) { p.set(v); };
+using port_fixture::Settings;
+
+static_assert(!std::is_copy_assignable_v<tapeout::In<double>>);
+static_assert(!std::is_copy_assignable_v<tapeout::Out<double>>);
+static_assert(!std::is_copy_assignable_v<tapeout::EventIn<double>>);
+static_assert(!std::is_copy_assignable_v<tapeout::EventOut<double>>);
+
+TEST_CASE("In and EventIn read the storage they were built from") {
+    double storage = 1.5;
+    const tapeout::In<double> in = storage;
+    const tapeout::EventIn<double> event_in = storage;
+    CHECK(&in.get() == &storage);
+    CHECK(&*in == &storage);
+    CHECK(&event_in.get() == &storage);
+    CHECK(&*event_in == &storage);
+    storage = 2.5;
+    CHECK(*in == 2.5);
+    CHECK(*event_in == 2.5);
+    CHECK(in.is_valid());
+    CHECK(event_in.is_valid());
+}
+
+TEST_CASE("read ports bind const storage and a const reference from another port") {
+    const double storage = 4.0;
+    const tapeout::In<double> in = storage;
+    CHECK(&in.get() == &storage);
+    const tapeout::In<double> from_port = in.get();
+    CHECK(&from_port.get() == &storage);
+    const tapeout::EventIn<double> event_in = in.get();
+    CHECK(&event_in.get() == &storage);
+}
+
+TEST_CASE("Out writes the storage it was built from and invalidate makes it invalid") {
+    double storage = 0.0;
+    tapeout::Out<double> out = storage;
+    const tapeout::In<double> in = storage;
+    const tapeout::EventIn<double> event_in = storage;
+    out.set(3.0);
+    CHECK(storage == 3.0);
+    *out = 4.0;
+    CHECK(storage == 4.0);
+    CHECK(in.is_valid());
+    out.invalidate();
+    CHECK_FALSE(in.is_valid());
+    CHECK_FALSE(event_in.is_valid());
+    out.set(5.0);
+    CHECK(in.is_valid());
+}
+
+TEST_CASE("Out<float> invalidate") {
+    float storage = 1.0f;
+    tapeout::Out<float> out = storage;
+    const tapeout::In<float> in = storage;
+    out.invalidate();
+    CHECK_FALSE(in.is_valid());
+}
+
+TEST_CASE("EventOut: writing the payload does not trigger; trigger() does") {
+    double payload = 0.0;
+    bool fired = false;
+    tapeout::EventOut<double> out{payload, fired};
+    *out = 7.0;
+    CHECK(payload == 7.0);
+    CHECK_FALSE(fired);
+    out.trigger();
+    CHECK(fired);
+    CHECK(payload == 7.0);
+}
+
+TEST_CASE("copies of a port share storage") {
+    double storage = 0.0;
+    tapeout::Out<double> out = storage;
+    tapeout::Out<double> copy = out;
+    copy.set(9.0);
+    CHECK(storage == 9.0);
+    CHECK(&*out == &storage);
+    const tapeout::In<double> in = storage;
+    const tapeout::In<double> in_copy = in;
+    CHECK(&in_copy.get() == &storage);
+
+    bool fired = false;
+    tapeout::EventOut<double> event{storage, fired};
+    auto event_copy = event;
+    const tapeout::EventIn<double> input = storage;
+    const auto input_copy = input;
+    *event_copy = 3.0;
+    event_copy.trigger();
+    CHECK(*input_copy == 3.0);
+    CHECK(fired);
+}
+
+TEST_CASE("Param owns a copy even for types not supported by registration") {
+    int initial = 7;
+    const tapeout::Param<int> steps = initial;
+    initial = 8;
+    CHECK(*steps == 7);
+}
+
+TEST_CASE("Param holds the scalar it was built from") {
+    const double initial = 2.0;
+    const tapeout::Param<double> param = initial;
+    CHECK(*param == 2.0);
+    CHECK(*param.operator->() == 2.0);
+    bool enabled = true;
+    const tapeout::Param<bool> flag = enabled;
+    CHECK(*flag);
+}
+
+TEST_CASE("Param holds the struct it was built from") {
+    const Settings settings{0.5, "x"};
+    const tapeout::Param<Settings> param = settings;
+    CHECK(param->gain == 0.5);
+    CHECK(param->label == "x");
+    CHECK((*param).label == "x");
+}
+
+TEST_CASE("Param outlives the storage it was built from") {
+    const tapeout::Param<Settings> param = [] {
+        const Settings settings{0.75, "scoped"};
+        return tapeout::Param<Settings>(settings);
+    }();
+    CHECK(param->gain == 0.75);
+    CHECK(param->label == "scoped");
+}
+
+TEST_CASE("Param built from a one-bit bit-field keeps the value it was built with") {
+    Flags flags{true, false};
+    const tapeout::Param<bool> param = flags.enabled;
+    flags.enabled = false;
+    CHECK(*param);
+    CHECK_FALSE(flags.enabled);
+}
+
+TEST_CASE("Param works with a param struct that overloads operator&") {
+    const AddressHidden settings{1.25};
+    const tapeout::Param<AddressHidden> param = settings;
+    CHECK(param.operator->() != nullptr);
+    CHECK(param->gain == 1.25);
+}
+
+TEST_CASE("tapeout::Unit travels on event ports") {
+    tapeout::Unit payload{};
+    bool fired = false;
+    tapeout::EventOut<tapeout::Unit> out{payload, fired};
+    out.trigger();
+    CHECK(fired);
+    const tapeout::EventIn<tapeout::Unit> in = payload;
+    CHECK(in.is_valid());
+    CHECK(&in.get() == &payload);
+}
+
+TEST_CASE("read ports of always-loadable values can be dereferenced") {
+    CHECK(requires(const tapeout::In<double>& p) {
+        p.get();
+        *p;
+    });
+    CHECK(requires(const tapeout::EventIn<tapeout::Unit>& p) {
+        p.get();
+        *p;
+    });
+}
+
+TEST_CASE("a value type that is not always loadable is read through valid_ref and valid_copy only") {
+    CHECK_FALSE(HasGet<tapeout::In<Reading>>);
+    CHECK_FALSE(HasDeref<tapeout::In<Reading>>);
+    CHECK_FALSE(HasGet<tapeout::EventIn<Reading>>);
+    CHECK_FALSE(HasDeref<tapeout::EventIn<Reading>>);
+    CHECK(HasGet<tapeout::In<double>>);
+    CHECK(HasDeref<tapeout::EventIn<double>>);
+
+    Reading storage{3};
+    const tapeout::In<Reading> in = storage;
+    const tapeout::EventIn<Reading> event_in = storage;
+    CHECK(in.valid_ref() == &storage);
+    CHECK(event_in.valid_ref() == &storage);
+    REQUIRE(in.valid_copy().has_value());
+    CHECK(in.valid_copy()->count == 3);
+    REQUIRE(event_in.valid_copy().has_value());
+    CHECK(event_in.valid_copy()->count == 3);
+
+    tapeout::Out<Reading> out = storage;
+    out.invalidate();
+    CHECK(in.valid_ref() == nullptr);
+    CHECK(event_in.valid_ref() == nullptr);
+    CHECK_FALSE(in.valid_copy().has_value());
+    CHECK_FALSE(event_in.valid_copy().has_value());
+}
+
+TEST_CASE("AlwaysLoadable lets both read ports inspect invalid storage") {
+    HiddenAddress storage{2.0};
+    const tapeout::In<HiddenAddress> in = storage;
+    const tapeout::EventIn<HiddenAddress> event_in = storage;
+    tapeout::Out<HiddenAddress> out = storage;
+    out.invalidate();
+    CHECK(in.valid_ref() == nullptr);
+    CHECK(event_in.valid_ref() == nullptr);
+    CHECK(in.get().value == -1.0);
+    CHECK((*in).value == -1.0);
+    CHECK(event_in.get().value == -1.0);
+    CHECK((*event_in).value == -1.0);
+}
+
+TEST_CASE("valid_ref and valid_copy on an always-loadable value") {
+    double storage = 2.0;
+    const tapeout::In<double> in = storage;
+    CHECK(in.valid_ref() == &storage);
+    CHECK(in.valid_copy() == std::optional<double>(2.0));
+    storage = tapeout::Value<double>::invalid();
+    CHECK(in.valid_ref() == nullptr);
+    CHECK_FALSE(in.valid_copy().has_value());
+}
+
+TEST_CASE("ports point at the real storage of a value type that overloads operator&") {
+    HiddenAddress storage{1.0};
+    bool fired = false;
+    const tapeout::In<HiddenAddress> in = storage;
+    tapeout::Out<HiddenAddress> out = storage;
+    const tapeout::EventIn<HiddenAddress> event_in = storage;
+    tapeout::EventOut<HiddenAddress> event_out{storage, fired};
+    CHECK(std::addressof(in.get()) == std::addressof(storage));
+    CHECK(in.valid_ref() == std::addressof(storage));
+    CHECK(std::addressof(*out) == std::addressof(storage));
+    CHECK(std::addressof(event_in.get()) == std::addressof(storage));
+    CHECK(std::addressof(*event_out) == std::addressof(storage));
+}
+
+TEST_CASE("valid_copy needs a copyable value type; set needs a copy-assignable one") {
+    CHECK_FALSE(HasValidCopy<tapeout::In<MoveOnly>>);
+    CHECK_FALSE(HasValidCopy<tapeout::EventIn<MoveOnly>>);
+    CHECK_FALSE(HasSet<tapeout::Out<MoveOnly>, MoveOnly>);
+    CHECK(HasValidCopy<tapeout::In<ThrowingCopy>>);
+    CHECK(HasSet<tapeout::Out<ThrowingCopy>, ThrowingCopy>);
+
+    MoveOnly storage{std::make_unique<int>(4)};
+    const tapeout::In<MoveOnly> in = storage;
+    REQUIRE(in.valid_ref() != nullptr);
+    CHECK(*in.valid_ref()->value == 4);
+    tapeout::Out<MoveOnly> out = storage;
+    out.invalidate();
+    CHECK(in.valid_ref() == nullptr);
+}
+
+TEST_CASE("set is noexcept exactly when the value type's copy assignment is") {
+    double number = 0.0;
+    tapeout::Out<double> out_number = number;
+    CHECK(noexcept(out_number.set(1.0)));
+    ThrowingCopy text{"x"};
+    tapeout::Out<ThrowingCopy> out_text = text;
+    CHECK_FALSE(noexcept(out_text.set(text)));
+}
+
+TEST_CASE("valid_copy works for a value type with an explicit copy constructor and a deleted move constructor") {
+    CHECK(HasValidCopy<tapeout::In<CopyWithoutMove>>);
+    CHECK(HasValidCopy<tapeout::EventIn<CopyWithoutMove>>);
+    CopyWithoutMove storage{2.5};
+    const tapeout::In<CopyWithoutMove> in = storage;
+    const tapeout::EventIn<CopyWithoutMove> event_in = storage;
+    const std::optional<CopyWithoutMove> copy = in.valid_copy();
+    REQUIRE(copy.has_value());
+    CHECK(copy->value == 2.5);
+    const std::optional<CopyWithoutMove> event_copy = event_in.valid_copy();
+    REQUIRE(event_copy.has_value());
+    CHECK(event_copy->value == 2.5);
+}
