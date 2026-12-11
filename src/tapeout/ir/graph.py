@@ -23,6 +23,7 @@ from tapeout.ir.refs import EventRef, ExternalRef, Link, OutputRef
 from tapeout.ir.tags import MutableNodeState
 
 _active_graph: Graph | None = None
+_active_graph_depth: int = 0
 
 
 def active_graph() -> Graph | None:
@@ -74,7 +75,7 @@ class Graph:
     """Mutable computation graph IR builder.
 
     Supports both explicit passing and optional ``with Graph() as g:`` ambient context
-    (single active graph at a time — nesting is disallowed).
+    (re-entrant for the same graph; nesting a distinct graph is disallowed).
     """
 
     def __init__(self) -> None:
@@ -89,15 +90,18 @@ class Graph:
         self._namespace_stack: list[str] = []
 
     def __enter__(self) -> Graph:
-        global _active_graph
-        if _active_graph is not None:
-            raise RuntimeError("cannot nest `with Graph() as g:` contexts")
+        global _active_graph, _active_graph_depth
+        if _active_graph is not None and _active_graph is not self:
+            raise RuntimeError("cannot nest a different Graph inside an active `with Graph()`")
         _active_graph = self
+        _active_graph_depth += 1
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        global _active_graph
-        _active_graph = None
+        global _active_graph, _active_graph_depth
+        _active_graph_depth -= 1
+        if _active_graph_depth == 0:
+            _active_graph = None
 
     def _check_ambient(self) -> None:
         if _active_graph is not None and _active_graph is not self:

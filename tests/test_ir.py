@@ -103,9 +103,16 @@ def test_ambient_graph_context_forbids_nesting_and_cross_graph() -> None:
         assert resolve_graph() is g1
         assert resolve_graph(g1) is g1
 
-        # Nesting graphs is disallowed
-        with pytest.raises(RuntimeError, match="cannot nest"), g2:
+        # Re-entrant nesting of the SAME graph is allowed and must not clear on inner exit
+        with g1 as inner:
+            assert inner is g1
+            assert active_graph() is g1
+        assert active_graph() is g1
+
+        # Nesting a DIFFERENT graph is disallowed and must leave g1 active
+        with pytest.raises(RuntimeError, match="different Graph"), g2:
             pass
+        assert active_graph() is g1
 
         # Cross-graph mutation is blocked while g1 is active
         with pytest.raises(ValueError, match="ambient"):
