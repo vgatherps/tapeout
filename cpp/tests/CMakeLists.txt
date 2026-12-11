@@ -111,3 +111,11 @@ tapeout_compile_fail(has_fields_not_value_fields "tapeout: Fields<T> requires a 
 tapeout_compile_fail(union_cpp_name_typo "tapeout: cpp_name must match the type's qualified C\\+\\+ name")
 tapeout_compile_fail(param_pair_alias "tapeout: every field of a param struct is named by an ASCII identifier")
 tapeout_compile_fail(value_field_not_ascii "tapeout: every field of a struct value type is named by an ASCII identifier")
+
+tapeout_doctest(node_behavior_test tapeout_headers)
+
+tapeout_compile_fail(pfr_free "tapeout: nodes/basic.hpp pulls in Boost.PFR")
+
+tapeout_compile_fail(missing_port "too few arguments to function call, expected 3, have 2")
+tapeout_compile_fail(renamed_port "no viable conversion from .*In<.*bb.* to .*In<.*b")
+tapeout_compile_fail(swapped_ports "no viable conversion from .*In<.*value.* to .*In<.*threshold")
