@@ -121,3 +121,54 @@ tapeout_compile_fail(renamed_port "no viable conversion from .*In<.*bb.* to .*In
 tapeout_compile_fail(swapped_ports "no viable conversion from .*In<.*value.* to .*In<.*threshold")
 
 tapeout_doctest(describe_test tapeout_reflect)
+
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+set(TAPEOUT_GOLDEN_REGISTRY ${CMAKE_CURRENT_SOURCE_DIR}/golden/basic_registry.json)
+
+tapeout_doctest(registry_test tapeout_reflect)
+target_sources(registry_test PRIVATE nodes/basic.cpp nodes/structs.cpp)
+target_link_libraries(registry_test PRIVATE tapeout_registry)
+target_compile_definitions(registry_test PRIVATE TAPEOUT_GOLDEN_REGISTRY="${TAPEOUT_GOLDEN_REGISTRY}")
+
+function(tapeout_test_node_library target)
+    add_library(${target} STATIC ${ARGN})
+    target_link_libraries(${target} PUBLIC tapeout_registry)
+    tapeout_test_target(${target})
+endfunction()
+
+tapeout_test_node_library(tapeout_test_nodes nodes/basic.cpp nodes/structs.cpp)
+tapeout_test_node_library(tapeout_test_dup_nodes nodes/duplicate.cpp)
+
+# tapeout_dump_program(<name> [node library]) builds a dump program; tapeout_expect_output(<name> <args>) runs it
+# through expect_program_output.cmake.
+function(tapeout_dump_program name)
+    add_executable(${name})
+    target_link_libraries(${name} PRIVATE tapeout_dump_registry_main)
+    if(ARGN)
+        target_link_libraries(${name} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${ARGN}>")
+    endif()
+    tapeout_test_target(${name})
+endfunction()
+
+function(tapeout_expect_output name)
+    add_test(NAME ${name}
+        COMMAND ${CMAKE_COMMAND} "-DPROGRAM=$<TARGET_FILE:${name}>" ${ARGN}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/expect_program_output.cmake)
+endfunction()
+
+tapeout_dump_program(dump_test_registry tapeout_test_nodes)
+tapeout_expect_output(dump_test_registry -DEXIT=0 "-DSTDOUT_FILE=${TAPEOUT_GOLDEN_REGISTRY}" -DSTDERR_EMPTY=ON)
+
+tapeout_dump_program(dump_dup_registry tapeout_test_dup_nodes)
+tapeout_expect_output(dump_dup_registry -DEXIT=1 -DSTDOUT_EMPTY=ON
+    "-DSTDERR_CONTAINS=dup_first::Pass$<SEMICOLON>dup_second::Pass")
+
+tapeout_dump_program(dump_empty_registry)
+tapeout_expect_output(dump_empty_registry -DEXIT=1 -DSTDOUT_EMPTY=ON
+    "-DSTDERR_CONTAINS=No nodes are registered. A static node library must be linked whole")
+
+add_test(NAME golden_registry_json
+    COMMAND ${Python3_EXECUTABLE} -c
+        "import json, sys; r = json.load(open(sys.argv[1])); assert r['schema_version'] == 2; assert len(r['nodes']) == 10"
+        ${TAPEOUT_GOLDEN_REGISTRY})
