@@ -1,0 +1,173 @@
+"""Tests for core Graph IR, native hashable dedup, ambient context, and strict JSON."""
+
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pytest
+
+from tapeout.ir import (
+    EventRef,
+    ExternalRef,
+    Graph,
+    NodeCall,
+    OutputDecl,
+    OutputRef,
+    TensorGather,
+    TensorIndex,
+    TensorReshape,
+    TensorSpec,
+    active_graph,
+    encode_wire_json,
+    resolve_graph,
+)
+
+
+def test_native_hashable_node_dedup() -> None:
+    g = Graph()
+    g.declare_scalar_external("a", "F64")
+    g.declare_scalar_external("b", "F64")
+    a = ExternalRef("a")
+    b = ExternalRef("b")
+
+    # NodeCall canonicalizes port order on construction, so direct equality & hashing dedup!
+    c1 = NodeCall(
+        definition="Add",
+        inputs=(("a", a), ("b", b)),
+        nttp_args=(("Buckets", 16),),
+        params_json=encode_wire_json({"x": 1, "y": "ok"}),
+    )
+    c2 = NodeCall(
+        definition="Add",
+        inputs=(("b", b), ("a", a)),
+        nttp_args=(("Buckets", 16),),
+        params_json=encode_wire_json({"y": "ok", "x": 1}),
+    )
+    c3 = NodeCall(
+        definition="Add",
+        inputs=(("a", a), ("b", b)),
+        nttp_args=(("Buckets", 32),),
+        params_json=encode_wire_json({"x": 1, "y": "ok"}),
+    )
+    assert c1 == c2 and hash(c1) == hash(c2)
+    assert g.add_node(c1) == g.add_node(c2)
+    assert g.add_node(c1) != g.add_node(c3)
+
+    # Non-string dict keys are rejected by encode_wire_json
+    with pytest.raises(TypeError, match="keys must be str"):
+        encode_wire_json({2: "int_key"})
+
+
+def test_external_ref_and_node_invariant_validation() -> None:
+    g = Graph()
+    with pytest.raises(ValueError, match="non-empty"):
+        g.declare_scalar_external("", "F64")
+    with pytest.raises(ValueError, match=">= 1"):
+        g.declare_tensor_external("v", "F64", (0,))
+
+    d1 = g.declare_tensor_external("v", "F32", (2,))
+    d2 = g.declare_tensor_external("v", "F32", (2,))
+    assert d1 is d2
+    with pytest.raises(ValueError, match="already declared"):
+        g.declare_scalar_external("v", "F32")
+    with pytest.raises(ValueError, match="already declared"):
+        g.declare_tensor_external("v", "F32", (3,))
+
+    with pytest.raises(ValueError, match="undeclared external"):
+        g.add_node(NodeCall(definition="Add", inputs=(("a", ExternalRef("missing")),)))
+    with pytest.raises(ValueError, match="unknown node_id"):
+        g.add_node(NodeCall(definition="Add", inputs=(("a", OutputRef(99, "out")),)))
+
+    # Built-in tensor node invariants checked on node construction
+    ext = ExternalRef("v")
+    spec = TensorSpec(ext, (2,))
+    with pytest.raises(ValueError, match="requires 4 sources"):
+        TensorGather(sources=(ext, ext), shape=(2, 2), element_type="F32")
+    with pytest.raises(ValueError, match="cannot reshape"):
+        TensorReshape(source=spec, shape=(3,), element_type="F32")
+    with pytest.raises(IndexError, match="out of bounds"):
+        TensorIndex(source=spec, indices=(2,), element_type="F32")
+
+
+def test_ambient_graph_context_forbids_nesting_and_cross_graph() -> None:
+    assert active_graph() is None
+    with pytest.raises(RuntimeError, match="no active"):
+        resolve_graph()
+
+    g1 = Graph()
+    g2 = Graph()
+    with g1 as active:
+        assert active is g1
+        assert active_graph() is g1
+        assert resolve_graph() is g1
+        assert resolve_graph(g1) is g1
+
+        # Re-entrant nesting of the SAME graph is allowed and must not clear on inner exit
+        with g1 as inner:
+            assert inner is g1
+            assert active_graph() is g1
+        assert active_graph() is g1
+
+        # Nesting a DIFFERENT graph is disallowed and must leave g1 active
+        with pytest.raises(RuntimeError, match="different Graph"), g2:
+            pass
+        assert active_graph() is g1
+
+        # Cross-graph mutation is blocked while g1 is active
+        with pytest.raises(ValueError, match="ambient"):
+            g2.declare_scalar_external("x", "F64")
+        with pytest.raises(ValueError, match="ambient"):
+            resolve_graph(g2)
+
+        # Hierarchical namespaces reject '/' inside a segment
+        with g1.namespace("sig_q"), g1.namespace("market_a"):
+            assert g1.current_namespace_tags() == frozenset({"sig_q", "sig_q/market_a"})
+        with pytest.raises(ValueError, match="'/'"), g1.namespace("bad/name"):
+            pass
+
+        before = g1.snapshot_node_ids()
+        g1.declare_scalar_external("x", "F64")
+        nid = g1.add_node(NodeCall(definition="Id", inputs=(("x", ExternalRef("x")),)))
+        assert g1.snapshot_node_ids() - before == frozenset({nid})
+
+    assert active_graph() is None
+
+
+def test_trigger_group_outputs_and_strict_json() -> None:
+    g = Graph()
+    g.declare_scalar_external("x", "F64")
+    ext = ExternalRef("x")
+
+    with pytest.raises(ValueError, match="duplicate"):
+        g.declare_trigger_group("dup", ["x", "x"])
+    with pytest.raises(ValueError, match="unknown external"):
+        g.declare_trigger_group("bad", ["missing"])
+    g.declare_trigger_group("fast", ["x"])
+    assert g.trigger_groups == {"fast": ("x",)}
+
+    nid = g.add_node(
+        NodeCall(
+            definition="Scale",
+            events=(("on_x", EventRef(ext, ext)),),
+            params_json=encode_wire_json(
+                {"scale": float("inf"), "bias": float("nan"), "w": np.array([[1.0, 2.0]])}
+            ),
+        )
+    )
+    out_ref = OutputRef(nid, "out")
+    decl = g.add_output_ref("out", out_ref, type_name="F64")
+    assert decl == OutputDecl(name="out", ref=out_ref, type_name="F64", shape=None)
+    assert g.output_name_for_ref(out_ref) == "out"
+
+    parsed = json.loads(g.to_json())
+    assert parsed["schema_version"] == 2
+    assert parsed["externals"] == [{"name": "x", "kind": "scalar", "type": "F64"}]
+    assert parsed["nodes"][0]["params_json"] == {
+        "bias": "NaN",
+        "scale": "Infinity",
+        "w": {"shape": [1, 2], "data": [1.0, 2.0]},
+    }
+    assert parsed["outputs"] == [
+        {"name": "out", "ref": {"node": 0, "port": "out"}, "type": "F64"}
+    ]

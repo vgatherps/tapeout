@@ -1,0 +1,220 @@
+"""Immutable, natively hashable Graph IR node definitions."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any
+
+from tapeout.ir.refs import EventRef, Link
+
+
+def _validate_positive_shape(shape: tuple[int, ...], *, context: str) -> None:
+    if len(shape) not in (1, 2):
+        raise ValueError(f"{context} supports rank 1 or 2, got shape {shape}")
+    for d in shape:
+        if isinstance(d, bool) or not isinstance(d, int):
+            raise TypeError(f"{context} dimensions must be ints (not bool), got {type(d).__name__}")
+        if d < 1:
+            raise ValueError(f"{context} dimensions must be >= 1, got {shape}")
+
+
+@dataclass(frozen=True)
+class TensorSpec:
+    """A tensor edge reference paired with its concrete static shape."""
+
+    ref: Link
+    shape: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class EventTensorSpec:
+    """A triggered tensor edge reference paired with its concrete static shape."""
+
+    ref: EventRef
+    shape: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class DimIndex:
+    """Selects a single index along an axis (removes that axis)."""
+
+    index: int
+
+
+@dataclass(frozen=True)
+class DimRange:
+    """Selects a half-open slice [start, stop) with positive step along an axis."""
+
+    start: int
+    stop: int
+    step: int = 1
+
+    @property
+    def length(self) -> int:
+        if self.stop <= self.start:
+            return 0
+        return (self.stop - self.start + self.step - 1) // self.step
+
+
+type DimSpec = DimIndex | DimRange
+
+
+@dataclass(frozen=True)
+class ExternalDecl:
+    """Graph external input declaration (scalar when ``shape is None``, tensor otherwise)."""
+
+    name: str
+    type_name: str
+    shape: tuple[int, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            raise ValueError("external name must be non-empty")
+        if self.shape is not None:
+            _validate_positive_shape(self.shape, context=f"external {self.name!r}")
+
+    @property
+    def is_tensor(self) -> bool:
+        return self.shape is not None
+
+
+@dataclass(frozen=True)
+class OutputDecl:
+    """Registered named graph output declaration."""
+
+    name: str
+    ref: Link
+    type_name: str
+    shape: tuple[int, ...] | None = None
+
+
+@dataclass(frozen=True)
+class NodeCall:
+    """Immutable, hashable invocation of a registered C++ node definition.
+
+    Port tuples are canonicalized in sorted order on construction so structurally
+    identical calls hash and compare equal directly without custom dedup keys.
+    """
+
+    definition: str
+    inputs: tuple[tuple[str, Link], ...] = ()
+    tensor_inputs: tuple[tuple[str, TensorSpec], ...] = ()
+    aggregate_inputs: tuple[tuple[str, tuple[Link, ...]], ...] = ()
+    aggregate_tensor_inputs: tuple[tuple[str, tuple[TensorSpec, ...]], ...] = ()
+    events: tuple[tuple[str, EventRef], ...] = ()
+    tensor_events: tuple[tuple[str, EventTensorSpec], ...] = ()
+    nttp_args: tuple[tuple[str, Any], ...] = ()
+    params_json: str | None = None
+    map_variant: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "inputs", tuple(sorted(self.inputs)))
+        object.__setattr__(self, "tensor_inputs", tuple(sorted(self.tensor_inputs)))
+        object.__setattr__(self, "aggregate_inputs", tuple(sorted(self.aggregate_inputs)))
+        object.__setattr__(
+            self, "aggregate_tensor_inputs", tuple(sorted(self.aggregate_tensor_inputs))
+        )
+        object.__setattr__(self, "events", tuple(sorted(self.events)))
+        object.__setattr__(self, "tensor_events", tuple(sorted(self.tensor_events)))
+        object.__setattr__(self, "nttp_args", tuple(sorted(self.nttp_args)))
+
+
+@dataclass(frozen=True)
+class FieldAccess:
+    """Struct field projection (output port is always 'field')."""
+
+    source: Link
+    field_name: str
+    field_type: str
+
+
+@dataclass(frozen=True)
+class TensorIndex:
+    """Scalar element extraction from a tensor (output port is always 'element')."""
+
+    source: TensorSpec
+    indices: tuple[int, ...]
+    element_type: str
+
+    def __post_init__(self) -> None:
+        if len(self.indices) != len(self.source.shape):
+            raise ValueError(
+                f"TensorIndex expected {len(self.source.shape)} indices, got {len(self.indices)}"
+            )
+        for axis, (idx, dim) in enumerate(zip(self.indices, self.source.shape, strict=True)):
+            if isinstance(idx, bool) or not (0 <= idx < dim):
+                raise IndexError(f"TensorIndex {idx} out of bounds for axis {axis} (size {dim})")
+
+
+@dataclass(frozen=True)
+class TensorSlice:
+    """Unified tensor slice node (planner classifies zero-copy view vs. materialized copy)."""
+
+    source: TensorSpec
+    dims: tuple[DimSpec, ...]
+    output_shape: tuple[int, ...]
+    element_type: str
+
+
+@dataclass(frozen=True)
+class TensorGather:
+    """Assemble scalars (column-major) into a dense tensor."""
+
+    sources: tuple[Link, ...]
+    shape: tuple[int, ...]
+    element_type: str
+
+    def __post_init__(self) -> None:
+        _validate_positive_shape(self.shape, context="TensorGather")
+        expected = math.prod(self.shape)
+        if len(self.sources) != expected:
+            raise ValueError(
+                f"TensorGather shape {self.shape} requires {expected} sources, "
+                f"got {len(self.sources)}"
+            )
+
+
+@dataclass(frozen=True)
+class TensorReshape:
+    """Zero-copy reshape of a tensor preserving element count."""
+
+    source: TensorSpec
+    shape: tuple[int, ...]
+    element_type: str
+
+    def __post_init__(self) -> None:
+        _validate_positive_shape(self.shape, context="TensorReshape")
+        if math.prod(self.shape) != math.prod(self.source.shape):
+            raise ValueError(
+                f"TensorReshape cannot reshape {self.source.shape} to {self.shape}"
+            )
+
+
+@dataclass(frozen=True)
+class TensorTranspose:
+    """Axis permutation view of a 2D tensor."""
+
+    source: TensorSpec
+    axes: tuple[int, int]
+    output_shape: tuple[int, int]
+    element_type: str
+
+    def __post_init__(self) -> None:
+        if len(self.source.shape) != 2:
+            raise ValueError(
+                f"TensorTranspose requires a 2D source tensor, got shape {self.source.shape}"
+            )
+        if self.axes != (1, 0):
+            raise ValueError(f"TensorTranspose axes must be (1, 0), got {self.axes}")
+
+
+type GraphNode = (
+    NodeCall
+    | FieldAccess
+    | TensorIndex
+    | TensorSlice
+    | TensorGather
+    | TensorReshape
+    | TensorTranspose
+)
