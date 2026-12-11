@@ -3,13 +3,33 @@
 #include <tapeout/value.hpp>
 
 #include <concepts>
+#include <cstddef>
 #include <optional>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
 namespace tapeout {
 
 namespace detail {
+
+template <std::size_t N>
+struct FixedString {
+    char data[N];
+
+    constexpr FixedString(const char (&literal)[N]) {
+        for (std::size_t i = 0; i < N; ++i) {
+            data[i] = literal[i];
+        }
+    }
+};
+
+template <FixedString Name>
+consteval std::string_view port_name() {
+    constexpr std::size_t length = sizeof(Name.data) - 1;
+    static_assert(Name.data[length] == '\0', "tapeout: a port name must end in a null character");
+    return {Name.data, length};
+}
 
 // Generated calls must pass addressable board storage. A const bit-field would bind through a temporary.
 template <class T>
@@ -50,16 +70,17 @@ private:
 
 }  // namespace detail
 
-template <class T>
+template <class T, detail::FixedString Name>
 class In : public detail::ReadPort<T> {
     static_assert(!std::is_empty_v<T>,
                   "tapeout: an empty value type carries no data and can only be an event payload (EventIn, EventOut)");
 
 public:
+    static constexpr std::string_view port_name = detail::port_name<Name>();
     using detail::ReadPort<T>::ReadPort;
 };
 
-template <class T>
+template <class T, detail::FixedString Name>
 class Out {
     static_assert(ValueType<T>,
                   "tapeout: a port value type needs a ValueSpec specialization (see tapeout::ValueType in value.hpp)");
@@ -67,6 +88,8 @@ class Out {
                   "tapeout: an empty value type carries no data and can only be an event payload (EventIn, EventOut)");
 
 public:
+    static constexpr std::string_view port_name = detail::port_name<Name>();
+
     template <std::same_as<T> U>
     Out(U& storage) noexcept : value_(storage) {}
 
@@ -82,18 +105,21 @@ private:
     T& value_;
 };
 
-template <class T>
+template <class T, detail::FixedString Name>
 class EventIn : public detail::ReadPort<T> {
 public:
+    static constexpr std::string_view port_name = detail::port_name<Name>();
     using detail::ReadPort<T>::ReadPort;
 };
 
-template <class T>
+template <class T, detail::FixedString Name>
 class EventOut {
     static_assert(ValueType<T>,
                   "tapeout: a port value type needs a ValueSpec specialization (see tapeout::ValueType in value.hpp)");
 
 public:
+    static constexpr std::string_view port_name = detail::port_name<Name>();
+
     template <std::same_as<T> U, std::same_as<bool> B>
     EventOut(U& payload, B& trigger) noexcept : payload_(payload), trigger_(trigger) {}
 
@@ -105,9 +131,11 @@ private:
     bool& trigger_;
 };
 
-template <class T>
+template <class T, detail::FixedString Name>
 class Param {
 public:
+    static constexpr std::string_view port_name = detail::port_name<Name>();
+
     template <std::same_as<T> U>
     Param(const U& value) : value_(value) {}
 

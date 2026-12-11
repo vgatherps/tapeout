@@ -2,16 +2,12 @@
 
 #include <utility>
 
-struct Ports {
-    tapeout::In<double> a;
-};
-
 void wire() {
     const double stored = 1.0;
 #ifdef TAPEOUT_CF_CONTROL
-    const Ports ports{.a = stored};
+    tapeout::In<double, "a"> input = stored;
 #else
-    const Ports ports{.a = std::move(stored)};
+    tapeout::In<double, "a"> input = std::move(stored);
 #endif
-    (void)ports;
+    (void)input;
 }
