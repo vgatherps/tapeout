@@ -33,3 +33,12 @@ endfunction()
 
 tapeout_doctest(value_test tapeout_headers)
 tapeout_compile_fail(finite_math "tapeout: NaN is the invalid value of double and float" -ffast-math)
+
+foreach(dir IN LISTS Boost_INCLUDE_DIRS)
+    if(NOT dir IN_LIST CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES)
+        list(APPEND TAPEOUT_CF_COMMAND -isystem ${dir})
+    endif()
+endforeach()
+
+tapeout_doctest(reflect_test tapeout_reflect)
+tapeout_doctest(name_test tapeout_headers)

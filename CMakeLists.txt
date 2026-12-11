@@ -19,4 +19,9 @@ target_compile_features(tapeout_headers INTERFACE cxx_std_20)
 
 enable_testing()
 
+find_package(Boost 1.84 CONFIG REQUIRED)
+
+add_library(tapeout_reflect INTERFACE)
+target_link_libraries(tapeout_reflect INTERFACE tapeout_headers Boost::headers)
+
 add_subdirectory(cpp/tests)

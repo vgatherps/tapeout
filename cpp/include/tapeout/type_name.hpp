@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace tapeout {
@@ -34,6 +36,14 @@ constexpr std::string_view type_name() {
 // The type must be accessible from generated code. A name alone cannot establish public access.
 template <class T>
 inline constexpr std::string_view cpp_name = type_name<T>();
+
+// Clang prints the underlying type, not the portable alias.
+template <>
+inline constexpr std::string_view cpp_name<std::int64_t> = "std::int64_t";
+template <>
+inline constexpr std::string_view cpp_name<std::uint64_t> = "std::uint64_t";
+template <>
+inline constexpr std::string_view cpp_name<std::string> = "std::string";
 
 namespace detail::reflect_check {
 struct NameProbe {};
