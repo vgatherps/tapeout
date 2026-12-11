@@ -1,11 +1,11 @@
-"""Core Graph IR container with direct hashable dedup, namespaces, and ambient context."""
+"""Core Graph IR container with direct hashable dedup, namespaces, and typed API."""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any, overload
 
 from tapeout.ir.nodes import (
     ExternalDecl,
@@ -17,10 +17,17 @@ from tapeout.ir.nodes import (
     TensorIndex,
     TensorReshape,
     TensorSlice,
+    TensorSpec,
     TensorTranspose,
 )
-from tapeout.ir.refs import EventRef, ExternalRef, Link, OutputRef
+from tapeout.ir.refs import EventRef, ExternalRef, Link, OutputRef, data_of
 from tapeout.ir.tags import MutableNodeState
+
+if TYPE_CHECKING:
+    from tapeout.types.edge import Edge
+    from tapeout.types.links import External, Value
+    from tapeout.types.scalar import ExternalFactory, Scalar, ScalarFactory
+    from tapeout.types.tensor import Tensor
 
 _active_graph: Graph | None = None
 _active_graph_depth: int = 0
@@ -84,6 +91,7 @@ class Graph:
         self._node_states: list[MutableNodeState] = []
         self._dedup: dict[GraphNode, int] = {}
         self._unique_names: dict[str, int] = {}
+        self._unique_name_handles: dict[str, Any] = {}
         self._outputs: dict[str, OutputDecl] = {}
         self._ref_to_output_name: dict[Link, str] = {}
         self._trigger_groups: dict[str, tuple[str, ...]] = {}
@@ -164,7 +172,7 @@ class Graph:
     def node_state(self, node_id: int) -> MutableNodeState:
         return self._node_states[node_id]
 
-    def register_unique_name(self, node_id: int, name: str) -> None:
+    def register_unique_name(self, node_id: int, name: str, *, handle: Any = None) -> None:
         self._check_ambient()
         if not name:
             raise ValueError("unique_name must be non-empty")
@@ -179,12 +187,26 @@ class Graph:
         if existing is None:
             self._unique_names[name] = node_id
             self._node_states[node_id].unique_names.append(name)
+        if handle is not None and name not in self._unique_name_handles:
+            self._unique_name_handles[name] = handle
 
     def node_id_for_unique_name(self, name: str) -> int | None:
         return self._unique_names.get(name)
 
     def unique_names_for_node(self, node_id: int) -> tuple[str, ...]:
         return tuple(self._node_states[node_id].unique_names)
+
+    def get_by_unique_name[H](self, name: str, expected_type: type[H]) -> H:
+        """Look up a registered edge or ``NodeOutputs`` handle by its globally unique name."""
+        if name not in self._unique_name_handles:
+            raise KeyError(f"no handle registered with unique_name {name!r}")
+        handle = self._unique_name_handles[name]
+        if not isinstance(handle, expected_type):
+            raise TypeError(
+                f"unique_name {name!r} refers to {type(handle).__name__}, "
+                f"expected {expected_type.__name__}"
+            )
+        return handle
 
     # ------------------------------------------------------------------
     # Ref validation & node registration
@@ -288,6 +310,109 @@ class Graph:
             if ext_name not in self._externals:
                 raise ValueError(f"trigger group {name!r} references unknown external {ext_name!r}")
         self._trigger_groups[name] = ext_tuple
+
+    # ------------------------------------------------------------------
+    # Typed external, output & trigger group helpers (open over ANY generated type!)
+    # ------------------------------------------------------------------
+
+    def add_external[E: Edge[External]](
+        self, name: str, external_type: ExternalFactory[E]
+    ) -> E:
+        """Declare a typed scalar external input for any generated type."""
+        from tapeout.types.scalar import Scalar
+
+        cls_obj: object = external_type
+        if not (isinstance(cls_obj, type) and issubclass(cls_obj, Scalar)):
+            raise TypeError(f"add_external expects a Scalar subclass, got {external_type!r}")
+        return external_type._make_external(name, self)
+
+    @overload
+    def add_external_tensor[E: Scalar[Value]](
+        self, name: str, element_type: ScalarFactory[E], shape: tuple[int]
+    ) -> Tensor[E, tuple[int], External]: ...
+
+    @overload
+    def add_external_tensor[E: Scalar[Value]](
+        self, name: str, element_type: ScalarFactory[E], shape: tuple[int, int]
+    ) -> Tensor[E, tuple[int, int], External]: ...
+
+    def add_external_tensor[E: Scalar[Value]](
+        self, name: str, element_type: ScalarFactory[E], shape: tuple[int, ...]
+    ) -> Any:
+        """Declare a typed 1D or 2D tensor external input over any generated element type."""
+        from tapeout.types.scalar import Scalar
+        from tapeout.types.tensor import Tensor
+
+        cls_obj: object = element_type
+        if not (isinstance(cls_obj, type) and issubclass(cls_obj, Scalar)):
+            raise TypeError(
+                f"add_external_tensor expects a Scalar element_type, got {element_type!r}"
+            )
+        decl = self.declare_tensor_external(name, element_type.type_name(), shape)
+        assert decl.shape is not None
+        ext_ref = ExternalRef(name=name)
+        return Tensor(
+            element_type,
+            self,
+            spec=TensorSpec(ref=EventRef(trigger=ext_ref, data=ext_ref), shape=decl.shape),
+        )
+
+    def add_output(self, name: str, value: Edge[Value]) -> OutputDecl:
+        """Register a typed ``Scalar`` or ``Tensor`` (lazy or realized) as a named output."""
+        from tapeout.types.edge import Edge
+        from tapeout.types.tensor import Tensor
+
+        if not isinstance(value, Edge):
+            raise TypeError(f"add_output expects an Edge, got {type(value).__name__}")
+        if value.graph is not self:
+            raise ValueError("cannot register an output from a different Graph")
+
+        if isinstance(value, Tensor):
+            spec = value.materialize()
+            return self.add_output_ref(
+                name,
+                spec.ref,
+                type_name=value.element_type.type_name(),
+                shape=spec.shape,
+            )
+
+        return self.add_output_ref(name, value.ref, type_name=value.type_name(), shape=None)
+
+    def output_name_for(self, edge: Edge[Value]) -> str | None:
+        """Return the registered output name for ``edge`` without mutating lazy tensors."""
+        from tapeout.types.edge import Edge
+        from tapeout.types.tensor import Tensor
+
+        if not isinstance(edge, Edge):
+            raise TypeError(f"output_name_for expects an Edge, got {type(edge).__name__}")
+        if edge.graph is not self:
+            raise ValueError("cannot query output_name_for() on an edge from a different Graph")
+        if isinstance(edge, Tensor) and edge.is_lazy:
+            return None
+        return self.output_name_for_ref(edge.ref)
+
+    def add_trigger_group(self, name: str, externals: Sequence[Edge[External]]) -> None:
+        """Register a named trigger group from typed external handles."""
+        from tapeout.types.edge import Edge
+
+        names: list[str] = []
+        for ext in externals:
+            if not isinstance(ext, Edge):
+                raise TypeError(
+                    f"add_trigger_group expects External Edge handles, got {type(ext).__name__}"
+                )
+            if ext.graph is not self:
+                raise ValueError(
+                    f"trigger group {name!r} received an external handle from a different Graph"
+                )
+            if not ext.is_external:
+                raise TypeError(
+                    f"trigger group {name!r} requires external handles, got non-external edge"
+                )
+            endpoint = data_of(ext.ref)
+            assert isinstance(endpoint, ExternalRef)
+            names.append(endpoint.name)
+        self.declare_trigger_group(name, names)
 
     def to_dict(self) -> dict[str, Any]:
         from tapeout.ir.serialize import serialize_graph
