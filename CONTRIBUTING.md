@@ -2,9 +2,9 @@
 
 ## Build and test
 
-Needs CMake 3.24 or newer, Ninja, a C++20 Clang (Apple clang 17 and LLVM 21 are the tested ones), and two
-libraries installed where CMake can find them: Boost 1.84 or newer (only the header-only Boost.PFR is used) and
-doctest. With Homebrew: `brew install boost doctest`.
+Needs CMake 3.24 or newer, Ninja, a C++20 Clang (Apple clang 17 and LLVM 21 are the tested ones), and three
+libraries installed where CMake can find them: Boost 1.84 or newer (only the header-only Boost.PFR is used),
+nlohmann_json, and doctest. With Homebrew: `brew install boost nlohmann-json doctest`.
 
 ```
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug

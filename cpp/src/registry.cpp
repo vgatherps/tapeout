@@ -1,0 +1,255 @@
+#include <tapeout/registry.hpp>
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cstddef>
+#include <ostream>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace tapeout {
+
+namespace {
+
+using Json = nlohmann::ordered_json;
+
+Entry* registry_head = nullptr;
+
+std::string_view method_kind_name(MethodKind kind) {
+    switch (kind) {
+        case MethodKind::init: return "init";
+        case MethodKind::compute: return "compute";
+        case MethodKind::event: return "event";
+    }
+    return {};
+}
+
+std::string_view port_kind_name(PortKind kind) {
+    switch (kind) {
+        case PortKind::scalar: return "scalar";
+        case PortKind::event_payload: return "event_payload";
+        case PortKind::event: return "event";
+        case PortKind::param: return "param";
+    }
+    return {};
+}
+
+Json to_json(const TypeDesc& type) {
+    Json obj{{"name", type.name}, {"cpp_type", type.cpp_type}, {"kind", type.kind}};
+    if (type.kind == "struct") {
+        Json fields = Json::array();
+        for (const TypeFieldDesc& field : type.fields) {
+            fields.push_back(Json{{"name", field.name}, {"type", field.type}});
+        }
+        obj["fields"] = std::move(fields);
+    }
+    return obj;
+}
+
+std::string type_label(const TypeDesc& type) {
+    std::string label = type.cpp_type + " (" + type.kind;
+    for (std::size_t i = 0; i < type.fields.size(); ++i) {
+        label += i == 0 ? ": " : ", ";
+        label += type.fields[i].name + " " + type.fields[i].type;
+    }
+    return label + ")";
+}
+
+Json to_json(const ParamsDesc& params) {
+    Json obj{{"cpp_type", params.cpp_type}, {"type", params.type}};
+    if (params.type == "struct") {
+        Json fields = Json::array();
+        for (const ParamFieldDesc& field : params.fields) {
+            fields.push_back(Json{{"name", field.name}, {"type", field.type}});
+        }
+        obj["fields"] = std::move(fields);
+    }
+    return obj;
+}
+
+Json to_json(const PortDesc& port) {
+    return Json{
+        {"name", port.name},
+        {"access", port.access == PortAccess::read ? "read" : "write"},
+        {"kind", port_kind_name(port.kind)},
+        {"type", port.type},
+    };
+}
+
+Json to_json(const MethodDesc& method) {
+    Json obj{
+        {"kind", method_kind_name(method.kind)},
+        {"name", method.name},
+        {"static", method.is_static},
+    };
+    if (method.kind == MethodKind::event) {
+        obj["event_port"] = method.event_port;
+    }
+    Json ports = Json::array();
+    for (const PortDesc& port : method.ports) {
+        ports.push_back(to_json(port));
+    }
+    obj["ports"] = std::move(ports);
+    return obj;
+}
+
+Json to_json(const NodeDesc& node) {
+    Json obj{
+        {"name", node.name},
+        {"cpp_type", node.cpp_type},
+        {"has_state", node.has_state},
+    };
+    if (node.params) {
+        obj["params"] = to_json(*node.params);
+    }
+    Json methods = Json::array();
+    for (const MethodDesc& method : node.methods) {
+        methods.push_back(to_json(method));
+    }
+    obj["methods"] = std::move(methods);
+    return obj;
+}
+
+// One sentence per key shared by several items of a list sorted by that key.
+template <class T, class KeyOf, class Label>
+void append_shared_keys(std::string& error, const std::vector<T>& sorted, KeyOf key_of, Label label,
+                        std::string_view subject, std::string_view key, std::string_view rule) {
+    for (std::size_t first = 0; first < sorted.size();) {
+        std::size_t last = first + 1;
+        while (last < sorted.size() && key_of(sorted[last]) == key_of(sorted[first])) {
+            ++last;
+        }
+        if (last - first > 1) {
+            if (!error.empty()) {
+                error += ' ';
+            }
+            error += subject;
+            error += " share ";
+            error += key;
+            error += " '" + key_of(sorted[first]) + "': ";
+            for (std::size_t i = first; i < last; ++i) {
+                error += label(sorted[i]);
+                error += i + 1 < last ? ", " : ". ";
+            }
+            error += rule;
+        }
+        first = last;
+    }
+}
+
+}  // namespace
+
+void add_entry(Entry& entry) noexcept {
+    entry.next = registry_head;
+    registry_head = &entry;
+}
+
+RegistryResult registry_json(std::span<const NodeDesc> nodes) {
+    std::vector<const NodeDesc*> sorted;
+    std::vector<TypeDesc> types;
+    for (const NodeDesc& node : nodes) {
+        sorted.push_back(&node);
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const NodeDesc* a, const NodeDesc* b) {
+        return std::tie(a->name, a->cpp_type) < std::tie(b->name, b->cpp_type);
+    });
+    std::vector<const TypeDesc*> collected;
+    for (const NodeDesc* node : sorted) {
+        for (const TypeDesc& type : node->value_types) {
+            collected.push_back(&type);
+        }
+    }
+    std::stable_sort(collected.begin(), collected.end(), [](const TypeDesc* a, const TypeDesc* b) {
+        return std::tie(a->name, a->cpp_type) < std::tie(b->name, b->cpp_type);
+    });
+    for (std::size_t first = 0; first < collected.size();) {
+        std::size_t last = first + 1;
+        while (last < collected.size() && collected[last]->name == collected[first]->name &&
+               collected[last]->cpp_type == collected[first]->cpp_type) {
+            ++last;
+        }
+        const auto group = static_cast<std::ptrdiff_t>(types.size());
+        for (std::size_t i = first; i < last; ++i) {
+            if (std::find(types.begin() + group, types.end(), *collected[i]) == types.end()) {
+                types.push_back(*collected[i]);
+            }
+        }
+        first = last;
+    }
+    std::vector<const TypeDesc*> by_cpp_type;
+    for (const TypeDesc& type : types) {
+        by_cpp_type.push_back(&type);
+    }
+    std::stable_sort(by_cpp_type.begin(), by_cpp_type.end(), [](const TypeDesc* a, const TypeDesc* b) {
+        return std::tie(a->cpp_type, a->name) < std::tie(b->cpp_type, b->name);
+    });
+    by_cpp_type.erase(std::unique(by_cpp_type.begin(), by_cpp_type.end(),
+                                  [](const TypeDesc* a, const TypeDesc* b) {
+                                      return a->cpp_type == b->cpp_type && a->name == b->name;
+                                  }),
+                      by_cpp_type.end());
+
+    std::string error;
+    append_shared_keys(error, sorted, [](const NodeDesc* node) -> const std::string& { return node->name; },
+                       [](const NodeDesc* node) { return node->cpp_type; }, "Nodes", "the name",
+                       "Node names must be unique within a registry.");
+    append_shared_keys(error, types, [](const TypeDesc& type) -> const std::string& { return type.name; },
+                       [](const TypeDesc& type) { return type_label(type); }, "Value types", "the name",
+                       "A value type name has one C++ type, kind and field list within a registry.");
+    append_shared_keys(error, by_cpp_type, [](const TypeDesc* type) -> const std::string& { return type->cpp_type; },
+                       [](const TypeDesc* type) { return type->name; }, "Value types", "the C++ type",
+                       "A C++ type has one value type name within a registry.");
+    if (!error.empty()) {
+        return {{}, std::move(error)};
+    }
+
+    Json types_json = Json::array();
+    for (const TypeDesc& type : types) {
+        types_json.push_back(to_json(type));
+    }
+    Json nodes_json = Json::array();
+    for (const NodeDesc* node : sorted) {
+        nodes_json.push_back(to_json(*node));
+    }
+    Json doc{
+        {"schema_version", 2},
+        {"types", std::move(types_json)},
+        {"nodes", std::move(nodes_json)},
+    };
+    return {doc.dump(2) + '\n', {}};
+}
+
+std::vector<NodeDesc> registered_nodes() {
+    std::vector<NodeDesc> nodes;
+    for (const Entry* entry = registry_head; entry != nullptr; entry = entry->next) {
+        nodes.push_back(entry->describe());
+    }
+    return nodes;
+}
+
+int dump_registry(std::ostream& out, std::ostream& err) {
+    const std::vector<NodeDesc> nodes = registered_nodes();
+    if (nodes.empty()) {
+        err << "No nodes are registered. A static node library must be linked whole "
+               "($<LINK_LIBRARY:WHOLE_ARCHIVE,library>) or its registrations are dropped.\n";
+        return 1;
+    }
+    const RegistryResult result = registry_json(nodes);
+    if (!result.error.empty()) {
+        err << result.error << '\n';
+        return 1;
+    }
+    out << result.json;
+    out.flush();
+    if (!out) {
+        err << "Writing the registry text failed.\n";
+        return 1;
+    }
+    return 0;
+}
+
+}  // namespace tapeout
