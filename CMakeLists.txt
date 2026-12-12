@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.24)
+project(tapeout LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(TAPEOUT_WARNINGS -Wall -Wextra -Wpedantic -Werror)
+
+option(TAPEOUT_SANITIZE "Build tests with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+if(TAPEOUT_SANITIZE)
+    set(TAPEOUT_SANITIZE_COMPILE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    set(TAPEOUT_SANITIZE_LINK -fsanitize=address,undefined)
+endif()
+
+add_library(tapeout_headers INTERFACE)
+target_include_directories(tapeout_headers INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/cpp/include)
+target_compile_features(tapeout_headers INTERFACE cxx_std_20)
+
+enable_testing()
+
+add_subdirectory(cpp/tests)
