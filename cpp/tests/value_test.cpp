@@ -30,6 +30,7 @@ TEST_CASE("Unit is always valid") {
     CHECK(Unit::is_valid(Unit::invalid()));
     CHECK(Unit::name == "Unit");
     CHECK(Unit::always_loadable);
+    CHECK_FALSE(Unit::pass_by_value);
 }
 
 TEST_CASE_TEMPLATE("a floating point invalidation leaves a readable NaN", T, double, float) {
@@ -39,10 +40,14 @@ TEST_CASE_TEMPLATE("a floating point invalidation leaves a readable NaN", T, dou
     CHECK_FALSE(Value::is_valid(storage));
     CHECK(Value::always_loadable);
     CHECK_FALSE(Value::has_fields);
+    CHECK(Value::pass_by_value);
 }
 
 static_assert(tapeout::Value<double>::name == "F64");
 static_assert(tapeout::Value<float>::name == "F32");
+static_assert(tapeout::Value<double>::pass_by_value);
+static_assert(tapeout::Value<float>::pass_by_value);
+static_assert(!tapeout::Value<tapeout::Unit>::pass_by_value);
 
 namespace value_fixture {
 
@@ -52,6 +57,24 @@ struct Reading {
 struct Quote {
     double bid;
     double ask;
+};
+struct LargeByValue {
+    double a;
+    double b;
+    double c;
+};
+struct NonTrivialByValue {
+    double v;
+    NonTrivialByValue() = default;
+    NonTrivialByValue(const NonTrivialByValue& other) noexcept : v(other.v) {}
+};
+struct MoveOnlyByValue {
+    double v;
+    MoveOnlyByValue() = default;
+    MoveOnlyByValue(const MoveOnlyByValue&) = delete;
+    MoveOnlyByValue(MoveOnlyByValue&&) = default;
+    MoveOnlyByValue& operator=(const MoveOnlyByValue&) = delete;
+    MoveOnlyByValue& operator=(MoveOnlyByValue&&) = default;
 };
 struct RuntimeName {};
 struct PointerName {};
@@ -84,23 +107,27 @@ template <>
 struct tapeout::Fields<Quote> : std::true_type {};
 template <>
 struct tapeout::AlwaysLoadable<Quote> : std::true_type {};
+template <>
+struct tapeout::PassByValue<Quote> : std::true_type {};
 
 TEST_CASE("validity alone defines an opaque value with the short name") {
     using Value = tapeout::Value<Reading>;
     CHECK(Value::name == "Reading");
     CHECK_FALSE(Value::always_loadable);
     CHECK_FALSE(Value::has_fields);
+    CHECK_FALSE(Value::pass_by_value);
     Reading reading{42};
     CHECK(Value::is_valid(reading));
     Value::invalidate(reading);
     CHECK_FALSE(Value::is_valid(reading));
 }
 
-TEST_CASE("both capabilities compose with a custom registry name") {
+TEST_CASE("capabilities compose with a custom registry name") {
     using Value = tapeout::Value<Quote>;
     CHECK(Value::name == "Top");
     CHECK(Value::always_loadable);
     CHECK(Value::has_fields);
+    CHECK(Value::pass_by_value);
     CHECK_FALSE(Value::is_valid(Value::invalid()));
 }
 
@@ -110,6 +137,21 @@ struct ValidSpec {
     static void invalidate(T&) noexcept {}
     static bool is_valid(const T&) noexcept { return true; }
 };
+
+template <>
+struct tapeout::ValueSpec<LargeByValue> : ValidSpec<LargeByValue> {};
+template <>
+struct tapeout::PassByValue<LargeByValue> : std::true_type {};
+
+template <>
+struct tapeout::ValueSpec<NonTrivialByValue> : ValidSpec<NonTrivialByValue> {};
+template <>
+struct tapeout::PassByValue<NonTrivialByValue> : std::true_type {};
+
+template <>
+struct tapeout::ValueSpec<MoveOnlyByValue> : ValidSpec<MoveOnlyByValue> {};
+template <>
+struct tapeout::PassByValue<MoveOnlyByValue> : std::true_type {};
 
 template <>
 struct tapeout::ValueSpec<RuntimeName> : ValidSpec<RuntimeName> {
@@ -146,6 +188,10 @@ struct tapeout::ValueSpec<ByValueInvalidate> : ValidSpec<ByValueInvalidate> {
 };
 
 static_assert(!tapeout::ValueType<int>);
+static_assert(!tapeout::ValueType<LargeByValue>);
+static_assert(!tapeout::ValueType<NonTrivialByValue>);
+static_assert(std::is_trivially_copyable_v<MoveOnlyByValue>);
+static_assert(!tapeout::ValueType<MoveOnlyByValue>);
 static_assert(!tapeout::ValueType<WithoutInvalidate>);
 static_assert(!tapeout::ValueType<ThrowingIsValid>);
 static_assert(!tapeout::ValueType<ByValueInvalidate>);

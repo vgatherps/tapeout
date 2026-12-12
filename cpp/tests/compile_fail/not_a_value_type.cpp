@@ -15,6 +15,6 @@ struct tapeout::ValueSpec<Price> {
 
 void wire() {
     const Price stored{1.0};
-    const tapeout::In<Price> in = stored;
+    const tapeout::In<Price, "price"> in{stored};
     (void)in;
 }

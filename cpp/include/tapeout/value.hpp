@@ -23,14 +23,19 @@ struct Unit {};
 template <class T>
 struct ValueSpec;
 
-// Specialize either trait with std::true_type to opt in. AlwaysLoadable permits reads even when invalid.
+// Specialize any trait with std::true_type to opt in. AlwaysLoadable permits reads even when invalid.
 // Fields exposes a plain aggregate of values via Boost.PFR at registration. Avoid base classes,
 // reference members, bit-fields, C arrays and anonymous unions in reflected aggregates.
+// PassByValue stores a trivially copyable value (at most 16 bytes) directly inside read ports so out-of-line
+// calls pass it in registers (e.g. FP registers for double/float) instead of by reference.
 template <class T>
 struct AlwaysLoadable : std::false_type {};
 
 template <class T>
 struct Fields : std::false_type {};
+
+template <class T>
+struct PassByValue : std::false_type {};
 
 namespace detail {
 
@@ -51,6 +56,10 @@ concept ValidName = !requires { ValueSpec<T>::name; } || requires {
 
 template <class T>
 concept ValueType = detail::BooleanTrait<AlwaysLoadable<T>> && detail::BooleanTrait<Fields<T>> &&
+                    detail::BooleanTrait<PassByValue<T>> &&
+                    (!PassByValue<T>::value ||
+                     (std::is_trivially_copyable_v<T> && std::is_trivially_copy_constructible_v<T> &&
+                      std::is_trivially_destructible_v<T> && sizeof(T) <= 16)) &&
                     detail::ValidName<T> && requires(const T& cv) {
     { ValueSpec<T>::invalid() } noexcept -> std::same_as<T>;
     requires std::same_as<decltype(&ValueSpec<T>::invalidate), void (*)(T&) noexcept>;
@@ -59,9 +68,10 @@ concept ValueType = detail::BooleanTrait<AlwaysLoadable<T>> && detail::BooleanTr
 };
 
 template <ValueType T>
-struct Value : ValueSpec<T>, AlwaysLoadable<T>, Fields<T> {
+struct Value : ValueSpec<T>, AlwaysLoadable<T>, Fields<T>, PassByValue<T> {
     static constexpr bool always_loadable = AlwaysLoadable<T>::value;
     static constexpr bool has_fields = Fields<T>::value;
+    static constexpr bool pass_by_value = PassByValue<T>::value;
     static constexpr std::string_view name = [] {
         if constexpr (requires { ValueSpec<T>::name; }) {
             return ValueSpec<T>::name;
@@ -83,6 +93,9 @@ template <>
 struct AlwaysLoadable<double> : std::true_type {};
 
 template <>
+struct PassByValue<double> : std::true_type {};
+
+template <>
 struct ValueSpec<float> {
     static constexpr std::string_view name = "F32";
     static float invalid() noexcept { return std::numeric_limits<float>::quiet_NaN(); }
@@ -92,6 +105,9 @@ struct ValueSpec<float> {
 
 template <>
 struct AlwaysLoadable<float> : std::true_type {};
+
+template <>
+struct PassByValue<float> : std::true_type {};
 
 template <>
 struct ValueSpec<Unit> {

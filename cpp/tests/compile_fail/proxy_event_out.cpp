@@ -9,9 +9,9 @@ void wire() {
     double payload = 0.0;
     bool fired = false;
 #ifdef TAPEOUT_CF_CONTROL
-    tapeout::EventOut<double> out{payload, fired};
+    tapeout::EventOut<double, "event"> out{payload, fired};
 #else
-    tapeout::EventOut<double> out{Proxy{&payload}, fired};
+    tapeout::EventOut<double, "event"> out{Proxy{&payload}, fired};
 #endif
     out.trigger();
 }
