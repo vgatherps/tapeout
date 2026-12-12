@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 from typing import Any
 
 import numpy as np
+from pydantic import BaseModel
 
 from tapeout.ir.graph import Graph
 from tapeout.ir.nodes import (
@@ -28,7 +30,11 @@ from tapeout.ir.refs import EventRef, ExternalRef, Link, OutputRef
 
 
 def _encode_wire_value(value: Any) -> Any:
-    """Convert floats/NumPy scalars/arrays into strict JSON-safe values (no raw NaN/Inf)."""
+    """Convert params/models/floats/NumPy values into strict JSON-safe values (no raw NaN/Inf)."""
+    if isinstance(value, BaseModel):
+        return _encode_wire_value(value.model_dump(mode="python"))
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return _encode_wire_value(dataclasses.asdict(value))
     if isinstance(value, (bool, np.bool_)):
         return bool(value)
     if isinstance(value, (int, np.integer)):
@@ -123,8 +129,8 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
         }
         if node.nttp_args:
             payload["nttp_args"] = {k: _encode_wire_value(v) for k, v in node.nttp_args}
-        if node.params_json is not None:
-            payload["params_json"] = json.loads(node.params_json)
+        if node.params is not None:
+            payload["params"] = _encode_wire_value(node.params)
         if node.map_variant is not None:
             payload["map_variant"] = node.map_variant
         payload.update(meta)

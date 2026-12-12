@@ -113,13 +113,20 @@ def test_generate_bundle_from_real_cpp_basic_registry(tmp_path: Path) -> None:
     with pytest.raises(TypeError, match="expected float"):
         m.Counter(trigger=tick, new_value=px, initial=True, graph=g)
 
-    # Strict JSON output: scalar inputs use plain {"ext": "px"} (not wrapped EventRef!)
+    # Typed hashable params stay typed on IR NodeCall; JSON encoding happens at wire boundary
+    from tapeout import NodeCall
+
+    const_node = g.nodes[0]
+    assert isinstance(const_node, NodeCall)
+    assert const_node.params == m.ConstantInit(value=100.0)
+    assert type(const_node.params) is m.ConstantInit
+
     serialized = json.loads(g.to_json())
     assert serialized["schema_version"] == 2
     add_node = serialized["nodes"][1]
     assert add_node["definition"] == "Add"
     assert add_node["inputs"]["a"] == {"ext": "px"}
-    assert serialized["nodes"][0]["params_json"] == {"value": 100.0}
+    assert serialized["nodes"][0]["params"] == {"value": 100.0}
 
 
 def test_generated_bundle_split_empty_and_shadowing_pass_strict_mypy_and_ruff(

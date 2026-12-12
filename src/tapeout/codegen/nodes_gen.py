@@ -124,7 +124,7 @@ def render_node_block(
             node.params.python_struct_name if node.params.is_struct else repr(node.params.type)
         )
         fn_lines.append(
-            f"    _to_params = _to_rt.encode_param({pname!r}, {pname}, {expected_expr})"
+            f"    _to_params = _to_rt.validate_param({pname!r}, {pname}, {expected_expr})"
         )
 
     fn_lines.append("    _to_nid = _to_g.add_node(")
@@ -143,7 +143,7 @@ def render_node_block(
             )
         fn_lines.append("            ),")
     if node.params is not None:
-        fn_lines.append("            params_json=_to_params,")
+        fn_lines.append("            params=_to_params,")
     fn_lines.append("        )")
     fn_lines.append("    )")
 

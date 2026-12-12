@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Hashable
 from typing import Any
 
 import numpy as np
@@ -10,7 +11,6 @@ from pydantic import BaseModel
 
 from tapeout.ir.graph import Graph, resolve_graph
 from tapeout.ir.refs import EventRef, ExternalRef
-from tapeout.ir.serialize import encode_wire_json
 from tapeout.types.edge import Edge, ensure_same_graph
 
 _I64_MIN = -(1 << 63)
@@ -164,15 +164,15 @@ def validate_scalar_param(name: str, value: Any, param_type: str) -> Any:
             raise ValueError(f"unsupported scalar param type {param_type!r}")
 
 
-def encode_param(name: str, value: Any, expected: str | type[Any]) -> str:
-    """Validate and canonically JSON-encode a scalar or Pydantic BaseModel struct parameter."""
+def validate_param(name: str, value: Any, expected: str | type[Any]) -> Hashable:
+    """Strictly validate a scalar or Pydantic BaseModel param and return the hashable value."""
     if isinstance(expected, str):
-        validated = validate_scalar_param(name, value, expected)
-        return encode_wire_json(validated)
+        validated: Hashable = validate_scalar_param(name, value, expected)
+        return validated
     if not isinstance(value, expected):
         raise TypeError(
             f"param {name!r} expected {expected.__name__}, got {type(value).__name__}"
         )
     if not isinstance(value, BaseModel):
         raise TypeError(f"param struct {expected.__name__} must be a Pydantic BaseModel instance")
-    return encode_wire_json(value.model_dump(mode="python"))
+    return value

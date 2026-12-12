@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 
 import numpy as np
 import pytest
+from pydantic import BaseModel, ConfigDict
 
 from tapeout.ir import (
     EventRef,
@@ -24,6 +26,18 @@ from tapeout.ir import (
 )
 
 
+class _SampleParamModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    x: int
+    y: str
+
+
+@dataclass(frozen=True)
+class _ScaleParams:
+    scale: float
+    bias: float
+
+
 def test_native_hashable_node_dedup() -> None:
     g = Graph()
     g.declare_scalar_external("a", "F64")
@@ -31,28 +45,33 @@ def test_native_hashable_node_dedup() -> None:
     a = ExternalRef("a")
     b = ExternalRef("b")
 
-    # NodeCall canonicalizes port order on construction, so direct equality & hashing dedup!
+    # NodeCall stores explicit typed hashable params (not eager JSON strings)
     c1 = NodeCall(
         definition="Add",
         inputs=(("a", a), ("b", b)),
         nttp_args=(("Buckets", 16),),
-        params_json=encode_wire_json({"x": 1, "y": "ok"}),
+        params=_SampleParamModel(x=1, y="ok"),
     )
     c2 = NodeCall(
         definition="Add",
         inputs=(("b", b), ("a", a)),
         nttp_args=(("Buckets", 16),),
-        params_json=encode_wire_json({"y": "ok", "x": 1}),
+        params=_SampleParamModel(x=1, y="ok"),
     )
     c3 = NodeCall(
         definition="Add",
         inputs=(("a", a), ("b", b)),
         nttp_args=(("Buckets", 32),),
-        params_json=encode_wire_json({"x": 1, "y": "ok"}),
+        params=_SampleParamModel(x=1, y="ok"),
     )
     assert c1 == c2 and hash(c1) == hash(c2)
+    assert c1.params == _SampleParamModel(x=1, y="ok")
     assert g.add_node(c1) == g.add_node(c2)
     assert g.add_node(c1) != g.add_node(c3)
+
+    # Unhashable params are rejected immediately on NodeCall construction
+    with pytest.raises(TypeError, match="must be hashable"):
+        NodeCall(definition="Bad", params={"x": 1})  # type: ignore[arg-type]
 
     # Non-string dict keys are rejected by encode_wire_json
     with pytest.raises(TypeError, match="keys must be str"):
@@ -150,9 +169,7 @@ def test_trigger_group_outputs_and_strict_json() -> None:
         NodeCall(
             definition="Scale",
             events=(("on_x", EventRef(ext, ext)),),
-            params_json=encode_wire_json(
-                {"scale": float("inf"), "bias": float("nan"), "w": np.array([[1.0, 2.0]])}
-            ),
+            params=_ScaleParams(scale=float("inf"), bias=float("nan")),
         )
     )
     out_ref = OutputRef(nid, "out")
@@ -163,11 +180,10 @@ def test_trigger_group_outputs_and_strict_json() -> None:
     parsed = json.loads(g.to_json())
     assert parsed["schema_version"] == 2
     assert parsed["externals"] == [{"name": "x", "kind": "scalar", "type": "F64"}]
-    assert parsed["nodes"][0]["params_json"] == {
-        "bias": "NaN",
-        "scale": "Infinity",
-        "w": {"shape": [1, 2], "data": [1.0, 2.0]},
-    }
+    assert parsed["nodes"][0]["params"] == {"bias": "NaN", "scale": "Infinity"}
     assert parsed["outputs"] == [
         {"name": "out", "ref": {"node": 0, "port": "out"}, "type": "F64"}
     ]
+    assert json.loads(encode_wire_json({"w": np.array([[1.0, 2.0]])})) == {
+        "w": {"shape": [1, 2], "data": [1.0, 2.0]}
+    }
