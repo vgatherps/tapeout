@@ -1,0 +1,113 @@
+"""Open-set Scalar[L], StructValue[L], and factory Protocols for generated types.
+
+Core ``tapeout`` intentionally defines NO hardcoded domain or primitive scalar types
+(no built-in ``F64``/``F32``/``Bool``/etc.). Types form an open set produced by codegen;
+any generated ``Scalar`` subclass implementing ``_make_value`` / ``_make_event`` /
+``_make_external`` gets first-class static typing with ``Graph.add_external``,
+``Graph.add_external_tensor``, ``StructValue._field``, and ``NodeOutputs``.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Generic, Protocol, Self
+
+from typing_extensions import TypeVar
+
+from tapeout.ir.nodes import FieldAccess
+from tapeout.ir.refs import EventRef, Link, OutputRef
+from tapeout.ir.tags import Tags
+from tapeout.types.edge import Edge, make_linked_event_ref
+from tapeout.types.links import Event, External, Value
+
+if TYPE_CHECKING:
+    from tapeout.ir.graph import Graph
+
+L = TypeVar("L", covariant=True, bound=Value, default=Value)
+_ValT = TypeVar("_ValT", covariant=True, bound="Scalar[Value]")
+_EvT = TypeVar("_EvT", covariant=True, bound="Scalar[Event]")
+_ExtT = TypeVar("_ExtT", covariant=True, bound="Edge[External]")
+
+
+class ScalarFactory(Protocol[_ValT]):
+    """Structural protocol satisfied by any generated ``Scalar`` class (open type set)."""
+
+    @classmethod
+    def type_name(cls) -> str: ...
+
+    @classmethod
+    def _make_value(cls, ref: Link, graph: Graph, *, tags: Tags | None = None) -> _ValT: ...
+
+
+class EventScalarFactory(Protocol[_EvT]):
+    """Structural protocol satisfied by any generated ``Scalar`` class for event outputs."""
+
+    @classmethod
+    def _make_event(cls, ref: EventRef, graph: Graph, *, tags: Tags | None = None) -> _EvT: ...
+
+
+class ExternalFactory(Protocol[_ExtT]):
+    """Structural protocol satisfied by any generated scalar class supporting externals."""
+
+    @classmethod
+    def _make_external(cls, name: str, graph: Graph) -> _ExtT: ...
+
+
+class Scalar(Edge[L], Generic[L]):
+    """Base class for all generated scalar and struct-value edges in a Tapeout graph.
+
+    ``L`` is covariant with ``External < Event < Value`` and default ``Value``:
+    a bare annotation ``Price`` accepts plain outputs, events, and externals alike.
+    """
+
+    def __init__(self, ref: Link, graph: Graph, *, tags: Tags | None = None) -> None:
+        super().__init__(ref, graph, tags=tags)
+
+    @classmethod
+    def type_name(cls) -> str:
+        return cls.__name__
+
+    @classmethod
+    def _make_value(cls, ref: Link, graph: Graph, *, tags: Tags | None = None) -> Scalar[Value]:
+        return cls(ref, graph, tags=tags)
+
+    @classmethod
+    def _make_event(
+        cls, ref: EventRef, graph: Graph, *, tags: Tags | None = None
+    ) -> Scalar[Event]:
+        return cls(ref, graph, tags=tags)  # type: ignore[return-value]
+
+    def split(self) -> Self:
+        return type(self)(self.ref, self._graph)
+
+    def trigger_like(self, event_source: Edge[Event]) -> Scalar[Event]:
+        """Attach ``event_source``'s trigger to this scalar's data."""
+        linked_ref = make_linked_event_ref(self, event_source)
+        return type(self)._make_event(linked_ref, self._graph)
+
+
+class StructValue(Scalar[L], Generic[L]):
+    """Base class for generated C++ struct edges exposing typed field projections."""
+
+    def _field[F: Scalar[Value]](self, field_name: str, field_type: ScalarFactory[F]) -> F:
+        node = FieldAccess(
+            source=self.ref,
+            field_name=field_name,
+            field_type=field_type.type_name(),
+        )
+        node_id = self._graph.add_node(node)
+        return field_type._make_value(OutputRef(node_id=node_id, port="field"), self._graph)
+
+
+def output_scalar[S: Scalar[Value]](
+    graph: Graph, node_id: int, port: str, scalar_type: ScalarFactory[S]
+) -> S:
+    """Wrap a node output port as a typed scalar handle."""
+    return scalar_type._make_value(OutputRef(node_id=node_id, port=port), graph)
+
+
+def event_scalar[E: Scalar[Event]](
+    graph: Graph, node_id: int, port: str, scalar_type: EventScalarFactory[E]
+) -> E:
+    """Wrap a node event output port as an event-linked scalar handle."""
+    out_ref = OutputRef(node_id=node_id, port=port)
+    return scalar_type._make_event(EventRef(trigger=out_ref, data=out_ref), graph)
