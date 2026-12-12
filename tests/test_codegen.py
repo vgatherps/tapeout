@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import BaseModel, ValidationError
 
 from tapeout import ExternalRef, Graph
 from tapeout.codegen import (
@@ -48,24 +49,48 @@ def test_generate_bundle_from_real_cpp_basic_registry(tmp_path: Path) -> None:
     m = _import_module_from_path("_tapeout_test_basic_gen", mod_path)
     assert registry.fingerprint == m.REGISTRY_HASH
 
+    # Generated param structs are frozen Pydantic BaseModels with extra="forbid"
+    assert issubclass(m.ConstantInit, BaseModel)
+    init_cfg = m.ConstantInit(value=100)
+    assert init_cfg.value == 100.0
+    assert m.ConstantInit.model_validate_json('{"value": 100.0}') == init_cfg
+    with pytest.raises(ValidationError):
+        init_cfg.value = 200.0
+    with pytest.raises(ValidationError):
+        m.ConstantInit(value=1.0, bogus=2.0)
+    with pytest.raises(ValidationError, match="expected float"):
+        m.ConstantInit(value=True)
+    with pytest.raises(ValidationError, match="expected float"):
+        m.ConstantInit(value="1.0")
+
     with Graph() as g:
         px = m.F64.external("px")
         tick = m.Unit.external("tick")
-        thresh = m.Constant(params=m.ConstantInit(value=100.0))
+        # 1-arg nodes accept BOTH positional and keyword (with exact C++ param port name)
+        thresh = m.Constant(init_cfg)
+        thresh_kw = m.Constant(init_data=m.ConstantInit(value=100.0))
+        assert thresh.ref == thresh_kw.ref
+
         summed = m.Add(a=px, b=thresh)
+        # Multi-arg nodes remain strictly keyword-only
+        with pytest.raises(TypeError):
+            m.Add(px, thresh)
+
         # Scalar inputs strip triggers via data_of, so plain & trigger_like edges deduplicate!
         summed_dup = m.Add(a=summed, b=thresh)
         summed_dup_ev = m.Add(a=summed.trigger_like(tick), b=thresh)
         assert summed_dup.ref == summed_dup_ev.ref
 
         alert = m.ThresholdAlert(threshold=thresh, value=summed).tag("risk").unique_name("alert_0")
-        logged = m.EventLogger(log=alert.alert)
+        logged = m.EventLogger(alert.alert)
         # Raw ExternalRef is also accepted on event ports (consistent with Edge.is_event)
         raw_px = m.F64(ExternalRef("px"), g)
         _ = m.EventLogger(log=raw_px)
 
-        counted = m.Counter(trigger=tick, new_value=px, params=1.5)
-        inter = m.Interleaved(input=counted)
+        # Counter uses exact C++ param port name `initial`
+        counted = m.Counter(trigger=tick, new_value=px, initial=1.5)
+        inter = m.Interleaved(counted)
+        assert m.Interleaved(input=counted).node_id == inter.node_id
 
         g.add_trigger_group("ticks", [px, tick])
         g.add_output("logged", logged)
@@ -78,15 +103,15 @@ def test_generate_bundle_from_real_cpp_basic_registry(tmp_path: Path) -> None:
 
     # Runtime validation
     with pytest.raises(TypeError, match="requires an event or external"):
-        m.EventLogger(log=summed)
+        m.EventLogger(summed)
     with pytest.raises(TypeError, match="expected F64"):
         m.Add(a=tick, b=px)
     with pytest.raises(TypeError, match="Graph or None"):
-        m.Constant(params=m.ConstantInit(value=1.0), graph="not-a-graph")
-    with pytest.raises(TypeError, match="expected float"):
-        m.ConstantInit(value=True)
+        m.Constant(m.ConstantInit(value=1.0), graph="not-a-graph")
     with pytest.raises(TypeError, match="expected ConstantInit"):
-        m.Constant(params=1.0, graph=g)
+        m.Constant(1.0, graph=g)
+    with pytest.raises(TypeError, match="expected float"):
+        m.Counter(trigger=tick, new_value=px, initial=True, graph=g)
 
     # Strict JSON output: scalar inputs use plain {"ext": "px"} (not wrapped EventRef!)
     serialized = json.loads(g.to_json())
@@ -128,8 +153,9 @@ def test_generated_bundle_split_empty_and_shadowing_pass_strict_mypy_and_ruff(
     empty_bundle = tmp_path / "empty_bundle.py"
     empty_bundle.write_text(generate_bundle(empty_reg), encoding="utf-8")
 
-    # 4. Adversarial registry: types named Event/Scalar/Graph/NodeCall, 0-field param struct,
-    #    port named output_scalar, and nasty docstrings with triple quotes & backslashes!
+    # 4. Adversarial registry: user types named Event/Scalar/Graph/BaseModel/ConfigDict,
+    #    node named NodeCall, 0-field param struct, input port named `params` & `output_scalar`,
+    #    and nasty docstrings with triple quotes & backslashes!
     shadow_reg = {
         "schema_version": 2,
         "types": [
@@ -141,6 +167,8 @@ def test_generated_bundle_split_empty_and_shadowing_pass_strict_mypy_and_ruff(
             },
             {"name": "Scalar", "cpp_type": "user::Scalar", "kind": "builtin"},
             {"name": "Graph", "cpp_type": "user::Graph", "kind": "builtin"},
+            {"name": "BaseModel", "cpp_type": "user::BaseModel", "kind": "builtin"},
+            {"name": "ConfigDict", "cpp_type": "user::ConfigDict", "kind": "builtin"},
         ],
         "nodes": [
             {
@@ -149,6 +177,18 @@ def test_generated_bundle_split_empty_and_shadowing_pass_strict_mypy_and_ruff(
                 "has_state": False,
                 "params": {"cpp_type": "user::EmptyCfg", "type": "struct", "fields": []},
                 "methods": [
+                    {
+                        "kind": "init",
+                        "name": "init",
+                        "ports": [
+                            {
+                                "name": "cfg",
+                                "access": "read",
+                                "kind": "param",
+                                "type": "struct",
+                            }
+                        ],
+                    },
                     {
                         "kind": "compute",
                         "name": "compute",
@@ -160,13 +200,19 @@ def test_generated_bundle_split_empty_and_shadowing_pass_strict_mypy_and_ruff(
                                 "type": "user::Event",
                             },
                             {
+                                "name": "params",
+                                "access": "read",
+                                "kind": "scalar",
+                                "type": "BaseModel",
+                            },
+                            {
                                 "name": "out",
                                 "access": "write",
                                 "kind": "scalar",
                                 "type": "Scalar",
                             },
                         ],
-                    }
+                    },
                 ],
             }
         ],
@@ -195,7 +241,13 @@ from basic_pkg import (
     ThresholdAlertOutputs,
     Unit,
 )
-from shadow_bundle import EmptyCfg, Event as UserEvent, NodeCall as UserNode, Scalar as UserScalar
+from shadow_bundle import (
+    BaseModel as UserBaseModel,
+    EmptyCfg,
+    Event as UserEvent,
+    NodeCall as UserNode,
+    Scalar as UserScalar,
+)
 from tapeout import Event, External, Graph, Tensor2D, Value
 
 
@@ -208,8 +260,10 @@ def build() -> Graph:
         assert_type(tick, Unit[External])
         assert_type(mat, Tensor2D[F64[Value], External])
 
-        c = Constant(params=ConstantInit(value=1.0))
+        c = Constant(ConstantInit(value=1.0))
+        c_kw = Constant(init_data=ConstantInit(value=1.0))
         s = Add(a=px, b=c)
+        assert_type(c_kw, F64[Value])
         assert_type(s, F64[Value])
 
         ta = ThresholdAlert(threshold=c, value=s)
@@ -217,9 +271,9 @@ def build() -> Graph:
         assert_type(ta.output, F64[Value])
         assert_type(ta.alert, F64[Event])
 
-        log = EventLogger(log=ta.alert)
-        cnt = Counter(trigger=tick, new_value=px, params=0.0)
-        inter = Interleaved(input=cnt)
+        log = EventLogger(ta.alert)
+        cnt = Counter(trigger=tick, new_value=px, initial=0.0)
+        inter = Interleaved(cnt)
         assert_type(log, F64[Value])
         assert_type(inter, InterleavedOutputs)
 
@@ -227,7 +281,8 @@ def build() -> Graph:
         assert_type(AbsAdd(a=ax, b=ax), AbsF64[Value])
 
         ue = g.add_external("ue", UserEvent)
-        us = UserNode(output_scalar=ue, params=EmptyCfg())
+        ub = g.add_external("ub", UserBaseModel)
+        us = UserNode(output_scalar=ue, params=ub, cfg=EmptyCfg())
         assert_type(us, UserScalar[Value])
     return g
 """,
@@ -295,6 +350,19 @@ def test_open_set_custom_struct_types_overflow_and_sink(tmp_path: Path) -> None:
                 },
                 "methods": [
                     {
+                        "kind": "init",
+                        "name": "init",
+                        "static": True,
+                        "ports": [
+                            {
+                                "name": "cfg",
+                                "access": "read",
+                                "kind": "param",
+                                "type": "struct",
+                            }
+                        ],
+                    },
+                    {
                         "kind": "compute",
                         "name": "compute",
                         "static": True,
@@ -312,7 +380,7 @@ def test_open_set_custom_struct_types_overflow_and_sink(tmp_path: Path) -> None:
                                 "type": "trading::Price",
                             },
                         ],
-                    }
+                    },
                 ],
             },
             {
@@ -348,23 +416,23 @@ def test_open_set_custom_struct_types_overflow_and_sink(tmp_path: Path) -> None:
         q = g.add_external("q", m.Quote)
         assert q.bid.type_name() == "trading::Price"
         cfg = m.PulseCfg(count=3, delta=-2, scale=1.5, enabled=True, label="main")
-        ev = m.Pulse(q=q, params=cfg)
+        ev = m.Pulse(q=q, cfg=cfg)
         assert ev.is_event and not ev.is_external
-        sink = m.AuditSink(ev=ev).unique_name("audit")
+        sink = m.AuditSink(ev).unique_name("audit")
         assert g.get_by_unique_name("audit", type(sink)) is sink
 
-    # Numeric range & overflow checks
-    with pytest.raises(ValueError, match="u64"):
+    # Numeric range, overflow, and strict type checks via Pydantic ValidationError
+    with pytest.raises(ValidationError, match="u64"):
         m.PulseCfg(count=-1, delta=0, scale=1.0, enabled=True, label="x")
-    with pytest.raises(ValueError, match="u64"):
+    with pytest.raises(ValidationError, match="u64"):
         m.PulseCfg(count=1 << 64, delta=0, scale=1.0, enabled=True, label="x")
-    with pytest.raises(ValueError, match="i64"):
+    with pytest.raises(ValidationError, match="i64"):
         m.PulseCfg(count=1, delta=1 << 63, scale=1.0, enabled=True, label="x")
-    with pytest.raises(ValueError, match="f32"):
+    with pytest.raises(ValidationError, match="f32"):
         m.PulseCfg(count=1, delta=0, scale=1e300, enabled=True, label="x")
-    with pytest.raises(ValueError, match="overflows"):
+    with pytest.raises(ValidationError, match="overflows"):
         m.PulseCfg(count=1, delta=0, scale=10**400, enabled=True, label="x")
-    with pytest.raises(TypeError, match="expected bool"):
+    with pytest.raises(ValidationError, match="expected bool"):
         m.PulseCfg(count=1, delta=0, scale=1.0, enabled=1, label="x")
 
 
@@ -473,9 +541,113 @@ def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> N
                         "cpp_type": "First",
                         "has_state": False,
                         "params": {"cpp_type": "ns::Foo", "type": "struct", "fields": []},
-                        "methods": [],
+                        "methods": [
+                            {
+                                "kind": "init",
+                                "name": "init",
+                                "ports": [_port("cfg", "read", "param", "struct")],
+                            }
+                        ],
                     },
                     {"name": "Foo", "cpp_type": "ns::FooNode", "has_state": False, "methods": []},
+                ],
+            }
+        )
+
+    # Param struct field colliding with Pydantic BaseModel member rejected
+    with pytest.raises(ValueError, match="Pydantic BaseModel"):
+        load_registry(
+            {
+                "schema_version": 2,
+                "types": [],
+                "nodes": [
+                    {
+                        "name": "BadParam",
+                        "cpp_type": "BadParam",
+                        "has_state": False,
+                        "params": {
+                            "cpp_type": "ns::BadCfg",
+                            "type": "struct",
+                            "fields": [{"name": "model_config", "type": "f64"}],
+                        },
+                        "methods": [
+                            {
+                                "kind": "init",
+                                "name": "init",
+                                "ports": [_port("cfg", "read", "param", "struct")],
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+
+    # node.params declared without corresponding param port in methods rejected
+    with pytest.raises(ValueError, match="without a corresponding param port"):
+        load_registry(
+            {
+                "schema_version": 2,
+                "types": [],
+                "nodes": [
+                    {
+                        "name": "MissingParamPort",
+                        "cpp_type": "MissingParamPort",
+                        "has_state": False,
+                        "params": {"cpp_type": "double", "type": "f64"},
+                        "methods": [],
+                    }
+                ],
+            }
+        )
+
+    # param port declared without node.params rejected
+    with pytest.raises(ValueError, match="without node.params"):
+        load_registry(
+            {
+                "schema_version": 2,
+                "types": [],
+                "nodes": [
+                    {
+                        "name": "StrayParamPort",
+                        "cpp_type": "StrayParamPort",
+                        "has_state": False,
+                        "methods": [
+                            {
+                                "kind": "init",
+                                "name": "init",
+                                "ports": [_port("initial", "read", "param", "f64")],
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+
+    # param port colliding with scalar input port rejected
+    with pytest.raises(ValueError, match="collides with an input port"):
+        load_registry(
+            {
+                "schema_version": 2,
+                "types": [{"name": "F64", "cpp_type": "double", "kind": "builtin"}],
+                "nodes": [
+                    {
+                        "name": "DupParamInput",
+                        "cpp_type": "DupParamInput",
+                        "has_state": False,
+                        "params": {"cpp_type": "double", "type": "f64"},
+                        "methods": [
+                            {
+                                "kind": "init",
+                                "name": "init",
+                                "ports": [_port("x", "read", "param", "f64")],
+                            },
+                            {
+                                "kind": "compute",
+                                "name": "compute",
+                                "ports": [_port("x", "read", "scalar", "F64")],
+                            },
+                        ],
+                    }
                 ],
             }
         )

@@ -45,6 +45,27 @@ RESERVED_NODE_OUTPUT_PORTS: frozenset[str] = frozenset(
     }
 )
 
+RESERVED_PARAM_FIELDS: frozenset[str] = frozenset(
+    {
+        "model_computed_fields",
+        "model_config",
+        "model_construct",
+        "model_copy",
+        "model_dump",
+        "model_dump_json",
+        "model_extra",
+        "model_fields",
+        "model_fields_set",
+        "model_json_schema",
+        "model_parametrized_name",
+        "model_post_init",
+        "model_rebuild",
+        "model_validate",
+        "model_validate_json",
+        "model_validate_strings",
+    }
+)
+
 
 def unqualified_cpp_name(cpp_name: str) -> str:
     """Strip outer C++ namespace prefixes while respecting ``<...>`` template nesting."""
@@ -170,6 +191,7 @@ class ResolvedNodePorts:
     scalar_inputs: tuple[PortSpec, ...]
     event_inputs: tuple[PortSpec, ...]
     outputs: tuple[PortSpec, ...]
+    param_port_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -193,10 +215,40 @@ def resolve_node_ports(
     scalar_inputs: dict[str, PortSpec] = {}
     event_inputs: dict[str, PortSpec] = {}
     outputs: dict[str, PortSpec] = {}
+    param_port_name: str | None = None
 
     for method in node.methods:
         for port in method.ports:
             if port.kind == "param":
+                if port.access != "read":
+                    raise ValueError(
+                        f"node '{node.name}' param port '{port.name}' must have access='read'"
+                    )
+                require_python_identifier(port.name, context=f"node '{node.name}' param port")
+                if port.name == "graph":
+                    raise ValueError(
+                        f"node '{node.name}' param port 'graph' collides with reserved kwarg"
+                    )
+                if port.name in disallowed_input_names:
+                    raise ValueError(
+                        f"node '{node.name}' param port {port.name!r} collides with generated "
+                        f"type/param symbol"
+                    )
+                if node.params is None:
+                    raise ValueError(
+                        f"node '{node.name}' declares param port {port.name!r} without node.params"
+                    )
+                if port.type != node.params.type:
+                    raise ValueError(
+                        f"node '{node.name}' param port '{port.name}' type {port.type!r} "
+                        f"does not match node.params.type {node.params.type!r}"
+                    )
+                if param_port_name is not None and param_port_name != port.name:
+                    raise ValueError(
+                        f"node '{node.name}' declares multiple param port names: "
+                        f"{param_port_name!r} vs {port.name!r}"
+                    )
+                param_port_name = port.name
                 continue
             require_python_identifier(port.name, context=f"node '{node.name}' port")
             if port.type not in known_types:
@@ -208,10 +260,6 @@ def resolve_node_ports(
                 if port.name == "graph":
                     raise ValueError(
                         f"node '{node.name}' input port 'graph' collides with reserved kwarg"
-                    )
-                if node.params is not None and port.name == "params":
-                    raise ValueError(
-                        f"node '{node.name}' input port 'params' collides with node params kwarg"
                     )
                 if port.name in disallowed_input_names:
                     raise ValueError(
@@ -253,6 +301,17 @@ def resolve_node_ports(
                     )
                 outputs[port.name] = port
 
+    if node.params is not None and param_port_name is None:
+        raise ValueError(
+            f"node '{node.name}' declares params without a corresponding param port in methods"
+        )
+    if param_port_name is not None and (
+        param_port_name in scalar_inputs or param_port_name in event_inputs
+    ):
+        raise ValueError(
+            f"node '{node.name}' param port {param_port_name!r} collides with an input port"
+        )
+
     overlap = (set(scalar_inputs) | set(event_inputs)) & set(outputs)
     if overlap:
         raise ValueError(
@@ -271,6 +330,7 @@ def resolve_node_ports(
         scalar_inputs=tuple(scalar_inputs.values()),
         event_inputs=tuple(event_inputs.values()),
         outputs=tuple(outputs.values()),
+        param_port_name=param_port_name,
     )
 
 
@@ -287,9 +347,10 @@ def _parse_params(raw: dict[str, Any], *, node_name: str) -> ParamsSpec:
             fname = require_python_identifier(
                 str(f["name"]), context=f"param struct '{cpp_type}' field"
             )
-            if fname.startswith("_"):
+            if fname.startswith("_") or fname in RESERVED_PARAM_FIELDS:
                 raise ValueError(
-                    f"param struct '{cpp_type}' field {fname!r} must not start with '_'"
+                    f"param struct '{cpp_type}' field {fname!r} collides with reserved "
+                    f"Pydantic BaseModel member"
                 )
             if fname in seen:
                 raise ValueError(f"duplicate field {fname!r} in param struct '{cpp_type}'")

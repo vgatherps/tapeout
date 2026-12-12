@@ -43,16 +43,22 @@ def generate_bundle(source: RegistrySpec | dict[str, Any] | str | Path) -> str:
     ]
 
     stdlib_imports: list[str] = []
-    if param_structs:
-        stdlib_imports.append("from dataclasses import dataclass as _to_dataclass")
+    if has_param_fields:
+        stdlib_imports.append("from typing import Any as _to_Any")
     if has_types:
         stdlib_imports.append("from typing import Generic as _to_Generic")
     if stdlib_imports:
         header.append("")
         header.extend(stdlib_imports)
 
+    third_party: list[str] = []
+    if param_structs:
+        third_party.append("import pydantic as _to_pydantic")
     if has_types:
-        header.extend(["", "from typing_extensions import TypeVar as _to_TypeVar"])
+        third_party.append("from typing_extensions import TypeVar as _to_TypeVar")
+    if third_party:
+        header.append("")
+        header.extend(third_party)
 
     local_imports: list[str] = []
     if has_types or has_nodes:

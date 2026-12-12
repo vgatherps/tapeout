@@ -60,17 +60,18 @@ def render_node_block(
                 )
         blocks.append("\n".join(cls_lines))
 
-    sig_params: list[str] = []
+    arg_params: list[str] = []
     for p in ports.scalar_inputs:
-        sig_params.append(f"{p.name}: {type_py_names[p.type]}")
+        arg_params.append(f"{p.name}: {type_py_names[p.type]}")
     for p in ports.event_inputs:
-        sig_params.append(f"{p.name}: {type_py_names[p.type]}[_to.Event]")
+        arg_params.append(f"{p.name}: {type_py_names[p.type]}[_to.Event]")
     if node.params is not None:
+        if ports.param_port_name is None:
+            raise ValueError(f"node '{node.name}' params missing resolved param_port_name")
         if node.params.is_struct:
-            sig_params.append(f"params: {node.params.python_struct_name}")
+            arg_params.append(f"{ports.param_port_name}: {node.params.python_struct_name}")
         else:
-            sig_params.append(f"params: {PARAM_PYTHON_TYPE[node.params.type]}")
-    sig_params.append("graph: _to.Graph | None = None")
+            arg_params.append(f"{ports.param_port_name}: {PARAM_PYTHON_TYPE[node.params.type]}")
 
     if len(ports.outputs) == 0:
         ret_type = "_to.NodeOutputs"
@@ -83,10 +84,21 @@ def render_node_block(
 
     exports.append(node.name)
     doc = node.doc or f"Create a `{node.name}` node (`{node.cpp_type}`)."
+    if len(arg_params) == 1:
+        sig_lines = [
+            f"    {arg_params[0]},",
+            "    *,",
+            "    graph: _to.Graph | None = None,",
+        ]
+    else:
+        sig_lines = [
+            "    *,",
+            *(f"    {sp}," for sp in arg_params),
+            "    graph: _to.Graph | None = None,",
+        ]
     fn_lines = [
         f"def {node.name}(",
-        "    *,",
-        *(f"    {sp}," for sp in sig_params),
+        *sig_lines,
         f") -> {ret_type}:",
         f"    {docstring_literal(doc)}",
     ]
@@ -106,11 +118,13 @@ def render_node_block(
         fn_lines.append("    _to_g = _to_rt.validate_and_resolve_graph(graph)")
 
     if node.params is not None:
+        assert ports.param_port_name is not None
+        pname = ports.param_port_name
         expected_expr = (
             node.params.python_struct_name if node.params.is_struct else repr(node.params.type)
         )
         fn_lines.append(
-            f"    _to_params = _to_rt.encode_param('params', params, {expected_expr})"
+            f"    _to_params = _to_rt.encode_param({pname!r}, {pname}, {expected_expr})"
         )
 
     fn_lines.append("    _to_nid = _to_g.add_node(")
