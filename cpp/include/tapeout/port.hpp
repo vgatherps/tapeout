@@ -1,5 +1,6 @@
 #pragma once
 
+#include <tapeout/name.hpp>
 #include <tapeout/value.hpp>
 
 #include <concepts>
@@ -24,27 +25,12 @@ struct FixedString {
     }
 };
 
-constexpr bool is_ascii_identifier(std::string_view name) {
-    if (name.empty()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < name.size(); ++i) {
-        const char c = name[i];
-        const bool letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-        const bool digit = c >= '0' && c <= '9';
-        if (!letter && !(digit && i > 0)) {
-            return false;
-        }
-    }
-    return true;
-}
-
 template <FixedString Name>
 consteval bool check_port_name() {
     constexpr std::size_t length = sizeof(Name.data) - 1;
     static_assert(Name.data[length] == '\0', "tapeout: a port name must end in a null character");
     if constexpr (Name.data[length] == '\0') {
-        static_assert(is_ascii_identifier(std::string_view{Name.data, length}),
+        static_assert(is_identifier(std::string_view{Name.data, length}),
                       "tapeout: every port name is an ASCII identifier");
     }
     return true;
@@ -72,7 +58,8 @@ public:
     ReadPort& operator=(const ReadPort&) = delete;
 
     bool is_valid() const noexcept { return Value<T>::is_valid(value_); }
-    const T* valid_ref() const noexcept { return is_valid() ? __builtin_addressof(value_) : nullptr; }
+    const T* valid_ref() const & noexcept { return is_valid() ? __builtin_addressof(value_) : nullptr; }
+    const T* valid_ref() const && requires pass_by_value_v<T> = delete;
     std::optional<T> valid_copy() const
         requires std::is_copy_constructible_v<T>
     {
@@ -81,16 +68,18 @@ public:
         }
         return std::nullopt;
     }
-    const T& get() const noexcept
+    const T& get() const & noexcept
         requires Value<T>::always_loadable
     {
         return value_;
     }
-    const T& operator*() const noexcept
+    const T& get() const && requires pass_by_value_v<T> = delete;
+    const T& operator*() const & noexcept
         requires Value<T>::always_loadable
     {
         return value_;
     }
+    const T& operator*() const && requires pass_by_value_v<T> = delete;
 
 private:
     Storage value_;
@@ -146,8 +135,10 @@ public:
     template <std::same_as<T> U>
     explicit ParamPort(const U& value) : value_(value) {}
 
-    const T& operator*() const noexcept { return value_; }
-    const T* operator->() const noexcept { return __builtin_addressof(value_); }
+    const T& operator*() const & noexcept { return value_; }
+    const T& operator*() const && = delete;
+    const T* operator->() const & noexcept { return __builtin_addressof(value_); }
+    const T* operator->() const && = delete;
 
 private:
     T value_;

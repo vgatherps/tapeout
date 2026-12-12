@@ -278,8 +278,6 @@ consteval bool check_ports(PortList<Args...>) {
     if constexpr (!ports) {
         return false;
     } else {
-        constexpr bool named = (is_identifier(Args::port_name) && ...);
-        static_assert(named, "tapeout: every port name is an ASCII identifier");
         constexpr bool allowed = (!is_python_keyword(Args::port_name) && ...);
         static_assert(allowed, "tapeout: node short names, port names and param field names are not Python keywords");
         constexpr bool unique = [] {
@@ -309,7 +307,7 @@ consteval bool check_ports(PortList<Args...>) {
         } else {
             static_assert(events_ok, "tapeout: init and compute take no EventIn");
         }
-        if constexpr (!named || !allowed || !unique || !result_ok || !params_ok || !events_ok) {
+        if constexpr (!allowed || !unique || !result_ok || !params_ok || !events_ok) {
             return false;
         } else {
             return all_of(check_port_type<Args>()...);

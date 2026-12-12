@@ -1,6 +1,6 @@
 #pragma once
 
-#include <tapeout/type_name.hpp>
+#include <tapeout/name.hpp>
 
 #include <boost/pfr/core.hpp>
 #include <boost/pfr/core_name.hpp>
@@ -15,21 +15,6 @@ namespace detail {
 constexpr std::string_view qualifier(std::string_view name) {
     const std::size_t sep = name.rfind("::");
     return sep == std::string_view::npos ? std::string_view{} : name.substr(0, sep);
-}
-
-constexpr bool is_identifier(std::string_view name) {
-    if (name.empty()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < name.size(); ++i) {
-        const char c = name[i];
-        const bool letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-        const bool digit = c >= '0' && c <= '9';
-        if (!letter && !(digit && i > 0)) {
-            return false;
-        }
-    }
-    return true;
 }
 
 // Identifiers joined by "::".

@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 namespace port_fixture {
 
@@ -164,6 +165,25 @@ static_assert(!std::is_copy_assignable_v<tapeout::In<Reading, "input">>);
 static_assert(!std::is_copy_assignable_v<tapeout::Out<double, "output">>);
 static_assert(!std::is_copy_assignable_v<tapeout::EventIn<double, "event_in">>);
 static_assert(!std::is_copy_assignable_v<tapeout::EventOut<double, "event_out">>);
+
+template <class P>
+concept CanBorrowTemporary = requires { std::declval<P>().get(); } || requires { *std::declval<P>(); } ||
+                             requires { std::declval<P>().valid_ref(); } || requires { std::declval<P>().operator->(); };
+
+static_assert(!CanBorrowTemporary<tapeout::In<double, "input">>);
+static_assert(!CanBorrowTemporary<const tapeout::EventIn<float, "event">>);
+static_assert(!CanBorrowTemporary<tapeout::In<SmallPoint, "point">>);
+static_assert(!CanBorrowTemporary<tapeout::Param<Settings, "settings">>);
+
+TEST_CASE("temporary ports can copy a snapshot or borrow external storage") {
+    double number = 3.0;
+    CHECK(tapeout::In<double, "input">{number}.valid_copy() == 3.0);
+
+    HiddenAddress storage{1.5};
+    CHECK(tapeout::In<HiddenAddress, "input">{storage}.valid_ref() == std::addressof(storage));
+    CHECK(std::addressof(tapeout::EventIn<HiddenAddress, "event">{storage}.get()) == std::addressof(storage));
+    CHECK(std::addressof(*tapeout::In<HiddenAddress, "input">{storage}) == std::addressof(storage));
+}
 
 TEST_CASE("PassByValue read ports snapshot values directly") {
     double storage = 1.5;
