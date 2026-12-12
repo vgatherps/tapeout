@@ -1,4 +1,9 @@
-"""Declarative specification models for generated Python magic and fluent methods."""
+"""Declarative specification models for generated Python magic and fluent methods.
+
+Codegen emits only a thin typed dispatch layer (static annotations, ``@overload`` stubs,
+runtime ``isinstance`` checks, and ``NotImplemented`` / ``TypeError`` fallbacks) delegating
+to handwritten Python functions specified as ``"module.path:function_name"``.
+"""
 
 from __future__ import annotations
 
@@ -7,11 +12,12 @@ import importlib.util
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
 
 from tapeout.codegen.registry import require_module_path, require_python_identifier
 
-LiteralPyType = Literal["int", "float", "bool", "str"]
+BUILTIN_ARG_TYPES: frozenset[str] = frozenset({"int", "float", "bool", "str"})
+
+FORBIDDEN_DUNDERS: frozenset[str] = frozenset({"__eq__", "__ne__", "__bool__"})
 
 UNARY_DUNDERS: frozenset[str] = frozenset(
     {
@@ -41,8 +47,6 @@ BINARY_DUNDERS: frozenset[str] = frozenset(
         "__le__",
         "__gt__",
         "__ge__",
-        "__eq__",
-        "__ne__",
     }
 )
 
@@ -66,96 +70,62 @@ REFLECTED_DUNDERS: frozenset[str] = frozenset(
 
 ALLOWED_DUNDERS: frozenset[str] = UNARY_DUNDERS | BINARY_DUNDERS | REFLECTED_DUNDERS
 
-
-@dataclass(frozen=True)
-class LiteralSpec:
-    """Declares how Python literal values are lifted into a generated Tapeout value type.
-
-    Example::
-
-        LiteralSpec(py_types=("float", "int"), node="Constant", cast="float")
-
-    When ``node`` takes a single-field param struct (e.g. ``ConstantInit(value: f64)``),
-    ``param_field`` is inferred automatically if omitted.
-    """
-
-    py_types: tuple[LiteralPyType, ...]
-    node: str
-    param_field: str | None = None
-    cast: LiteralPyType | None = None
-
-    def __post_init__(self) -> None:
-        if not self.py_types:
-            raise ValueError("LiteralSpec.py_types must be non-empty")
-        valid = {"int", "float", "bool", "str"}
-        seen: set[str] = set()
-        for pt in self.py_types:
-            if pt not in valid:
-                raise ValueError(f"unsupported LiteralSpec py_type {pt!r}")
-            if pt in seen:
-                raise ValueError(f"duplicate LiteralSpec py_type {pt!r}")
-            seen.add(pt)
-        require_python_identifier(self.node, context="LiteralSpec.node")
-        if self.param_field is not None:
-            require_python_identifier(self.param_field, context="LiteralSpec.param_field")
-        if self.cast is not None and self.cast not in valid:
-            raise ValueError(f"unsupported LiteralSpec cast {self.cast!r}")
+type ArgTypeSpec = str | tuple[str, ...]
 
 
-@dataclass(frozen=True)
-class NodeTarget:
-    """Binds a generated method overload directly to a registered C++ node factory.
-
-    ``ports`` lists the C++ node's input port names in ``(self, *method_params)`` order.
-    """
-
-    node: str
-    ports: tuple[str, ...]
-
-    def __post_init__(self) -> None:
-        require_python_identifier(self.node, context="NodeTarget.node")
-        if not self.ports:
-            raise ValueError(f"NodeTarget({self.node!r}) must bind at least one port for 'self'")
-        seen: set[str] = set()
-        for p in self.ports:
-            require_python_identifier(p, context=f"NodeTarget({self.node!r}) port")
-            if p in seen:
-                raise ValueError(f"NodeTarget({self.node!r}) has duplicate port {p!r}")
-            seen.add(p)
+def parse_target(target: str) -> tuple[str, str]:
+    """Parse and validate a ``'module.path:function_name'`` target reference."""
+    if ":" not in target:
+        raise ValueError(
+            f"target {target!r} must be in 'module.path:function_name' format"
+        )
+    mod_path, func_name = target.rsplit(":", 1)
+    require_module_path(mod_path, context="magic target module")
+    require_python_identifier(func_name, context="magic target function")
+    return mod_path, func_name
 
 
-@dataclass(frozen=True)
-class CallableTarget:
-    """Escape hatch delegating a generated method overload to a Python helper function."""
-
-    module: str
-    function: str
-
-    def __post_init__(self) -> None:
-        require_module_path(self.module, context="CallableTarget.module")
-        require_python_identifier(self.function, context="CallableTarget.function")
-
-
-type OpTarget = NodeTarget | CallableTarget
+def _normalize_arg_spec(spec: ArgTypeSpec, *, context: str) -> tuple[str, ...]:
+    items = (spec,) if isinstance(spec, str) else tuple(spec)
+    if not items:
+        raise ValueError(f"{context} must specify at least one type")
+    seen: set[str] = set()
+    for item in items:
+        if not item:
+            raise ValueError(f"{context} contains empty type name")
+        if item in seen:
+            raise ValueError(f"{context} contains duplicate type {item!r}")
+        seen.add(item)
+    return items
 
 
 @dataclass(frozen=True)
 class OpOverload:
-    """One typed dispatch overload of an ``OpMethod``.
+    """One typed dispatch overload delegating to a handwritten Python function.
 
-    - ``arg_types``: registered C++ type names for each parameter after ``self``.
-      For a 1-parameter method where ``arg_types`` is omitted (empty), defaults to the
-      owner type at resolution time (convenient for homogeneous binary ops).
-    - ``allow_literals``: per-parameter flags enabling ``LiteralSpec`` coercion.
-    - ``return_type`` / ``return_is_event``: inferred automatically for ``NodeTarget``;
-      required for ``CallableTarget``.
+    - ``target``: ``"module.path:function_name"`` (or relative ``".ops:fn"``).
+    - ``args``: per-parameter allowed types (each a type name or tuple of type names,
+      mixing registered Tapeout types like ``"F64"`` / ``"trading::Spread"`` with
+      Python builtins ``"float"``, ``"int"``, ``"bool"``, ``"str"``).
+      For a 1-parameter method where ``args`` is empty, defaults to the owner type.
+    - ``returns``: registered return value type name (defaults to the owner type).
+    - ``returns_event``: if True, annotates and validates an ``[Event]`` return value.
+    - ``self_event``: if True, annotates ``self`` as ``OwnerType[Event]``.
     """
 
-    target: OpTarget
-    arg_types: tuple[str, ...] = ()
-    allow_literals: tuple[bool, ...] = ()
-    return_type: str | None = None
-    return_is_event: bool = False
+    target: str
+    args: tuple[ArgTypeSpec, ...] = ()
+    returns: str | None = None
+    returns_event: bool = False
+    self_event: bool = False
+
+    def __post_init__(self) -> None:
+        parse_target(self.target)
+        norm = tuple(
+            _normalize_arg_spec(a, context=f"OpOverload({self.target!r}) arg[{i}]")
+            for i, a in enumerate(self.args)
+        )
+        object.__setattr__(self, "args", norm)
 
 
 @dataclass(frozen=True)
@@ -167,10 +137,17 @@ class OpMethod:
     params: tuple[str, ...] = ()
     reflected: str | None = None
     commutative: bool = False
+    reflected_target: str | None = None
     doc: str | None = None
 
     def __post_init__(self) -> None:
         require_python_identifier(self.name, context="OpMethod.name")
+        if self.name in FORBIDDEN_DUNDERS:
+            raise ValueError(
+                f"OpMethod({self.name!r}) is forbidden on graph values to prevent silent "
+                f"Python boolean conversion; use explicit fluent methods (e.g. `.eq()`) or "
+                f"bitwise `&`/`|`/`~` instead"
+            )
         if self.name.startswith("_") and self.name not in ALLOWED_DUNDERS:
             raise ValueError(
                 f"OpMethod name {self.name!r} starts with '_' but is not a supported dunder"
@@ -204,33 +181,63 @@ class OpMethod:
             raise ValueError(
                 f"OpMethod({self.name!r}) sets commutative=True without a reflected method"
             )
+        if self.reflected_target is not None:
+            if self.reflected is None:
+                raise ValueError(
+                    f"OpMethod({self.name!r}) sets reflected_target without a reflected method"
+                )
+            if self.commutative:
+                raise ValueError(
+                    f"OpMethod({self.name!r}) cannot combine commutative=True with reflected_target"
+                )
+            parse_target(self.reflected_target)
 
 
 @dataclass(frozen=True)
 class MagicSpec:
     """Top-level declarative magic/fluent method specification for codegen."""
 
-    literals: Mapping[str, LiteralSpec] = field(default_factory=dict)
     types: Mapping[str, tuple[OpMethod, ...]] = field(default_factory=dict)
+
+    @classmethod
+    def merge(cls, *specs: MagicSpec) -> MagicSpec:
+        """Merge multiple ``MagicSpec`` objects, rejecting duplicate method names on a type."""
+        merged: dict[str, list[OpMethod]] = {}
+        seen_by_type: dict[str, set[str]] = {}
+        for spec in specs:
+            for type_name, methods in spec.types.items():
+                dest = merged.setdefault(type_name, [])
+                seen = seen_by_type.setdefault(type_name, set())
+                for m in methods:
+                    for mname in (m.name, *( (m.reflected,) if m.reflected else () )):
+                        if mname in seen:
+                            raise ValueError(
+                                f"MagicSpec.merge collision: {type_name}.{mname} defined twice"
+                            )
+                        seen.add(mname)
+                    dest.append(m)
+        return cls(types={k: tuple(v) for k, v in merged.items()})
 
 
 def unary_op(
     name: str,
-    target: OpTarget,
+    target: str,
     *,
-    return_type: str | None = None,
-    return_is_event: bool = False,
+    returns: str | None = None,
+    returns_event: bool = False,
+    self_event: bool = False,
     doc: str | None = None,
 ) -> OpMethod:
-    """Concise helper for unary magic methods (``__neg__``, ``__abs__``) or 0-arg fluent ops."""
+    """Concise helper for unary magic methods (``__neg__``, ``__invert__``) or 0-arg methods."""
     return OpMethod(
         name=name,
         params=(),
         overloads=(
             OpOverload(
                 target=target,
-                return_type=return_type,
-                return_is_event=return_is_event,
+                returns=returns,
+                returns_event=returns_event,
+                self_event=self_event,
             ),
         ),
         doc=doc,
@@ -239,32 +246,34 @@ def unary_op(
 
 def binary_op(
     name: str,
-    target: OpTarget,
+    target: str,
     *,
+    rhs: ArgTypeSpec | None = None,
+    returns: str | None = None,
+    returns_event: bool = False,
+    self_event: bool = False,
     reflected: str | None = None,
     commutative: bool = False,
-    rhs_type: str | None = None,
-    allow_literal: bool = False,
-    return_type: str | None = None,
-    return_is_event: bool = False,
+    reflected_target: str | None = None,
     doc: str | None = None,
 ) -> OpMethod:
     """Concise helper for single-overload binary magic or fluent methods.
 
-    When ``rhs_type`` is ``None``, it defaults to the owner value type at resolution time.
+    When ``rhs`` is ``None``, defaults to the owner type at resolution time.
     """
     return OpMethod(
         name=name,
         params=("rhs",),
         reflected=reflected,
         commutative=commutative,
+        reflected_target=reflected_target,
         overloads=(
             OpOverload(
                 target=target,
-                arg_types=(rhs_type,) if rhs_type is not None else (),
-                allow_literals=(allow_literal,),
-                return_type=return_type,
-                return_is_event=return_is_event,
+                args=(rhs,) if rhs is not None else (),
+                returns=returns,
+                returns_event=returns_event,
+                self_event=self_event,
             ),
         ),
         doc=doc,

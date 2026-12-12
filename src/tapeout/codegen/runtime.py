@@ -20,6 +20,13 @@ _U64_MAX = (1 << 64) - 1
 _F32_MAX = 3.4028234663852886e38
 
 
+def matches_arg(value: object, types: tuple[type[Any], ...], *, reject_bool: bool = False) -> bool:
+    """Check ``isinstance(value, types)`` while optionally rejecting ``bool`` (subclass of int)."""
+    if reject_bool and isinstance(value, bool):
+        return False
+    return isinstance(value, types)
+
+
 def expect_value[E: Edge[Any]](op_name: str, value: Any, expected_cls: type[E]) -> E:
     """Validate that a CallableTarget returned an instance of ``expected_cls``."""
     if not isinstance(value, expected_cls):

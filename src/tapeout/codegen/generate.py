@@ -7,11 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from tapeout.codegen.magic_gen import (
-    render_literal_helpers,
-    render_type_methods,
-    resolve_magic_spec,
-)
+from tapeout.codegen.magic_gen import render_type_methods, resolve_magic_spec
 from tapeout.codegen.magic_spec import MagicSpec, load_magic_spec
 from tapeout.codegen.nodes_gen import generate_nodes_code, render_node_block
 from tapeout.codegen.params_gen import (
@@ -96,9 +92,6 @@ def generate_bundle(
 
     body_blocks = ["\n".join(preamble)]
     all_exports: list[str] = ["REGISTRY_HASH"]
-
-    if resolved_magic is not None:
-        body_blocks.extend(render_literal_helpers(resolved_magic))
 
     for spec in registry.types:
         methods_code = (
@@ -198,8 +191,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--magic",
+        action="append",
         default=None,
-        help="MagicSpec reference ('path/to/spec.py:SPEC' or 'pkg.mod:SPEC').",
+        help="MagicSpec reference ('path/to/spec.py:SPEC' or 'pkg.mod:SPEC'); repeatable.",
     )
     args = parser.parse_args(argv)
 
@@ -210,22 +204,20 @@ def main(argv: list[str] | None = None) -> int:
 
     raw = sys.stdin.read() if args.input == "-" else Path(args.input).read_text(encoding="utf-8")
     registry = load_registry(raw)
-    magic = load_magic_spec(args.magic) if args.magic is not None else None
+    magic = (
+        MagicSpec.merge(*(load_magic_spec(ref) for ref in args.magic))
+        if args.magic
+        else None
+    )
 
     if args.split_dir is not None:
         out_dir: Path = args.split_dir
         out_dir.mkdir(parents=True, exist_ok=True)
         types_mod = f"{args.package}.types" if args.package else ".types"
         params_mod = f"{args.package}.params" if args.package else ".params"
-        nodes_mod = f"{args.package}.nodes" if args.package else ".nodes"
         (out_dir / "__init__.py").write_text(generate_split_init_code(registry), encoding="utf-8")
         (out_dir / "types.py").write_text(
-            generate_types_code(
-                registry,
-                magic=magic,
-                nodes_module=nodes_mod,
-                params_module=params_mod,
-            ),
+            generate_types_code(registry, magic=magic),
             encoding="utf-8",
         )
         (out_dir / "params.py").write_text(generate_params_code(registry), encoding="utf-8")

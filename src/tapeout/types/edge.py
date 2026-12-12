@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Generic, Self
+from typing import TYPE_CHECKING, Any, Generic, NoReturn, Self
 
 from typing_extensions import TypeVar
 
@@ -20,8 +20,14 @@ L = TypeVar("L", covariant=True, bound=Value, default=Value)
 
 EDGE_HAS_NO_TRUTH_VALUE = (
     "An edge has no value while the graph is built, so it has no truth value: "
-    "`if edge:` would choose one branch for every call. Build the choice into the "
-    "graph instead, e.g. `Select(cond=flag, if_true=a, if_false=b)`."
+    "`if edge:`, `a and b`, `a or b`, or `not a` would choose one branch for every call. "
+    "Build the choice into the graph instead (e.g. bitwise `&`/`|`/`~` or `.select(...)`)."
+)
+
+EDGE_HAS_NO_EQUALITY = (
+    "An edge has no value while the graph is built, so `==` and `!=` are disallowed "
+    "(comparing handles as Python bools silently breaks graph logic). "
+    "Use `a is b` / `a.ref == b.ref` for handle identity, or an explicit graph equality node."
 )
 
 
@@ -74,8 +80,14 @@ class Edge(ABC, Generic[L]):
         else:
             self._tags = Tags(graph.current_namespace_tags())
 
-    def __bool__(self) -> bool:
+    def __bool__(self) -> NoReturn:
         raise TypeError(EDGE_HAS_NO_TRUTH_VALUE)
+
+    def __eq__(self, other: object) -> NoReturn:
+        raise TypeError(EDGE_HAS_NO_EQUALITY)
+
+    def __ne__(self, other: object) -> NoReturn:
+        raise TypeError(EDGE_HAS_NO_EQUALITY)
 
     @property
     def ref(self) -> Link:
@@ -163,8 +175,14 @@ class NodeOutputs:
         self._tags: Tags = graph.node_state(node_id).tag_set.new_tags(ns_tags)
         self._port_cache: dict[str, Any] = {}
 
-    def __bool__(self) -> bool:
+    def __bool__(self) -> NoReturn:
         raise TypeError(EDGE_HAS_NO_TRUTH_VALUE)
+
+    def __eq__(self, other: object) -> NoReturn:
+        raise TypeError(EDGE_HAS_NO_EQUALITY)
+
+    def __ne__(self, other: object) -> NoReturn:
+        raise TypeError(EDGE_HAS_NO_EQUALITY)
 
     @property
     def graph(self) -> Graph:

@@ -3,10 +3,7 @@
 from tapeout.codegen.generate import generate_bundle
 from tapeout.codegen.magic_gen import ResolvedMagicSpec, resolve_magic_spec
 from tapeout.codegen.magic_spec import (
-    CallableTarget,
-    LiteralSpec,
     MagicSpec,
-    NodeTarget,
     OpMethod,
     OpOverload,
     binary_op,
@@ -31,12 +28,9 @@ from tapeout.codegen.registry import (
 from tapeout.codegen.types_gen import generate_types_code
 
 __all__ = [
-    "CallableTarget",
-    "LiteralSpec",
     "MagicSpec",
     "MethodSpec",
     "NodeSpec",
-    "NodeTarget",
     "OpMethod",
     "OpOverload",
     "ParamFieldSpec",

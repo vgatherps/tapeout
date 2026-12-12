@@ -2,18 +2,9 @@
 
 from __future__ import annotations
 
-from tapeout.codegen.magic_gen import (
-    render_literal_helpers,
-    render_type_methods,
-    resolve_magic_spec,
-)
+from tapeout.codegen.magic_gen import render_type_methods, resolve_magic_spec
 from tapeout.codegen.magic_spec import MagicSpec
-from tapeout.codegen.registry import (
-    RegistrySpec,
-    TypeSpec,
-    docstring_literal,
-    require_module_path,
-)
+from tapeout.codegen.registry import RegistrySpec, TypeSpec, docstring_literal
 
 
 def render_type_class(
@@ -92,15 +83,8 @@ def generate_types_code(
     registry: RegistrySpec,
     *,
     magic: MagicSpec | None = None,
-    nodes_module: str | None = None,
-    params_module: str | None = None,
 ) -> str:
     """Generate a standalone Python module defining all value/struct types in ``registry``."""
-    if nodes_module is not None:
-        require_module_path(nodes_module, context="nodes_module")
-    if params_module is not None:
-        require_module_path(params_module, context="params_module")
-
     resolved_magic = resolve_magic_spec(registry, magic) if magic is not None else None
     type_py_names = {t.name: t.python_name for t in registry.types}
     has_types = bool(registry.types)
@@ -138,17 +122,9 @@ def generate_types_code(
         )
 
     body_blocks = ["\n".join(body_preamble)]
-    if resolved_magic is not None:
-        body_blocks.extend(
-            render_literal_helpers(
-                resolved_magic,
-                nodes_module=nodes_module,
-                params_module=params_module,
-            )
-        )
     for spec in registry.types:
         methods_code = (
-            render_type_methods(spec.name, resolved_magic, nodes_module=nodes_module)
+            render_type_methods(spec.name, resolved_magic)
             if resolved_magic is not None
             else ""
         )
