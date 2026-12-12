@@ -24,7 +24,9 @@ from tapeout.codegen import (
 from tapeout.codegen.generate import main as codegen_cli
 from tapeout.codegen.registry import unqualified_cpp_name
 
-BASIC_REGISTRY_PATH = Path(__file__).parent / "fixtures" / "basic_registry.json"
+BASIC_REGISTRY_PATH = (
+    Path(__file__).resolve().parent.parent / "cpp" / "tests" / "golden" / "basic_registry.json"
+)
 
 
 def _import_module_from_path(name: str, path: Path) -> Any:
