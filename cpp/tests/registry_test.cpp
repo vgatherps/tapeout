@@ -3,6 +3,8 @@
 
 #include <tapeout/registry.hpp>
 
+#include <nlohmann/json.hpp>
+
 #include <array>
 #include <fstream>
 #include <ostream>
@@ -160,27 +162,18 @@ TEST_CASE("identical value types from several nodes are merged into one entry") 
     const std::vector<tapeout::NodeDesc> nodes{first, second};
     const tapeout::RegistryResult result = tapeout::registry_json(nodes);
     REQUIRE(result.error.empty());
-    for (const std::string_view name : {"\"name\": \"F64\"", "\"name\": \"Point\""}) {
-        const std::size_t at = result.json.find(name);
-        REQUIRE(at != std::string::npos);
-        CHECK(at == result.json.rfind(name));
-    }
-    CHECK(result.json.find(
-              "    {\n"
-              "      \"name\": \"Point\",\n"
-              "      \"cpp_type\": \"ns::Point\",\n"
-              "      \"kind\": \"struct\",\n"
-              "      \"fields\": [\n"
-              "        {\n"
-              "          \"name\": \"x\",\n"
-              "          \"type\": \"F64\"\n"
-              "        },\n"
-              "        {\n"
-              "          \"name\": \"y\",\n"
-              "          \"type\": \"F64\"\n"
-              "        }\n"
-              "      ]\n"
-              "    }") != std::string::npos);
+    const nlohmann::json doc = nlohmann::json::parse(result.json);
+    CHECK(doc["types"] == nlohmann::json::array({
+                              {{"name", "F64"}, {"cpp_type", "double"}, {"kind", "opaque"}},
+                              {{"name", "Point"},
+                               {"cpp_type", "ns::Point"},
+                               {"kind", "struct"},
+                               {"fields",
+                                nlohmann::json::array({
+                                    {{"name", "x"}, {"type", "F64"}},
+                                    {{"name", "y"}, {"type", "F64"}},
+                                })}},
+                          }));
 }
 
 TEST_CASE("dump_registry reports a failed output stream") {
@@ -223,48 +216,23 @@ TEST_CASE("types are sorted by name whatever order they arrive in") {
     const std::vector<tapeout::NodeDesc> nodes{desc, other};
     const tapeout::RegistryResult result = tapeout::registry_json(nodes);
     REQUIRE(result.error.empty());
-    CHECK(result.json.find(
-              "  \"types\": [\n"
-              "    {\n"
-              "      \"name\": \"F64\",\n"
-              "      \"cpp_type\": \"double\",\n"
-              "      \"kind\": \"opaque\"\n"
-              "    },\n"
-              "    {\n"
-              "      \"name\": \"Unit\",\n"
-              "      \"cpp_type\": \"tapeout::Unit\",\n"
-              "      \"kind\": \"opaque\"\n"
-              "    }\n"
-              "  ],\n") != std::string::npos);
+    const nlohmann::json doc = nlohmann::json::parse(result.json);
+    CHECK(doc["types"] == nlohmann::json::array({
+                              {{"name", "F64"}, {"cpp_type", "double"}, {"kind", "opaque"}},
+                              {{"name", "Unit"}, {"cpp_type", "tapeout::Unit"}, {"kind", "opaque"}},
+                          }));
 }
 
-TEST_CASE("strings are escaped") {
-    tapeout::NodeDesc desc = node("Odd", std::string("ns::\"q\"\\b\n\t\r\x01\x1f"));
+TEST_CASE("strings with special characters round-trip through JSON") {
+    const std::string raw = "ns::\"q\"\\b\n\t\r\x01\x1f";
+    tapeout::NodeDesc desc = node("Odd", raw);
     desc.methods.push_back({tapeout::MethodKind::compute, "compute", true, {}, {}});
     const std::vector<tapeout::NodeDesc> nodes{desc};
     const tapeout::RegistryResult result = tapeout::registry_json(nodes);
     REQUIRE(result.error.empty());
-    CHECK(result.json.find(R"("cpp_type": "ns::\"q\"\\b\n\t\r\u0001\u001f")") != std::string::npos);
-    CHECK(result.json ==
-          "{\n"
-          "  \"schema_version\": 2,\n"
-          "  \"types\": [],\n"
-          "  \"nodes\": [\n"
-          "    {\n"
-          "      \"name\": \"Odd\",\n"
-          "      \"cpp_type\": \"ns::\\\"q\\\"\\\\b\\n\\t\\r\\u0001\\u001f\",\n"
-          "      \"has_state\": false,\n"
-          "      \"methods\": [\n"
-          "        {\n"
-          "          \"kind\": \"compute\",\n"
-          "          \"name\": \"compute\",\n"
-          "          \"static\": true,\n"
-          "          \"ports\": []\n"
-          "        }\n"
-          "      ]\n"
-          "    }\n"
-          "  ]\n"
-          "}\n");
+    const nlohmann::json doc = nlohmann::json::parse(result.json);
+    REQUIRE(doc["nodes"].size() == 1);
+    CHECK(doc["nodes"][0]["cpp_type"] == raw);
 }
 
 TEST_CASE("two nodes using different C++ types of one value type name are an error in either order") {

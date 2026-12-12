@@ -20,12 +20,15 @@ target_compile_features(tapeout_headers INTERFACE cxx_std_20)
 enable_testing()
 
 find_package(Boost 1.84 CONFIG REQUIRED)
+find_package(nlohmann_json 3.9 CONFIG REQUIRED)
 
 add_library(tapeout_reflect INTERFACE)
 target_link_libraries(tapeout_reflect INTERFACE tapeout_headers Boost::headers)
 
 add_library(tapeout_registry STATIC cpp/src/registry.cpp)
-target_link_libraries(tapeout_registry PUBLIC tapeout_reflect)
+target_link_libraries(tapeout_registry
+    PUBLIC tapeout_reflect
+    PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(tapeout_registry PRIVATE ${TAPEOUT_WARNINGS} ${TAPEOUT_SANITIZE_COMPILE})
 
 add_library(tapeout_dump_registry_main OBJECT cpp/src/dump_registry_main.cpp)

@@ -128,7 +128,7 @@ set(TAPEOUT_GOLDEN_REGISTRY ${CMAKE_CURRENT_SOURCE_DIR}/golden/basic_registry.js
 
 tapeout_doctest(registry_test tapeout_reflect)
 target_sources(registry_test PRIVATE nodes/basic.cpp nodes/structs.cpp)
-target_link_libraries(registry_test PRIVATE tapeout_registry)
+target_link_libraries(registry_test PRIVATE tapeout_registry nlohmann_json::nlohmann_json)
 target_compile_definitions(registry_test PRIVATE TAPEOUT_GOLDEN_REGISTRY="${TAPEOUT_GOLDEN_REGISTRY}")
 
 function(tapeout_test_node_library target)

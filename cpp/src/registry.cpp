@@ -1,8 +1,9 @@
 #include <tapeout/registry.hpp>
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <cstddef>
-#include <cstdio>
 #include <ostream>
 #include <string>
 #include <string_view>
@@ -14,105 +15,9 @@ namespace tapeout {
 
 namespace {
 
+using Json = nlohmann::ordered_json;
+
 Entry* registry_head = nullptr;
-
-class JsonWriter {
-public:
-    void begin_object() { open('{'); }
-    void end_object() { close('}'); }
-    void begin_array() { open('['); }
-    void end_array() { close(']'); }
-
-    void key(std::string_view k) {
-        before_value();
-        write_string(k);
-        out_ += ": ";
-        after_key_ = true;
-    }
-
-    void string(std::string_view s) {
-        before_value();
-        write_string(s);
-    }
-
-    void boolean(bool b) {
-        before_value();
-        out_ += b ? "true" : "false";
-    }
-
-    void number(long long n) {
-        before_value();
-        out_ += std::to_string(n);
-    }
-
-    std::string finish() && {
-        out_ += '\n';
-        return std::move(out_);
-    }
-
-private:
-    void open(char bracket) {
-        before_value();
-        out_ += bracket;
-        ++depth_;
-        first_ = true;
-    }
-
-    void close(char bracket) {
-        --depth_;
-        if (!first_) {
-            newline();
-        }
-        out_ += bracket;
-        first_ = false;
-    }
-
-    void before_value() {
-        if (after_key_) {
-            after_key_ = false;
-            return;
-        }
-        if (depth_ > 0) {
-            if (!first_) {
-                out_ += ',';
-            }
-            newline();
-        }
-        first_ = false;
-    }
-
-    void newline() {
-        out_ += '\n';
-        out_.append(2 * static_cast<std::size_t>(depth_), ' ');
-    }
-
-    void write_string(std::string_view s) {
-        out_ += '"';
-        for (const char c : s) {
-            switch (c) {
-                case '"': out_ += "\\\""; break;
-                case '\\': out_ += "\\\\"; break;
-                case '\n': out_ += "\\n"; break;
-                case '\r': out_ += "\\r"; break;
-                case '\t': out_ += "\\t"; break;
-                default:
-                    if (static_cast<unsigned char>(c) < 0x20) {
-                        char buf[7];
-                        std::snprintf(buf, sizeof buf, "\\u%04x", static_cast<unsigned>(c));
-                        out_ += buf;
-                    } else {
-                        out_ += c;
-                    }
-            }
-        }
-        out_ += '"';
-    }
-
-    std::string out_;
-    int depth_ = 0;
-    bool first_ = true;
-    bool after_key_ = false;
-};
 
 std::string_view method_kind_name(MethodKind kind) {
     switch (kind) {
@@ -133,28 +38,16 @@ std::string_view port_kind_name(PortKind kind) {
     return {};
 }
 
-void write_type(JsonWriter& w, const TypeDesc& type) {
-    w.begin_object();
-    w.key("name");
-    w.string(type.name);
-    w.key("cpp_type");
-    w.string(type.cpp_type);
-    w.key("kind");
-    w.string(type.kind);
+Json to_json(const TypeDesc& type) {
+    Json obj{{"name", type.name}, {"cpp_type", type.cpp_type}, {"kind", type.kind}};
     if (type.kind == "struct") {
-        w.key("fields");
-        w.begin_array();
+        Json fields = Json::array();
         for (const TypeFieldDesc& field : type.fields) {
-            w.begin_object();
-            w.key("name");
-            w.string(field.name);
-            w.key("type");
-            w.string(field.type);
-            w.end_object();
+            fields.push_back(Json{{"name", field.name}, {"type", field.type}});
         }
-        w.end_array();
+        obj["fields"] = std::move(fields);
     }
-    w.end_object();
+    return obj;
 }
 
 std::string type_label(const TypeDesc& type) {
@@ -166,81 +59,59 @@ std::string type_label(const TypeDesc& type) {
     return label + ")";
 }
 
-void write_params(JsonWriter& w, const ParamsDesc& params) {
-    w.begin_object();
-    w.key("cpp_type");
-    w.string(params.cpp_type);
-    w.key("type");
-    w.string(params.type);
+Json to_json(const ParamsDesc& params) {
+    Json obj{{"cpp_type", params.cpp_type}, {"type", params.type}};
     if (params.type == "struct") {
-        w.key("fields");
-        w.begin_array();
+        Json fields = Json::array();
         for (const ParamFieldDesc& field : params.fields) {
-            w.begin_object();
-            w.key("name");
-            w.string(field.name);
-            w.key("type");
-            w.string(field.type);
-            w.end_object();
+            fields.push_back(Json{{"name", field.name}, {"type", field.type}});
         }
-        w.end_array();
+        obj["fields"] = std::move(fields);
     }
-    w.end_object();
+    return obj;
 }
 
-void write_port(JsonWriter& w, const PortDesc& port) {
-    w.begin_object();
-    w.key("name");
-    w.string(port.name);
-    w.key("access");
-    w.string(port.access == PortAccess::read ? "read" : "write");
-    w.key("kind");
-    w.string(port_kind_name(port.kind));
-    w.key("type");
-    w.string(port.type);
-    w.end_object();
+Json to_json(const PortDesc& port) {
+    return Json{
+        {"name", port.name},
+        {"access", port.access == PortAccess::read ? "read" : "write"},
+        {"kind", port_kind_name(port.kind)},
+        {"type", port.type},
+    };
 }
 
-void write_method(JsonWriter& w, const MethodDesc& method) {
-    w.begin_object();
-    w.key("kind");
-    w.string(method_kind_name(method.kind));
-    w.key("name");
-    w.string(method.name);
-    w.key("static");
-    w.boolean(method.is_static);
+Json to_json(const MethodDesc& method) {
+    Json obj{
+        {"kind", method_kind_name(method.kind)},
+        {"name", method.name},
+        {"static", method.is_static},
+    };
     if (method.kind == MethodKind::event) {
-        w.key("event_port");
-        w.string(method.event_port);
+        obj["event_port"] = method.event_port;
     }
-    w.key("ports");
-    w.begin_array();
+    Json ports = Json::array();
     for (const PortDesc& port : method.ports) {
-        write_port(w, port);
+        ports.push_back(to_json(port));
     }
-    w.end_array();
-    w.end_object();
+    obj["ports"] = std::move(ports);
+    return obj;
 }
 
-void write_node(JsonWriter& w, const NodeDesc& node) {
-    w.begin_object();
-    w.key("name");
-    w.string(node.name);
-    w.key("cpp_type");
-    w.string(node.cpp_type);
-    w.key("has_state");
-    w.boolean(node.has_state);
+Json to_json(const NodeDesc& node) {
+    Json obj{
+        {"name", node.name},
+        {"cpp_type", node.cpp_type},
+        {"has_state", node.has_state},
+    };
     if (node.params) {
-        w.key("params");
-        write_params(w, *node.params);
+        obj["params"] = to_json(*node.params);
     }
-    w.key("methods");
-    w.begin_array();
+    Json methods = Json::array();
     for (const MethodDesc& method : node.methods) {
-        write_method(w, method);
+        methods.push_back(to_json(method));
     }
-    w.end_array();
-    w.end_object();
+    obj["methods"] = std::move(methods);
+    return obj;
 }
 
 // One sentence per key shared by several items of a list sorted by that key.
@@ -336,24 +207,20 @@ RegistryResult registry_json(std::span<const NodeDesc> nodes) {
         return {{}, std::move(error)};
     }
 
-    JsonWriter w;
-    w.begin_object();
-    w.key("schema_version");
-    w.number(2);
-    w.key("types");
-    w.begin_array();
+    Json types_json = Json::array();
     for (const TypeDesc& type : types) {
-        write_type(w, type);
+        types_json.push_back(to_json(type));
     }
-    w.end_array();
-    w.key("nodes");
-    w.begin_array();
+    Json nodes_json = Json::array();
     for (const NodeDesc* node : sorted) {
-        write_node(w, *node);
+        nodes_json.push_back(to_json(*node));
     }
-    w.end_array();
-    w.end_object();
-    return {std::move(w).finish(), {}};
+    Json doc{
+        {"schema_version", 2},
+        {"types", std::move(types_json)},
+        {"nodes", std::move(nodes_json)},
+    };
+    return {doc.dump(2) + '\n', {}};
 }
 
 std::vector<NodeDesc> registered_nodes() {
