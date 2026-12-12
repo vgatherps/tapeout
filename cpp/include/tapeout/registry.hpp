@@ -9,19 +9,15 @@
 
 namespace tapeout {
 
-struct Entry {
-    NodeDesc (*describe)();
-    Entry* next;
-};
+using DescribeFn = NodeDesc (*)();
 
-void add_entry(Entry& entry) noexcept;
+void add_entry(DescribeFn describe);
 
 // A node library is a static library. The linker drops Register objects from a static archive unless the archive
 // is linked whole, so the dump program links it with $<LINK_LIBRARY:WHOLE_ARCHIVE,library>.
 template <class N>
 struct Register {
-    Entry entry;
-    Register() : entry{&tapeout::describe<N>, nullptr} { add_entry(entry); }
+    Register() { add_entry(&tapeout::describe<N>); }
     Register(const Register&) = delete;
     Register& operator=(const Register&) = delete;
 };

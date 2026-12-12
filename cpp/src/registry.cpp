@@ -17,7 +17,10 @@ namespace {
 
 using Json = nlohmann::ordered_json;
 
-Entry* registry_head = nullptr;
+std::vector<DescribeFn>& registry_entries() {
+    static std::vector<DescribeFn> entries;
+    return entries;
+}
 
 std::string_view method_kind_name(MethodKind kind) {
     switch (kind) {
@@ -143,10 +146,7 @@ void append_shared_keys(std::string& error, const std::vector<T>& sorted, KeyOf 
 
 }  // namespace
 
-void add_entry(Entry& entry) noexcept {
-    entry.next = registry_head;
-    registry_head = &entry;
-}
+void add_entry(DescribeFn describe) { registry_entries().push_back(describe); }
 
 RegistryResult registry_json(std::span<const NodeDesc> nodes) {
     std::vector<const NodeDesc*> sorted;
@@ -224,9 +224,11 @@ RegistryResult registry_json(std::span<const NodeDesc> nodes) {
 }
 
 std::vector<NodeDesc> registered_nodes() {
+    const std::vector<DescribeFn>& entries = registry_entries();
     std::vector<NodeDesc> nodes;
-    for (const Entry* entry = registry_head; entry != nullptr; entry = entry->next) {
-        nodes.push_back(entry->describe());
+    nodes.reserve(entries.size());
+    for (DescribeFn describe : entries) {
+        nodes.push_back(describe());
     }
     return nodes;
 }
