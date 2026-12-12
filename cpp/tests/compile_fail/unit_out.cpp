@@ -7,7 +7,7 @@ void wire() {
     tapeout::EventOut<tapeout::Unit, "tick"> port{tick, fired};
     port.trigger();
 #else
-    tapeout::Out<tapeout::Unit, "tick"> port = tick;
+    tapeout::Out<tapeout::Unit, "tick"> port{tick};
     port.invalidate();
 #endif
 }

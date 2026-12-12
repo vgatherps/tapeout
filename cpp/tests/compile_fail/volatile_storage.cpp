@@ -6,6 +6,6 @@ void wire() {
 #else
     volatile double a = 1.0;
 #endif
-    tapeout::In<double, "a"> input = a;
+    tapeout::In<double, "a"> input{a};
     (void)input;
 }

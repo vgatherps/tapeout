@@ -6,6 +6,6 @@ void wire() {
 #else
     const float initial = 1.0f;
 #endif
-    const tapeout::Param<double, "gain"> param = initial;
+    const tapeout::Param<double, "gain"> param{initial};
     (void)param;
 }

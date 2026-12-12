@@ -6,6 +6,6 @@ void wire() {
 #else
     const float a = 1.0f;
 #endif
-    tapeout::In<double, "a"> input = a;
+    tapeout::In<double, "a"> input{a};
     (void)input;
 }
