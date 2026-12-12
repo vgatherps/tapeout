@@ -6,7 +6,12 @@ import heapq
 from collections import deque
 from dataclasses import dataclass
 
-from tapeout.sort.scheduler import Scheduler
+from tapeout.sort.live_tracker import LiveVariableTracker
+from tapeout.sort.scheduler import (
+    FscHeadroomScheduler,
+    HeadroomConfig,
+    Scheduler,
+)
 from tapeout.sort.types import (
     CutContinuation,
     EventHandler,
@@ -200,7 +205,7 @@ class SortContext:
         "_in_held_plain_heap",
         "_weight_since_last_cut",
         "_prev_live_count",
-        "_cut_epoch",
+        "_live_tracker",
     )
 
     def __init__(
@@ -368,10 +373,16 @@ class SortContext:
         self._held_plain_events_heap: list[int] = []
         self._in_held_plain_heap: list[bool] = [False] * num_events
 
-        # Cut accounting state.
+        # Live variable tracker sharing our dense 0..N-1 node index.
+        self._live_tracker = LiveVariableTracker.from_indexed(
+            node_to_idx,
+            exec_classes,
+            graph.node_outputs,
+            graph.edge_consumers,
+            graph.execution_hints,
+        )
         self._weight_since_last_cut: int = 0
         self._prev_live_count: int = 0
-        self._cut_epoch: int = 0
 
         # Seed initially ready nodes (in_degree == 0) in ascending node_idx order.
         root_held: list[int] = []
@@ -389,24 +400,30 @@ class SortContext:
         if root_held:
             held_plain_calls[-1] = root_held
 
+    @property
+    def live_tracker(self) -> LiveVariableTracker:
+        """Expose underlying `LiveVariableTracker` for diagnostics and unit tests."""
+        return self._live_tracker
+
     # ===== SortView implementation =====
 
     def live_count(self) -> int:
-        return 0
+        return self._live_tracker.count_live()
 
     def storage_frontier_count(self) -> int:
-        return 0
+        return self._live_tracker.count_storage_frontier()
 
     def consumes_live(self, node: NodeId) -> bool:
-        del node
-        return False
+        return self._live_tracker.consumes_live(node)
+
+    def is_retiring_or_consumes_live(self, node: NodeId) -> bool:
+        return self._live_tracker.is_retiring_or_consumes_live(node)
 
     def storage_delta(self, node: NodeId) -> tuple[int, int]:
-        del node
-        return (0, 0)
+        return self._live_tracker.storage_delta(node)
 
     def cut_epoch(self) -> int:
-        return self._cut_epoch
+        return self._live_tracker.cut_epoch()
 
     def execution_class(self, node: NodeId) -> ExecutionClass:
         idx = self._node_to_idx.get(node)
@@ -417,17 +434,16 @@ class SortContext:
     # ===== Internal engine helpers =====
 
     def _compute_live_delta(self, node_idx: int) -> int:
-        del node_idx
-        return 0
+        return self._live_tracker.compute_delta_idx(node_idx)
 
     def _on_node_scheduled_live(self, node_idx: int) -> None:
-        del node_idx
+        self._live_tracker.mark_idx_scheduled(node_idx)
 
     def _clear_live_state(self) -> None:
-        pass
+        self._live_tracker.clear_all()
 
     def _notify_cut(self) -> None:
-        self._cut_epoch += 1
+        self._live_tracker.notify_cut()
 
     def _activate_internal_event(self, ev_idx: int) -> None:
         """Index a ready, triggered, producer-scheduled internal event for O(log E) lookup."""
@@ -757,6 +773,12 @@ class SortContext:
         next_node_fn = scheduler.next_node
         node_item_cls = NodeItem
         cut_marker = _CUT
+        live_tracker = self._live_tracker
+        mark_idx_scheduled = live_tracker.mark_idx_scheduled
+        compute_delta_idx = live_tracker.compute_delta_idx
+        count_live = live_tracker.count_live
+        clear_live = live_tracker.clear_all
+        notify_cut = live_tracker.notify_cut
 
         while True:
             frame = stack[-1]
@@ -812,14 +834,16 @@ class SortContext:
                                 w_acc > accum_thresh
                                 or (
                                     w_acc > trans_thresh
-                                    and self._compute_live_delta(node_idx) > 0
+                                    and compute_delta_idx(node_idx) > 0
                                 )
                             )
                         )
                     ):
                         frame.items.append(cut_marker)
+                        clear_live()
+                        self._prev_live_count = 0
                         self._weight_since_last_cut = 0
-                        self._notify_cut()
+                        notify_cut()
 
                 frame.items.append(node_item_cls(idx_to_node[node_idx]))
                 if materializes[node_idx]:
@@ -827,9 +851,9 @@ class SortContext:
 
                 scheduled[node_idx] = True
                 self._scheduled_count += 1
-                self._on_node_scheduled_live(node_idx)
+                mark_idx_scheduled(node_idx)
                 self._weight_since_last_cut += w_node
-                self._prev_live_count = self.live_count()
+                self._prev_live_count = count_live()
                 call_frame[node_idx] = frame.frame_idx
                 call_anchor[node_idx] = frame.event_idx
 
@@ -907,10 +931,10 @@ class SortContext:
             )
             if finished.has_materializing:
                 parent.has_materializing = True
-                self._clear_live_state()
+                clear_live()
                 self._weight_since_last_cut = 0
                 self._prev_live_count = 0
-                self._notify_cut()
+                notify_cut()
             else:
                 self._weight_since_last_cut = finished.saved_weight
 
@@ -923,6 +947,26 @@ class SortContext:
             raise SortError(f"Cannot make progress. Unscheduled: {unscheduled}")
 
         return tuple(root_frame.items)
+
+
+_DEFAULT_HEADROOM_CONFIG = HeadroomConfig()
+
+
+def topological_sort(
+    graph: ExecutionGraph,
+    *,
+    cut_config: CutConfig = _DEFAULT_CUT_CONFIG,
+    headroom_config: HeadroomConfig = _DEFAULT_HEADROOM_CONFIG,
+    validate: bool = True,
+) -> ExecutionPlan:
+    """Sort `graph` with the default `FscHeadroomScheduler` and optionally validate."""
+    scheduler = FscHeadroomScheduler(config=headroom_config)
+    return topological_sort_with_scheduler(
+        graph,
+        scheduler,
+        cut_config=cut_config,
+        validate=validate,
+    )
 
 
 def topological_sort_with_scheduler(
