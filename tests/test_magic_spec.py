@@ -293,79 +293,77 @@ def _import_module_from_path(name: str, path: Path) -> Any:
     return mod
 
 
-def test_magic_spec_end_to_end_merge_guards_mypy_and_ruff(tmp_path: Path) -> None:
-    reg_file = tmp_path / "registry.json"
-    reg_file.write_text(json.dumps(_rich_registry_dict()), encoding="utf-8")
+def _render_typed_ops(pkg_import: str) -> str:
+    return f"""from __future__ import annotations
 
-    # Handwritten ops module — all graph logic lives here, NOT in codegen!
-    ops_file = tmp_path / "user_ops.py"
-    ops_file.write_text(
-        """from __future__ import annotations
+from {pkg_import} import (
+    F32,
+    F64,
+    Add,
+    BoolAnd,
+    BoolNot,
+    BoolToEvent,
+    ClampF64,
+    Constant,
+    ConstantInit,
+    EventLogger,
+    FancyBool,
+    Neg,
+    Price,
+    PriceDiff,
+    PriceShift,
+    Quote,
+    QuoteMid,
+    SelectF32,
+    SelectF64,
+    Spread,
+    Sub,
+    Unit,
+)
+from tapeout import Event, Graph
 
-from typing import Any
+
+def _as_f64(val: F64 | float | int, graph: Graph) -> F64:
+    if isinstance(val, F64):
+        return val
+    return Constant(ConstantInit(value=float(val)), graph=graph)
 
 
-def _as_f64(val: Any, graph: Any) -> Any:
-    if isinstance(val, (float, int)) and not isinstance(val, bool):
-        from magic_pkg.nodes import Constant
-        from magic_pkg.params import ConstantInit
-
-        return Constant(ConstantInit(value=float(val)), graph=graph)
-    return val
-
-
-def add_f64(lhs: Any, rhs: Any) -> Any:
-    from magic_pkg.nodes import Add
-
+def add_f64(lhs: F64, rhs: F64 | float | int) -> F64:
     return Add(a=lhs, b=_as_f64(rhs, lhs.graph))
 
 
-def sub_f64(lhs: Any, rhs: Any) -> Any:
-    from magic_pkg.nodes import Sub
-
-    g = lhs.graph if hasattr(lhs, "graph") else rhs.graph
+def sub_f64(lhs: F64 | float | int, rhs: F64 | float | int) -> F64:
+    g = lhs.graph if isinstance(lhs, F64) else (rhs.graph if isinstance(rhs, F64) else None)
+    assert g is not None
     return Sub(a=_as_f64(lhs, g), b=_as_f64(rhs, g))
 
 
-def neg_f64(x: Any) -> Any:
-    from magic_pkg.nodes import Neg
-
+def neg_f64(x: F64) -> F64:
     return Neg(x)
 
 
-def log_f64(x: Any) -> Any:
-    from magic_pkg.nodes import EventLogger
-
+def log_f64(x: F64[Event]) -> F64:
     return EventLogger(x)
 
 
-def clamp_f64(x: Any, lo: Any, hi: Any) -> Any:
-    from magic_pkg.nodes import ClampF64
-
+def clamp_f64(x: F64, lo: F64 | float | int, hi: F64 | float | int) -> F64:
     return ClampF64(value=x, lo=_as_f64(lo, x.graph), hi=_as_f64(hi, x.graph))
 
 
-def bool_and(lhs: Any, rhs: Any) -> Any:
-    from magic_pkg.nodes import BoolAnd
-
+def bool_and(lhs: FancyBool, rhs: FancyBool) -> FancyBool:
     return BoolAnd(a=lhs, b=rhs)
 
 
-def bool_not(x: Any) -> Any:
-    from magic_pkg.nodes import BoolNot
-
+def bool_not(x: FancyBool) -> FancyBool:
     return BoolNot(x)
 
 
-def bool_as_trigger(flag: Any) -> Any:
-    from magic_pkg.nodes import BoolToEvent
-
+def bool_as_trigger(flag: FancyBool) -> Unit[Event]:
     return BoolToEvent(flag)
 
 
-def select_f64(flag: Any, if_true: Any, if_false: Any) -> Any:
-    from magic_pkg.nodes import SelectF64
-
+def select_f64(flag: FancyBool, if_true: F64 | float | int, if_false: F64 | float | int) -> F64:
     return SelectF64(
         flag=flag,
         if_true=_as_f64(if_true, flag.graph),
@@ -373,57 +371,48 @@ def select_f64(flag: Any, if_true: Any, if_false: Any) -> Any:
     )
 
 
-def select_f32(flag: Any, if_true: Any, if_false: Any) -> Any:
-    from magic_pkg.nodes import SelectF32
-
+def select_f32(flag: FancyBool, if_true: F32, if_false: F32) -> F32:
     return SelectF32(flag=flag, if_true=if_true, if_false=if_false)
 
 
-def price_diff(lhs: Any, rhs: Any) -> Any:
-    from magic_pkg.nodes import PriceDiff
-
+def price_diff(lhs: Price, rhs: Price) -> Spread:
     return PriceDiff(a=lhs, b=rhs)
 
 
-def price_shift(price: Any, delta: Any) -> Any:
-    from magic_pkg.nodes import PriceShift
-
+def price_shift(price: Price, delta: Spread) -> Price:
     return PriceShift(price=price, delta=delta)
 
 
-def quote_mid(q: Any) -> Any:
-    from magic_pkg.nodes import QuoteMid
-
+def quote_mid(q: Quote) -> Price:
     return QuoteMid(bid=q.bid, ask=q.ask)
-""",
-        encoding="utf-8",
-    )
+"""
 
-    # Split into TWO spec files to exercise repeatable `--magic` + `MagicSpec.merge`!
-    basics_spec = tmp_path / "basics_magic.py"
+
+def _write_spec_files(tmp_path: Path, prefix: str, ops_mod: str) -> list[str]:
+    basics_spec = tmp_path / f"{prefix}_basics_magic.py"
     basics_spec.write_text(
-        """from __future__ import annotations
+        f"""from __future__ import annotations
 
 from tapeout.codegen import MagicSpec, OpMethod, OpOverload, binary_op, unary_op
 
 SPEC = MagicSpec(
-    types={
+    types={{
         "F64": (
             binary_op(
                 "__add__",
-                "user_ops:add_f64",
+                "{ops_mod}:add_f64",
                 rhs=("F64", "float", "int"),
                 reflected="__radd__",
                 commutative=True,
             ),
             binary_op(
                 "__sub__",
-                "user_ops:sub_f64",
+                "{ops_mod}:sub_f64",
                 rhs=("F64", "float", "int"),
                 reflected="__rsub__",
             ),
-            unary_op("__neg__", "user_ops:neg_f64"),
-            unary_op("log", "user_ops:log_f64", self_event=True),
+            unary_op("__neg__", "{ops_mod}:neg_f64"),
+            unary_op("log", "{ops_mod}:log_f64", self_event=True),
             OpMethod(
                 name="clamp",
                 params=("lo", "hi"),
@@ -431,15 +420,15 @@ SPEC = MagicSpec(
                     OpOverload(
                         args=(("F64", "float", "int"), ("F64", "float", "int")),
                         returns="F64",
-                        target="user_ops:clamp_f64",
+                        target="{ops_mod}:clamp_f64",
                     ),
                 ),
             ),
         ),
         "FancyBool": (
-            binary_op("__and__", "user_ops:bool_and", reflected="__rand__", commutative=True),
-            unary_op("__invert__", "user_ops:bool_not"),
-            unary_op("as_trigger", "user_ops:bool_as_trigger", returns="Unit", returns_event=True),
+            binary_op("__and__", "{ops_mod}:bool_and", reflected="__rand__", commutative=True),
+            unary_op("__invert__", "{ops_mod}:bool_not"),
+            unary_op("as_trigger", "{ops_mod}:bool_as_trigger", returns="Unit", returns_event=True),
             OpMethod(
                 name="select",
                 params=("if_true", "if_false"),
@@ -447,66 +436,80 @@ SPEC = MagicSpec(
                     OpOverload(
                         args=(("F64", "float", "int"), ("F64", "float", "int")),
                         returns="F64",
-                        target="user_ops:select_f64",
+                        target="{ops_mod}:select_f64",
                     ),
                     OpOverload(
                         args=("F32", "F32"),
                         returns="F32",
-                        target="user_ops:select_f32",
+                        target="{ops_mod}:select_f32",
                     ),
                 ),
             ),
         ),
-    }
+    }}
 )
 """,
         encoding="utf-8",
     )
 
-    trading_spec = tmp_path / "trading_magic.py"
+    trading_spec = tmp_path / f"{prefix}_trading_magic.py"
     trading_spec.write_text(
-        """from __future__ import annotations
+        f"""from __future__ import annotations
 
 from tapeout.codegen import MagicSpec, binary_op, unary_op
 
 SPEC = MagicSpec(
-    types={
+    types={{
         "trading::Price": (
             binary_op(
                 "__sub__",
-                "user_ops:price_diff",
+                "{ops_mod}:price_diff",
                 rhs="trading::Price",
                 returns="trading::Spread",
             ),
             binary_op(
                 "__add__",
-                "user_ops:price_shift",
+                "{ops_mod}:price_shift",
                 rhs="trading::Spread",
                 reflected="__radd__",
                 commutative=True,
             ),
         ),
         "trading::Quote": (
-            unary_op("mid", "user_ops:quote_mid", returns="trading::Price"),
+            unary_op("mid", "{ops_mod}:quote_mid", returns="trading::Price"),
         ),
-    }
+    }}
 )
 """,
         encoding="utf-8",
     )
+    return ["--magic", f"{basics_spec}:SPEC", "--magic", f"{trading_spec}:SPEC"]
 
-    bundle_file = tmp_path / "magic_bundle.py"
+
+def test_magic_spec_end_to_end_merge_guards_mypy_and_ruff(tmp_path: Path) -> None:
+    reg_file = tmp_path / "registry.json"
+    reg_file.write_text(json.dumps(_rich_registry_dict()), encoding="utf-8")
+
+    # 1. Split package using relative `.ops` handwritten implementations (zero Any!)
     pkg_dir = tmp_path / "magic_pkg"
-    abs_pkg_dir = tmp_path / "abs_magic_pkg"
-    magic_args = ["--magic", f"{basics_spec}:SPEC", "--magic", f"{trading_spec}:SPEC"]
+    pkg_magic = _write_spec_files(tmp_path, "pkg", ".ops")
+    assert codegen_cli([str(reg_file), *pkg_magic, "--split-dir", str(pkg_dir)]) == 0
+    (pkg_dir / "ops.py").write_text(_render_typed_ops("magic_pkg"), encoding="utf-8")
 
-    assert codegen_cli([str(reg_file), *magic_args, "-o", str(bundle_file)]) == 0
-    assert codegen_cli([str(reg_file), *magic_args, "--split-dir", str(pkg_dir)]) == 0
+    # 2. Single-module bundle with its own typed handwritten ops module
+    bundle_file = tmp_path / "magic_bundle.py"
+    bundle_magic = _write_spec_files(tmp_path, "bundle", "bundle_ops")
+    assert codegen_cli([str(reg_file), *bundle_magic, "-o", str(bundle_file)]) == 0
+    (tmp_path / "bundle_ops.py").write_text(_render_typed_ops("magic_bundle"), encoding="utf-8")
+
+    # 3. Absolute-import split package (--package)
+    abs_pkg_dir = tmp_path / "abs_magic_pkg"
+    abs_magic = _write_spec_files(tmp_path, "abs", "abs_magic_pkg.ops")
     assert (
         codegen_cli(
             [
                 str(reg_file),
-                *magic_args,
+                *abs_magic,
                 "--split-dir",
                 str(abs_pkg_dir),
                 "--package",
@@ -515,6 +518,7 @@ SPEC = MagicSpec(
         )
         == 0
     )
+    (abs_pkg_dir / "ops.py").write_text(_render_typed_ops("abs_magic_pkg"), encoding="utf-8")
 
     # Typed consumer verifying static types + runtime execution in split mode
     consumer = tmp_path / "consumer.py"

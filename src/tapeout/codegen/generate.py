@@ -43,7 +43,6 @@ def generate_bundle(
     has_param_fields = any(bool(s.fields) for s in param_structs)
     needs_data_of = any(bool(ports.scalar_inputs) for _, ports in resolved)
     needs_overload = resolved_magic is not None and resolved_magic.needs_overload
-    needs_runtime = resolved_magic is not None and resolved_magic.needs_runtime
 
     header: list[str] = [
         '"""Generated Tapeout types, params, and node factories — DO NOT EDIT."""',
@@ -74,7 +73,7 @@ def generate_bundle(
     local_imports: list[str] = []
     if has_types or has_nodes:
         local_imports.append("import tapeout as _to")
-    if has_nodes or has_param_fields or needs_runtime:
+    if has_nodes or has_param_fields:
         local_imports.append("import tapeout.codegen.runtime as _to_rt")
     if needs_data_of:
         local_imports.append("from tapeout.ir.refs import data_of as _to_data_of")

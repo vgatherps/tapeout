@@ -89,7 +89,6 @@ def generate_types_code(
     type_py_names = {t.name: t.python_name for t in registry.types}
     has_types = bool(registry.types)
     needs_overload = resolved_magic is not None and resolved_magic.needs_overload
-    needs_runtime = resolved_magic is not None and resolved_magic.needs_runtime
 
     header: list[str] = [
         '"""Generated Tapeout value types — DO NOT EDIT."""',
@@ -100,10 +99,6 @@ def generate_types_code(
         typing_lines = ["from typing import Generic as _to_Generic"]
         if needs_overload:
             typing_lines.append("from typing import overload as _to_overload")
-        local_lines = ["import tapeout as _to"]
-        if needs_runtime:
-            local_lines.append("import tapeout.codegen.runtime as _to_rt")
-        local_lines.append("from tapeout.ir.tags import Tags as _to_Tags")
         header.extend(
             [
                 "",
@@ -111,7 +106,8 @@ def generate_types_code(
                 "",
                 "from typing_extensions import TypeVar as _to_TypeVar",
                 "",
-                *local_lines,
+                "import tapeout as _to",
+                "from tapeout.ir.tags import Tags as _to_Tags",
             ]
         )
 

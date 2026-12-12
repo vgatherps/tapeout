@@ -32,14 +32,13 @@ class ResolvedArgTypes:
     def type_hint(self) -> str:
         return " | ".join((*self.tapeout_py_names, *self.builtin_names))
 
-    def predicate(self, var: str) -> str:
+    def predicate_terms(self, var: str) -> list[str]:
         all_types = (*self.tapeout_py_names, *self.builtin_names)
-        if self.reject_bool:
-            joined = ", ".join(all_types)
-            tup = f"({joined},)" if len(all_types) == 1 else f"({joined})"
-            return f"_to_rt.matches_arg({var}, {tup}, reject_bool=True)"
         cls_expr = all_types[0] if len(all_types) == 1 else f"({', '.join(all_types)})"
-        return f"isinstance({var}, {cls_expr})"
+        terms = [f"isinstance({var}, {cls_expr})"]
+        if self.reject_bool:
+            terms.append(f"not isinstance({var}, bool)")
+        return terms
 
 
 @dataclass(frozen=True)
@@ -73,7 +72,6 @@ class ResolvedOpMethod:
 class ResolvedMagicSpec:
     methods_by_type: dict[str, tuple[ResolvedOpMethod, ...]]
     needs_overload: bool
-    needs_runtime: bool
 
 
 def _unique_ordered(items: list[str]) -> list[str]:
@@ -96,7 +94,6 @@ def resolve_magic_spec(registry: RegistrySpec, magic: MagicSpec) -> ResolvedMagi
 
     methods_by_type: dict[str, tuple[ResolvedOpMethod, ...]] = {}
     needs_overload = False
-    needs_runtime = False
 
     for owner_type, methods in magic.types.items():
         if owner_type not in type_map:
@@ -125,7 +122,6 @@ def resolve_magic_spec(registry: RegistrySpec, magic: MagicSpec) -> ResolvedMagi
                             f"{owner_type}.{method.name}: expected {len(method.params)} args, "
                             f"got {len(ov.args)}"
                         )
-                    # OpOverload.__post_init__ normalized each entry to tuple[str, ...]
                     raw_args = tuple(
                         (a,) if isinstance(a, str) else a for a in ov.args
                     )
@@ -156,7 +152,6 @@ def resolve_magic_spec(registry: RegistrySpec, magic: MagicSpec) -> ResolvedMagi
                         f"{owner_type}.{method.name} references unknown return type {ret_type!r}"
                     )
                 t_mod, t_fn = parse_target(ov.target)
-                needs_runtime = True
 
                 resolved_overloads.append(
                     ResolvedOverload(
@@ -192,7 +187,6 @@ def resolve_magic_spec(registry: RegistrySpec, magic: MagicSpec) -> ResolvedMagi
     return ResolvedMagicSpec(
         methods_by_type=methods_by_type,
         needs_overload=needs_overload,
-        needs_runtime=needs_runtime,
     )
 
 
@@ -227,46 +221,40 @@ def _self_sig(ov: ResolvedOverload) -> str:
 
 
 def _render_call(
-    method_name: str,
     ov: ResolvedOverload,
     arg_exprs: tuple[str, ...],
     indent: str,
     *,
+    alias: str = "_to_fn",
     target_override: tuple[str, str] | None = None,
 ) -> list[str]:
-    t_mod, t_fn = target_override if target_override is not None else (
-        ov.target_module,
-        ov.target_function,
+    t_mod, t_fn = (
+        target_override if target_override is not None else (ov.target_module, ov.target_function)
     )
-    helper = "_to_rt.expect_event" if ov.returns_event else "_to_rt.expect_value"
-    call_expr = f"_to_fn({', '.join(arg_exprs)})"
-    lines = [f"{indent}from {t_mod} import {t_fn} as _to_fn"]
-    single = f"{indent}return {helper}({method_name!r}, {call_expr}, {ov.return_py_name})"
+    lines = [f"{indent}from {t_mod} import {t_fn} as {alias}"]
+    single = f"{indent}return {alias}({', '.join(arg_exprs)})"
     if len(single) <= 100:
         lines.append(single)
     else:
-        lines.extend(
-            [
-                f"{indent}return {helper}(",
-                f"{indent}    {method_name!r},",
-                f"{indent}    {call_expr},",
-                f"{indent}    {ov.return_py_name},",
-                f"{indent})",
-            ]
-        )
+        lines.append(f"{indent}return {alias}(")
+        for expr in arg_exprs:
+            lines.append(f"{indent}    {expr},")
+        lines.append(f"{indent})")
     return lines
 
 
 def _render_overload_branch(
-    method_name: str,
     ov: ResolvedOverload,
     param_vars: tuple[str, ...],
     *,
     swapped: bool,
+    alias: str = "_to_fn",
     target_override: tuple[str, str] | None = None,
 ) -> list[str]:
-    preds = [arg.predicate(var) for arg, var in zip(ov.args, param_vars, strict=True)]
-    cond = " and ".join(preds)
+    terms: list[str] = []
+    for arg, var in zip(ov.args, param_vars, strict=True):
+        terms.extend(arg.predicate_terms(var))
+    cond = " and ".join(terms)
     arg_exprs = (param_vars[0], "self") if swapped else ("self", *param_vars)
 
     cond_line = f"        if {cond}:"
@@ -274,18 +262,12 @@ def _render_overload_branch(
         lines = [cond_line]
     else:
         lines = ["        if ("]
-        for idx, pred in enumerate(preds):
+        for idx, term in enumerate(terms):
             prefix = "            " if idx == 0 else "            and "
-            lines.append(f"{prefix}{pred}")
+            lines.append(f"{prefix}{term}")
         lines.append("        ):")
     lines.extend(
-        _render_call(
-            method_name,
-            ov,
-            arg_exprs,
-            "            ",
-            target_override=target_override,
-        )
+        _render_call(ov, arg_exprs, "            ", alias=alias, target_override=target_override)
     )
     return lines
 
@@ -337,13 +319,13 @@ def _render_method(
             )
         if doc:
             lines.append(f"        {docstring_literal(doc)}")
-        for ov in overloads:
+        for idx, ov in enumerate(overloads):
             lines.extend(
                 _render_overload_branch(
-                    name,
                     ov,
                     params,
                     swapped=swapped,
+                    alias=f"_to_fn_{idx}",
                     target_override=target_override,
                 )
             )
@@ -366,34 +348,13 @@ def _render_method(
         if doc:
             lines.append(f"        {docstring_literal(doc)}")
 
-        if not params:
-            lines.extend(
-                _render_call(
-                    name,
-                    ov,
-                    ("self",),
-                    "        ",
-                    target_override=target_override,
-                )
-            )
-            return "\n".join(lines)
-
-        if not returns_not_implemented and not any(a.reject_bool for a in ov.args):
+        if not params or not returns_not_implemented:
             arg_exprs = (params[0], "self") if swapped else ("self", *params)
-            lines.extend(
-                _render_call(
-                    name,
-                    ov,
-                    arg_exprs,
-                    "        ",
-                    target_override=target_override,
-                )
-            )
+            lines.extend(_render_call(ov, arg_exprs, "        ", target_override=target_override))
             return "\n".join(lines)
 
         lines.extend(
             _render_overload_branch(
-                name,
                 ov,
                 params,
                 swapped=swapped,
