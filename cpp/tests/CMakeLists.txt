@@ -119,3 +119,5 @@ tapeout_compile_fail(pfr_free "tapeout: nodes/basic.hpp pulls in Boost.PFR")
 tapeout_compile_fail(missing_port "too few arguments to function call, expected 3, have 2")
 tapeout_compile_fail(renamed_port "no viable conversion from .*In<.*bb.* to .*In<.*b")
 tapeout_compile_fail(swapped_ports "no viable conversion from .*In<.*value.* to .*In<.*threshold")
+
+tapeout_doctest(describe_test tapeout_reflect)
