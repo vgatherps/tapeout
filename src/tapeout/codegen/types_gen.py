@@ -1,0 +1,107 @@
+"""Template-based Python Scalar and StructValue type generator (open type set)."""
+
+from __future__ import annotations
+
+from tapeout.codegen.registry import RegistrySpec, TypeSpec, docstring_literal
+
+
+def render_type_class(spec: TypeSpec, type_py_names: dict[str, str]) -> str:
+    """Render one covariant ``Scalar[L]`` or ``StructValue[L]`` subclass."""
+    cls = spec.python_name
+    base = "_to.StructValue[_to_L]" if spec.kind == "struct" else "_to.Scalar[_to_L]"
+    doc = spec.doc or f"Generated {spec.kind} value type for C++ `{spec.cpp_type}`."
+
+    lines = [
+        f"class {cls}({base}, _to_Generic[_to_L]):",
+        f"    {docstring_literal(doc)}",
+        "",
+        "    @classmethod",
+        "    def type_name(cls) -> str:",
+        f"        return {spec.name!r}",
+        "",
+        "    @classmethod",
+        "    def _make_value(",
+        "        cls,",
+        "        ref: _to.Link,",
+        "        graph: _to.Graph,",
+        "        *,",
+        "        tags: _to_Tags | None = None,",
+        f"    ) -> {cls}[_to.Value]:",
+        f"        return {cls}(ref, graph, tags=tags)",
+        "",
+        "    @classmethod",
+        "    def _make_event(",
+        "        cls,",
+        "        ref: _to.EventRef,",
+        "        graph: _to.Graph,",
+        "        *,",
+        "        tags: _to_Tags | None = None,",
+        f"    ) -> {cls}[_to.Event]:",
+        f"        return {cls}(ref, graph, tags=tags)",
+        "",
+        "    @classmethod",
+        f"    def _make_external(cls, name: str, graph: _to.Graph) -> {cls}[_to.External]:",
+        "        graph.declare_scalar_external(name, cls.type_name())",
+        "        _to_ext = _to.ExternalRef(name)",
+        f"        return {cls}(_to.EventRef(trigger=_to_ext, data=_to_ext), graph)",
+        "",
+        f"    def trigger_like(self, event_source: _to.EventEdge) -> {cls}[_to.Event]:",
+        f"        return {cls}(_to.make_linked_event_ref(self, event_source), self._graph)",
+        "",
+        "    @classmethod",
+        "    def external(",
+        "        cls, name: str, *, graph: _to.Graph | None = None",
+        f"    ) -> {cls}[_to.External]:",
+        "        return cls._make_external(name, _to.resolve_graph(graph))",
+    ]
+
+    for field in spec.fields:
+        field_py_type = type_py_names[field.type]
+        lines.extend(
+            [
+                "",
+                "    @property",
+                f"    def {field.name}(self) -> {field_py_type}:",
+                f"        return self._field({field.name!r}, {field_py_type})",
+            ]
+        )
+
+    return "\n".join(lines)
+
+
+def generate_types_code(registry: RegistrySpec) -> str:
+    """Generate a standalone Python module defining all value/struct types in ``registry``."""
+    type_py_names = {t.name: t.python_name for t in registry.types}
+    has_types = bool(registry.types)
+
+    header: list[str] = [
+        '"""Generated Tapeout value types — DO NOT EDIT."""',
+        "",
+        "from __future__ import annotations",
+    ]
+    if has_types:
+        header.extend(
+            [
+                "",
+                "from typing import Generic as _to_Generic",
+                "",
+                "from typing_extensions import TypeVar as _to_TypeVar",
+                "",
+                "import tapeout as _to",
+                "from tapeout.ir.tags import Tags as _to_Tags",
+            ]
+        )
+
+    body_preamble = [f'REGISTRY_HASH = "{registry.fingerprint}"']
+    if has_types:
+        body_preamble.append(
+            '_to_L = _to_TypeVar("_to_L", covariant=True, bound=_to.Value, default=_to.Value)'
+        )
+
+    body_blocks = ["\n".join(body_preamble)]
+    for spec in registry.types:
+        body_blocks.append(render_type_class(spec, type_py_names))
+
+    exports = sorted(["REGISTRY_HASH", *(t.python_name for t in registry.types)])
+    body_blocks.append("\n".join(["__all__ = [", *(f'    "{name}",' for name in exports), "]"]))
+    return "\n".join(header) + "\n\n" + "\n\n\n".join(body_blocks) + "\n"

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Hashable
 from dataclasses import dataclass
-from typing import Any
 
 from tapeout.ir.refs import EventRef, Link
 
@@ -104,11 +104,25 @@ class NodeCall:
     aggregate_tensor_inputs: tuple[tuple[str, tuple[TensorSpec, ...]], ...] = ()
     events: tuple[tuple[str, EventRef], ...] = ()
     tensor_events: tuple[tuple[str, EventTensorSpec], ...] = ()
-    nttp_args: tuple[tuple[str, Any], ...] = ()
-    params_json: str | None = None
+    nttp_args: tuple[tuple[str, Hashable], ...] = ()
+    params: Hashable | None = None
     map_variant: str | None = None
 
     def __post_init__(self) -> None:
+        if self.params is not None:
+            try:
+                hash(self.params)
+            except TypeError as exc:
+                raise TypeError(
+                    f"NodeCall params must be hashable, got unhashable {type(self.params).__name__}"
+                ) from exc
+        for k, v in self.nttp_args:
+            try:
+                hash(v)
+            except TypeError as exc:
+                raise TypeError(
+                    f"NodeCall nttp_arg {k!r} must be hashable, got unhashable {type(v).__name__}"
+                ) from exc
         object.__setattr__(self, "inputs", tuple(sorted(self.inputs)))
         object.__setattr__(self, "tensor_inputs", tuple(sorted(self.tensor_inputs)))
         object.__setattr__(self, "aggregate_inputs", tuple(sorted(self.aggregate_inputs)))
