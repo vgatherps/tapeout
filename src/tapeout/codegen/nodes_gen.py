@@ -192,16 +192,19 @@ def generate_nodes_code(
         "from __future__ import annotations",
     ]
 
+    def _imp_key(name: str) -> tuple[str, str]:
+        return (name.lower(), name)
+
     abs_from: list[tuple[str, list[str]]] = []
     rel_from: list[tuple[str, list[str]]] = []
     if used_types:
         target = rel_from if types_module.startswith(".") else abs_from
-        target.append((types_module, sorted(used_types)))
+        target.append((types_module, sorted(used_types, key=_imp_key)))
     if used_param_structs:
         if params_module is None:
             raise ValueError("params_module is required when registry nodes use struct params")
         target = rel_from if params_module.startswith(".") else abs_from
-        target.append((params_module, sorted(used_param_structs)))
+        target.append((params_module, sorted(used_param_structs, key=_imp_key)))
     if has_nodes and needs_data_of:
         abs_from.append(("tapeout.ir.refs", ["data_of as _to_data_of"]))
 

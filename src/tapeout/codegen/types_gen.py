@@ -2,10 +2,26 @@
 
 from __future__ import annotations
 
-from tapeout.codegen.registry import RegistrySpec, TypeSpec, docstring_literal
+from tapeout.codegen.magic_gen import (
+    render_literal_helpers,
+    render_type_methods,
+    resolve_magic_spec,
+)
+from tapeout.codegen.magic_spec import MagicSpec
+from tapeout.codegen.registry import (
+    RegistrySpec,
+    TypeSpec,
+    docstring_literal,
+    require_module_path,
+)
 
 
-def render_type_class(spec: TypeSpec, type_py_names: dict[str, str]) -> str:
+def render_type_class(
+    spec: TypeSpec,
+    type_py_names: dict[str, str],
+    *,
+    methods_code: str = "",
+) -> str:
     """Render one covariant ``Scalar[L]`` or ``StructValue[L]`` subclass."""
     cls = spec.python_name
     base = "_to.StructValue[_to_L]" if spec.kind == "struct" else "_to.Scalar[_to_L]"
@@ -66,13 +82,30 @@ def render_type_class(spec: TypeSpec, type_py_names: dict[str, str]) -> str:
             ]
         )
 
+    if methods_code:
+        lines.extend(["", methods_code])
+
     return "\n".join(lines)
 
 
-def generate_types_code(registry: RegistrySpec) -> str:
+def generate_types_code(
+    registry: RegistrySpec,
+    *,
+    magic: MagicSpec | None = None,
+    nodes_module: str | None = None,
+    params_module: str | None = None,
+) -> str:
     """Generate a standalone Python module defining all value/struct types in ``registry``."""
+    if nodes_module is not None:
+        require_module_path(nodes_module, context="nodes_module")
+    if params_module is not None:
+        require_module_path(params_module, context="params_module")
+
+    resolved_magic = resolve_magic_spec(registry, magic) if magic is not None else None
     type_py_names = {t.name: t.python_name for t in registry.types}
     has_types = bool(registry.types)
+    needs_overload = resolved_magic is not None and resolved_magic.needs_overload
+    needs_runtime = resolved_magic is not None and resolved_magic.needs_runtime
 
     header: list[str] = [
         '"""Generated Tapeout value types — DO NOT EDIT."""',
@@ -80,15 +113,21 @@ def generate_types_code(registry: RegistrySpec) -> str:
         "from __future__ import annotations",
     ]
     if has_types:
+        typing_lines = ["from typing import Generic as _to_Generic"]
+        if needs_overload:
+            typing_lines.append("from typing import overload as _to_overload")
+        local_lines = ["import tapeout as _to"]
+        if needs_runtime:
+            local_lines.append("import tapeout.codegen.runtime as _to_rt")
+        local_lines.append("from tapeout.ir.tags import Tags as _to_Tags")
         header.extend(
             [
                 "",
-                "from typing import Generic as _to_Generic",
+                *typing_lines,
                 "",
                 "from typing_extensions import TypeVar as _to_TypeVar",
                 "",
-                "import tapeout as _to",
-                "from tapeout.ir.tags import Tags as _to_Tags",
+                *local_lines,
             ]
         )
 
@@ -99,8 +138,21 @@ def generate_types_code(registry: RegistrySpec) -> str:
         )
 
     body_blocks = ["\n".join(body_preamble)]
+    if resolved_magic is not None:
+        body_blocks.extend(
+            render_literal_helpers(
+                resolved_magic,
+                nodes_module=nodes_module,
+                params_module=params_module,
+            )
+        )
     for spec in registry.types:
-        body_blocks.append(render_type_class(spec, type_py_names))
+        methods_code = (
+            render_type_methods(spec.name, resolved_magic, nodes_module=nodes_module)
+            if resolved_magic is not None
+            else ""
+        )
+        body_blocks.append(render_type_class(spec, type_py_names, methods_code=methods_code))
 
     exports = sorted(["REGISTRY_HASH", *(t.python_name for t in registry.types)])
     body_blocks.append("\n".join(["__all__ = [", *(f'    "{name}",' for name in exports), "]"]))

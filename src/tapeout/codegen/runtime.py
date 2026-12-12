@@ -12,11 +12,34 @@ from pydantic import BaseModel
 from tapeout.ir.graph import Graph, resolve_graph
 from tapeout.ir.refs import EventRef, ExternalRef
 from tapeout.types.edge import Edge, ensure_same_graph
+from tapeout.types.scalar import EventScalarFactory, Scalar
 
 _I64_MIN = -(1 << 63)
 _I64_MAX = (1 << 63) - 1
 _U64_MAX = (1 << 64) - 1
 _F32_MAX = 3.4028234663852886e38
+
+
+def expect_value[E: Edge[Any]](op_name: str, value: Any, expected_cls: type[E]) -> E:
+    """Validate that a CallableTarget returned an instance of ``expected_cls``."""
+    if not isinstance(value, expected_cls):
+        raise TypeError(
+            f"{op_name}: expected {expected_cls.__name__}, got {type(value).__name__}"
+        )
+    return value
+
+
+def expect_event[ES: Scalar[Any]](
+    op_name: str, value: Any, expected_cls: EventScalarFactory[ES]
+) -> ES:
+    """Validate that a CallableTarget returned an event-bearing edge of ``expected_cls``."""
+    cls_obj: object = expected_cls
+    if not (isinstance(cls_obj, type) and isinstance(value, cls_obj)) or not isinstance(
+        value, Edge
+    ):
+        cls_name = cls_obj.__name__ if isinstance(cls_obj, type) else repr(expected_cls)
+        raise TypeError(f"{op_name}: expected event {cls_name}, got {type(value).__name__}")
+    return expected_cls._make_event(as_event_ref(op_name, value), value.graph)
 
 
 def as_event_ref(port_name: str, edge: Edge[Any]) -> EventRef:

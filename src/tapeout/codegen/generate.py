@@ -7,6 +7,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from tapeout.codegen.magic_gen import (
+    render_literal_helpers,
+    render_type_methods,
+    resolve_magic_spec,
+)
+from tapeout.codegen.magic_spec import MagicSpec, load_magic_spec
 from tapeout.codegen.nodes_gen import generate_nodes_code, render_node_block
 from tapeout.codegen.params_gen import (
     collect_param_structs,
@@ -22,9 +28,14 @@ from tapeout.codegen.registry import (
 from tapeout.codegen.types_gen import generate_types_code, render_type_class
 
 
-def generate_bundle(source: RegistrySpec | dict[str, Any] | str | Path) -> str:
+def generate_bundle(
+    source: RegistrySpec | dict[str, Any] | str | Path,
+    *,
+    magic: MagicSpec | None = None,
+) -> str:
     """Generate a single self-contained Python module with types, param structs, and nodes."""
     registry = source if isinstance(source, RegistrySpec) else load_registry(source)
+    resolved_magic = resolve_magic_spec(registry, magic) if magic is not None else None
 
     known_types = {t.name for t in registry.types}
     type_py_names = {t.name: t.python_name for t in registry.types}
@@ -35,6 +46,8 @@ def generate_bundle(source: RegistrySpec | dict[str, Any] | str | Path) -> str:
     has_nodes = bool(resolved)
     has_param_fields = any(bool(s.fields) for s in param_structs)
     needs_data_of = any(bool(ports.scalar_inputs) for _, ports in resolved)
+    needs_overload = resolved_magic is not None and resolved_magic.needs_overload
+    needs_runtime = resolved_magic is not None and resolved_magic.needs_runtime
 
     header: list[str] = [
         '"""Generated Tapeout types, params, and node factories — DO NOT EDIT."""',
@@ -47,6 +60,8 @@ def generate_bundle(source: RegistrySpec | dict[str, Any] | str | Path) -> str:
         stdlib_imports.append("from typing import Any as _to_Any")
     if has_types:
         stdlib_imports.append("from typing import Generic as _to_Generic")
+    if needs_overload:
+        stdlib_imports.append("from typing import overload as _to_overload")
     if stdlib_imports:
         header.append("")
         header.extend(stdlib_imports)
@@ -63,7 +78,7 @@ def generate_bundle(source: RegistrySpec | dict[str, Any] | str | Path) -> str:
     local_imports: list[str] = []
     if has_types or has_nodes:
         local_imports.append("import tapeout as _to")
-    if has_nodes or has_param_fields:
+    if has_nodes or has_param_fields or needs_runtime:
         local_imports.append("import tapeout.codegen.runtime as _to_rt")
     if needs_data_of:
         local_imports.append("from tapeout.ir.refs import data_of as _to_data_of")
@@ -82,8 +97,14 @@ def generate_bundle(source: RegistrySpec | dict[str, Any] | str | Path) -> str:
     body_blocks = ["\n".join(preamble)]
     all_exports: list[str] = ["REGISTRY_HASH"]
 
+    if resolved_magic is not None:
+        body_blocks.extend(render_literal_helpers(resolved_magic))
+
     for spec in registry.types:
-        body_blocks.append(render_type_class(spec, type_py_names))
+        methods_code = (
+            render_type_methods(spec.name, resolved_magic) if resolved_magic is not None else ""
+        )
+        body_blocks.append(render_type_class(spec, type_py_names, methods_code=methods_code))
         all_exports.append(spec.python_name)
 
     for pspec in param_structs:
@@ -103,9 +124,15 @@ def generate_bundle(source: RegistrySpec | dict[str, Any] | str | Path) -> str:
 
 def generate_split_init_code(registry: RegistrySpec) -> str:
     """Generate ``__init__.py`` re-exporting symbols from split types/params/nodes modules."""
+    def _imp_key(name: str) -> tuple[str, str]:
+        return (name.lower(), name)
+
     known_types = {t.name for t in registry.types}
-    type_names = sorted(t.python_name for t in registry.types)
-    param_names = sorted(s.python_struct_name for s in collect_param_structs(registry))
+    type_names = sorted((t.python_name for t in registry.types), key=_imp_key)
+    param_names = sorted(
+        (s.python_struct_name for s in collect_param_structs(registry)),
+        key=_imp_key,
+    )
 
     node_names: list[str] = []
     for node in registry.nodes:
@@ -113,7 +140,7 @@ def generate_split_init_code(registry: RegistrySpec) -> str:
         ports = resolve_node_ports(node, known_types)
         if len(ports.outputs) > 1:
             node_names.append(f"{node.name}Outputs")
-    node_names.sort()
+    node_names.sort(key=_imp_key)
 
     header = [
         '"""Generated Tapeout package exports — DO NOT EDIT."""',
@@ -169,6 +196,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Package prefix for split-mode imports (e.g. 'my_lib'; default: relative imports).",
     )
+    parser.add_argument(
+        "--magic",
+        default=None,
+        help="MagicSpec reference ('path/to/spec.py:SPEC' or 'pkg.mod:SPEC').",
+    )
     args = parser.parse_args(argv)
 
     if args.output is not None and args.split_dir is not None:
@@ -178,14 +210,24 @@ def main(argv: list[str] | None = None) -> int:
 
     raw = sys.stdin.read() if args.input == "-" else Path(args.input).read_text(encoding="utf-8")
     registry = load_registry(raw)
+    magic = load_magic_spec(args.magic) if args.magic is not None else None
 
     if args.split_dir is not None:
         out_dir: Path = args.split_dir
         out_dir.mkdir(parents=True, exist_ok=True)
         types_mod = f"{args.package}.types" if args.package else ".types"
         params_mod = f"{args.package}.params" if args.package else ".params"
+        nodes_mod = f"{args.package}.nodes" if args.package else ".nodes"
         (out_dir / "__init__.py").write_text(generate_split_init_code(registry), encoding="utf-8")
-        (out_dir / "types.py").write_text(generate_types_code(registry), encoding="utf-8")
+        (out_dir / "types.py").write_text(
+            generate_types_code(
+                registry,
+                magic=magic,
+                nodes_module=nodes_mod,
+                params_module=params_mod,
+            ),
+            encoding="utf-8",
+        )
         (out_dir / "params.py").write_text(generate_params_code(registry), encoding="utf-8")
         (out_dir / "nodes.py").write_text(
             generate_nodes_code(registry, types_module=types_mod, params_module=params_mod),
@@ -193,7 +235,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    code = generate_bundle(registry)
+    code = generate_bundle(registry, magic=magic)
     if args.output is None or args.output == "-":
         sys.stdout.write(code)
     else:
