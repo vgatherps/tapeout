@@ -9,6 +9,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
+from tapeout.prep.errors import RegistryError
+
 SUPPORTED_SCHEMA_VERSION = 2
 
 type TypeKind = Literal["builtin", "struct", "opaque"]
@@ -180,31 +182,31 @@ class NodeRegistry:
 
 def _require_non_empty_str(raw: Any, *, context: str) -> str:
     if not isinstance(raw, str) or not raw:
-        raise ValueError(f"{context} must be a non-empty string, got {raw!r}")
+        raise RegistryError(f"{context} must be a non-empty string, got {raw!r}")
     return raw
 
 
 def _require_bool(raw: Any, *, context: str) -> bool:
     if not isinstance(raw, bool):
-        raise ValueError(f"{context} must be a bool, got {raw!r}")
+        raise RegistryError(f"{context} must be a bool, got {raw!r}")
     return raw
 
 
 def _require_positive_int(raw: Any, *, context: str) -> int:
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
-        raise ValueError(f"{context} must be an integer >= 1, got {raw!r}")
+        raise RegistryError(f"{context} must be an integer >= 1, got {raw!r}")
     return raw
 
 
 def _parse_type_def(raw: Any) -> TypeDef:
     if not isinstance(raw, Mapping):
-        raise ValueError(f"type entry must be an object, got {type(raw).__name__}")
+        raise RegistryError(f"type entry must be an object, got {type(raw).__name__}")
     name = _require_non_empty_str(raw.get("name"), context="type 'name'")
     cpp_type = _require_non_empty_str(raw.get("cpp_type"), context=f"type {name!r} 'cpp_type'")
 
     raw_kind = raw.get("kind")
     if not isinstance(raw_kind, str) or raw_kind not in _VALID_TYPE_KINDS:
-        raise ValueError(f"type {name!r} has invalid kind {raw_kind!r}")
+        raise RegistryError(f"type {name!r} has invalid kind {raw_kind!r}")
     kind: TypeKind = raw_kind  # type: ignore[assignment]
 
     has_cleanup = _require_bool(
@@ -216,9 +218,9 @@ def _parse_type_def(raw: Any) -> TypeDef:
     if kind != "struct":
         if raw_fields is not None:
             if not isinstance(raw_fields, list):
-                raise ValueError(f"type {name!r} 'fields' must be a list")
+                raise RegistryError(f"type {name!r} 'fields' must be a list")
             if raw_fields:
-                raise ValueError(
+                raise RegistryError(
                     f"non-struct type {name!r} (kind={kind!r}) must not declare fields"
                 )
         return TypeDef(
@@ -230,13 +232,13 @@ def _parse_type_def(raw: Any) -> TypeDef:
         )
 
     if not isinstance(raw_fields, list) or not raw_fields:
-        raise ValueError(f"struct type {name!r} must declare at least one field")
+        raise RegistryError(f"struct type {name!r} must declare at least one field")
 
     fields: list[TypeField] = []
     seen_fields: set[str] = set()
     for raw_field in raw_fields:
         if not isinstance(raw_field, Mapping):
-            raise ValueError(f"struct type {name!r} field must be an object")
+            raise RegistryError(f"struct type {name!r} field must be an object")
         fname = _require_non_empty_str(
             raw_field.get("name"), context=f"struct type {name!r} field 'name'"
         )
@@ -244,7 +246,7 @@ def _parse_type_def(raw: Any) -> TypeDef:
             raw_field.get("type"), context=f"struct type {name!r} field {fname!r} 'type'"
         )
         if fname in seen_fields:
-            raise ValueError(f"duplicate field {fname!r} in struct type {name!r}")
+            raise RegistryError(f"duplicate field {fname!r} in struct type {name!r}")
         seen_fields.add(fname)
         fields.append(TypeField(name=fname, type=ftype))
 
@@ -264,7 +266,7 @@ def _validate_struct_types(types_by_name: Mapping[str, TypeDef]) -> None:
             continue
         for field in type_def.fields:
             if field.type not in types_by_name:
-                raise ValueError(
+                raise RegistryError(
                     f"struct type {type_def.name!r} field {field.name!r} references "
                     f"unknown type {field.type!r}"
                 )
@@ -290,7 +292,7 @@ def _validate_struct_types(types_by_name: Mapping[str, TypeDef]) -> None:
                 continue
             next_color = color.get(next_name, 0)
             if next_color == 1:
-                raise ValueError(
+                raise RegistryError(
                     f"cyclic struct definition detected involving {cur_name!r} -> {next_name!r}"
                 )
             if next_color == 0:
@@ -306,7 +308,7 @@ def _parse_port_def(
     types_by_name: Mapping[str, TypeDef],
 ) -> PortDef:
     if not isinstance(raw, Mapping):
-        raise ValueError(
+        raise RegistryError(
             f"node {node_name!r} method {method_name!r} port entry must be an object"
         )
     ctx = f"node {node_name!r} method {method_name!r}"
@@ -314,35 +316,35 @@ def _parse_port_def(
 
     raw_access = raw.get("access")
     if not isinstance(raw_access, str) or raw_access not in _VALID_PORT_ACCESS:
-        raise ValueError(f"{ctx} port {name!r} has invalid access {raw_access!r}")
+        raise RegistryError(f"{ctx} port {name!r} has invalid access {raw_access!r}")
     access: PortAccess = raw_access  # type: ignore[assignment]
 
     raw_kind = raw.get("kind")
     if not isinstance(raw_kind, str):
-        raise ValueError(f"{ctx} port {name!r} has invalid kind {raw_kind!r}")
+        raise RegistryError(f"{ctx} port {name!r} has invalid kind {raw_kind!r}")
 
     # Normalize C++ registry dump wire spellings for event read ports.
     if raw_kind == "event_payload":
         if access != "read":
-            raise ValueError(
+            raise RegistryError(
                 f"{ctx} port {name!r} kind 'event_payload' is only valid for read ports"
             )
         normalized_kind = "event"
     elif raw_kind == "tensor_event_payload":
         if access != "read":
-            raise ValueError(
+            raise RegistryError(
                 f"{ctx} port {name!r} kind 'tensor_event_payload' is only valid for read ports"
             )
         normalized_kind = "tensor_event"
     elif raw_kind in _VALID_PORT_KINDS:
         normalized_kind = raw_kind
     else:
-        raise ValueError(f"{ctx} port {name!r} has invalid kind {raw_kind!r}")
+        raise RegistryError(f"{ctx} port {name!r} has invalid kind {raw_kind!r}")
 
     kind: PortKind = normalized_kind  # type: ignore[assignment]
 
     if kind in _READ_ONLY_PORT_KINDS and access != "read":
-        raise ValueError(f"{ctx} port {name!r} of kind {kind!r} must have access='read'")
+        raise RegistryError(f"{ctx} port {name!r} of kind {kind!r} must have access='read'")
 
     port_type = _require_non_empty_str(raw.get("type"), context=f"{ctx} port {name!r} 'type'")
     ephemeral = _require_bool(
@@ -353,11 +355,11 @@ def _parse_port_def(
     if kind != "param":
         type_def = types_by_name.get(port_type)
         if type_def is None:
-            raise ValueError(
+            raise RegistryError(
                 f"{ctx} port {name!r} references unknown type {port_type!r}"
             )
         if ephemeral and access == "write" and type_def.has_cleanup:
-            raise ValueError(
+            raise RegistryError(
                 f"{ctx} write port {name!r} cannot be ephemeral because type "
                 f"{port_type!r} has has_cleanup=True"
             )
@@ -366,7 +368,7 @@ def _parse_port_def(
     ndim: int | None = None
     if raw_ndim is not None:
         if kind not in _TENSOR_PORT_KINDS:
-            raise ValueError(
+            raise RegistryError(
                 f"{ctx} port {name!r} of non-tensor kind {kind!r} must not declare 'ndim'"
             )
         ndim = _require_positive_int(raw_ndim, context=f"{ctx} port {name!r} 'ndim'")
@@ -375,11 +377,11 @@ def _parse_port_def(
     dims: tuple[int | None, ...] | None = None
     if raw_dims is not None:
         if kind not in _TENSOR_PORT_KINDS:
-            raise ValueError(
+            raise RegistryError(
                 f"{ctx} port {name!r} of non-tensor kind {kind!r} must not declare 'dims'"
             )
         if not isinstance(raw_dims, list) or not raw_dims:
-            raise ValueError(f"{ctx} port {name!r} 'dims' must be a non-empty list")
+            raise RegistryError(f"{ctx} port {name!r} 'dims' must be a non-empty list")
         parsed_dims: list[int | None] = []
         for idx, d in enumerate(raw_dims):
             if d is None:
@@ -390,7 +392,7 @@ def _parse_port_def(
                 )
         dims = tuple(parsed_dims)
         if ndim is not None and len(dims) != ndim:
-            raise ValueError(
+            raise RegistryError(
                 f"{ctx} port {name!r} declares ndim={ndim} but dims has length {len(dims)}"
             )
 
@@ -412,11 +414,11 @@ def _parse_method_def(
     types_by_name: Mapping[str, TypeDef],
 ) -> MethodDef:
     if not isinstance(raw, Mapping):
-        raise ValueError(f"node {node_name!r} method entry must be an object")
+        raise RegistryError(f"node {node_name!r} method entry must be an object")
 
     raw_kind = raw.get("kind")
     if not isinstance(raw_kind, str) or raw_kind not in _VALID_METHOD_KINDS:
-        raise ValueError(f"node {node_name!r} has invalid method kind {raw_kind!r}")
+        raise RegistryError(f"node {node_name!r} has invalid method kind {raw_kind!r}")
     kind: MethodKind = raw_kind  # type: ignore[assignment]
 
     name = _require_non_empty_str(raw.get("name"), context=f"node {node_name!r} method 'name'")
@@ -426,7 +428,7 @@ def _parse_method_def(
 
     raw_ports = raw.get("ports", [])
     if not isinstance(raw_ports, list):
-        raise ValueError(f"node {node_name!r} method {name!r} 'ports' must be a list")
+        raise RegistryError(f"node {node_name!r} method {name!r} 'ports' must be a list")
 
     ports: list[PortDef] = []
     seen_port_names: set[str] = set()
@@ -438,7 +440,7 @@ def _parse_method_def(
             types_by_name=types_by_name,
         )
         if port.name in seen_port_names:
-            raise ValueError(
+            raise RegistryError(
                 f"duplicate port {port.name!r} in node {node_name!r} method {name!r}"
             )
         seen_port_names.add(port.name)
@@ -449,7 +451,7 @@ def _parse_method_def(
     event_read_ports = [p for p in ports if p.access == "read" and p.kind in _EVENT_PORT_KINDS]
     if kind == "event":
         if len(event_read_ports) != 1:
-            raise ValueError(
+            raise RegistryError(
                 f"node {node_name!r} event method {name!r} must declare exactly 1 event read "
                 f"port, got {len(event_read_ports)}"
             )
@@ -461,18 +463,18 @@ def _parse_method_def(
                 context=f"node {node_name!r} event method {name!r} 'event_port'",
             )
             if event_port != event_read_ports[0].name:
-                raise ValueError(
+                raise RegistryError(
                     f"node {node_name!r} event method {name!r} event_port {event_port!r} "
                     f"must match its event read port {event_read_ports[0].name!r}"
                 )
     else:
         if raw_event_port is not None:
-            raise ValueError(
+            raise RegistryError(
                 f"node {node_name!r} non-event method {name!r} (kind={kind!r}) "
                 f"must not declare 'event_port'"
             )
         if event_read_ports:
-            raise ValueError(
+            raise RegistryError(
                 f"node {node_name!r} non-event method {name!r} (kind={kind!r}) "
                 f"must not declare event read port {event_read_ports[0].name!r}"
             )
@@ -488,7 +490,7 @@ def _parse_method_def(
 
 def _parse_node_def(raw: Any, *, types_by_name: Mapping[str, TypeDef]) -> NodeDef:
     if not isinstance(raw, Mapping):
-        raise ValueError(f"node entry must be an object, got {type(raw).__name__}")
+        raise RegistryError(f"node entry must be an object, got {type(raw).__name__}")
     name = _require_non_empty_str(raw.get("name"), context="node 'name'")
     cpp_type = _require_non_empty_str(raw.get("cpp_type"), context=f"node {name!r} 'cpp_type'")
     has_state = _require_bool(
@@ -500,7 +502,7 @@ def _parse_node_def(raw: Any, *, types_by_name: Mapping[str, TypeDef]) -> NodeDe
 
     raw_methods = raw.get("methods")
     if not isinstance(raw_methods, list):
-        raise ValueError(f"node {name!r} 'methods' must be a list")
+        raise RegistryError(f"node {name!r} 'methods' must be a list")
 
     methods: list[MethodDef] = []
     seen_method_names: set[str] = set()
@@ -512,18 +514,18 @@ def _parse_node_def(raw: Any, *, types_by_name: Mapping[str, TypeDef]) -> NodeDe
     for raw_method in raw_methods:
         method = _parse_method_def(raw_method, node_name=name, types_by_name=types_by_name)
         if method.name in seen_method_names:
-            raise ValueError(f"duplicate method name {method.name!r} in node {name!r}")
+            raise RegistryError(f"duplicate method name {method.name!r} in node {name!r}")
         seen_method_names.add(method.name)
 
         if method.kind in ("init", "compute", "cleanup"):
             if method.kind in seen_singleton_kinds:
-                raise ValueError(
+                raise RegistryError(
                     f"node {name!r} declares multiple {method.kind!r} methods"
                 )
             seen_singleton_kinds.add(method.kind)
         elif method.event_port is not None:
             if method.event_port in seen_event_ports:
-                raise ValueError(
+                raise RegistryError(
                     f"node {name!r} declares multiple event methods handling "
                     f"event_port {method.event_port!r}"
                 )
@@ -534,7 +536,7 @@ def _parse_node_def(raw: Any, *, types_by_name: Mapping[str, TypeDef]) -> NodeDe
                 has_param_port = True
             prev = ports_by_name.get(port.name)
             if prev is not None and prev != port:
-                raise ValueError(
+                raise RegistryError(
                     f"node {name!r} port {port.name!r} has conflicting declarations across "
                     f"methods: {prev!r} vs {port!r}"
                 )
@@ -544,7 +546,7 @@ def _parse_node_def(raw: Any, *, types_by_name: Mapping[str, TypeDef]) -> NodeDe
 
     raw_params = raw.get("params")
     if raw_params is not None and not isinstance(raw_params, Mapping):
-        raise ValueError(f"node {name!r} 'params' must be an object or null")
+        raise RegistryError(f"node {name!r} 'params' must be an object or null")
 
     raw_has_params = raw.get("has_params")
     inferred_has_params = (raw_params is not None) or has_param_port
@@ -553,7 +555,7 @@ def _parse_node_def(raw: Any, *, types_by_name: Mapping[str, TypeDef]) -> NodeDe
             raw_has_params, context=f"node {name!r} 'has_params'"
         )
         if not explicit_has_params and inferred_has_params:
-            raise ValueError(
+            raise RegistryError(
                 f"node {name!r} sets has_params=False but declares params or param ports"
             )
         has_params = explicit_has_params
@@ -573,15 +575,18 @@ def _parse_node_def(raw: Any, *, types_by_name: Mapping[str, TypeDef]) -> NodeDe
 def load_registry(source: Mapping[str, Any] | str | Path) -> NodeRegistry:
     """Parse and validate a ``node_registry.json`` v2 payload (dict, JSON str, or Path)."""
     data: Any
-    if isinstance(source, Path):
-        data = json.loads(source.read_text(encoding="utf-8"))
-    elif isinstance(source, str):
-        data = json.loads(source)
-    else:
-        data = source
+    try:
+        if isinstance(source, Path):
+            data = json.loads(source.read_text(encoding="utf-8"))
+        elif isinstance(source, str):
+            data = json.loads(source)
+        else:
+            data = source
+    except json.JSONDecodeError as exc:
+        raise RegistryError(f"invalid registry JSON: {exc}") from exc
 
     if not isinstance(data, Mapping):
-        raise ValueError("registry JSON root must be an object")
+        raise RegistryError("registry JSON root must be an object")
 
     schema_version = data.get("schema_version")
     if (
@@ -589,33 +594,33 @@ def load_registry(source: Mapping[str, Any] | str | Path) -> NodeRegistry:
         or not isinstance(schema_version, int)
         or schema_version != SUPPORTED_SCHEMA_VERSION
     ):
-        raise ValueError(
+        raise RegistryError(
             f"unsupported registry schema_version {schema_version!r} "
             f"(expected {SUPPORTED_SCHEMA_VERSION})"
         )
 
     raw_types = data.get("types")
     if not isinstance(raw_types, list):
-        raise ValueError("registry 'types' must be a list")
+        raise RegistryError("registry 'types' must be a list")
 
     types_by_name: dict[str, TypeDef] = {}
     for raw_type in raw_types:
         type_def = _parse_type_def(raw_type)
         if type_def.name in types_by_name:
-            raise ValueError(f"duplicate type name {type_def.name!r} in registry")
+            raise RegistryError(f"duplicate type name {type_def.name!r} in registry")
         types_by_name[type_def.name] = type_def
 
     _validate_struct_types(types_by_name)
 
     raw_nodes = data.get("nodes")
     if not isinstance(raw_nodes, list):
-        raise ValueError("registry 'nodes' must be a list")
+        raise RegistryError("registry 'nodes' must be a list")
 
     nodes_by_name: dict[str, NodeDef] = {}
     for raw_node in raw_nodes:
         node_def = _parse_node_def(raw_node, types_by_name=types_by_name)
         if node_def.name in nodes_by_name:
-            raise ValueError(f"duplicate node name {node_def.name!r} in registry")
+            raise RegistryError(f"duplicate node name {node_def.name!r} in registry")
         nodes_by_name[node_def.name] = node_def
 
     return NodeRegistry(types=types_by_name, nodes=nodes_by_name)
