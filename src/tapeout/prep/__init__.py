@@ -2,6 +2,20 @@
 
 from __future__ import annotations
 
+from tapeout.prep.access_table import (
+    RUNTIME_CALL_KINDS,
+    AccessTable,
+    CallId,
+    CallKind,
+    DataEdge,
+    EventEdge,
+    MethodAccess,
+)
+from tapeout.prep.call_graph import (
+    PreparedGraph,
+    build_access_table_and_call_graph,
+    prepare_graph,
+)
 from tapeout.prep.dce import CompactedGraph, eliminate_dead_nodes
 from tapeout.prep.errors import GraphPrepError, GraphValidationError, RegistryError
 from tapeout.prep.registry import (
@@ -34,12 +48,18 @@ from tapeout.prep.validator import (
 )
 
 __all__ = [
+    "AccessTable",
+    "CallId",
+    "CallKind",
     "CompactedGraph",
+    "DataEdge",
+    "EventEdge",
     "FieldResolution",
     "GraphPrepError",
     "GraphSnapshot",
     "GraphValidationError",
     "MAX_TENSOR_ELEMENTS",
+    "MethodAccess",
     "MethodDef",
     "MethodKind",
     "NodeDef",
@@ -47,6 +67,8 @@ __all__ = [
     "PortAccess",
     "PortDef",
     "PortKind",
+    "PreparedGraph",
+    "RUNTIME_CALL_KINDS",
     "RegistryError",
     "SUPPORTED_GRAPH_SCHEMA_VERSION",
     "SUPPORTED_SCHEMA_VERSION",
@@ -55,10 +77,12 @@ __all__ = [
     "TypeKind",
     "ValidatedGraph",
     "ValueTypeInfo",
+    "build_access_table_and_call_graph",
     "eliminate_dead_nodes",
     "load_graph_dict",
     "load_graph_json",
     "load_registry",
+    "prepare_graph",
     "snapshot_from_graph",
     "validate_graph",
 ]
