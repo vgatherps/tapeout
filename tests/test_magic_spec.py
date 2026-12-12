@@ -600,12 +600,6 @@ def build() -> Graph:
         with pytest.raises(TypeError, match="disallowed"):
             _ = px != 0.0
 
-        # Bool rejected when float/int is specified without bool
-        with pytest.raises(TypeError):
-            _ = px + True
-        with pytest.raises(TypeError):
-            _ = True + px
-
         # Unmatched binary dunder returns NotImplemented so custom RHS __radd__ runs
         class _CustomRhs:
             def __radd__(self, lhs: object) -> str:

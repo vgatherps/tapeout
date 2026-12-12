@@ -23,22 +23,13 @@ class ResolvedArgTypes:
     builtin_names: tuple[str, ...]
 
     @property
-    def reject_bool(self) -> bool:
-        return ("bool" not in self.builtin_names) and (
-            "int" in self.builtin_names or "float" in self.builtin_names
-        )
-
-    @property
     def type_hint(self) -> str:
         return " | ".join((*self.tapeout_py_names, *self.builtin_names))
 
-    def predicate_terms(self, var: str) -> list[str]:
+    def predicate(self, var: str) -> str:
         all_types = (*self.tapeout_py_names, *self.builtin_names)
         cls_expr = all_types[0] if len(all_types) == 1 else f"({', '.join(all_types)})"
-        terms = [f"isinstance({var}, {cls_expr})"]
-        if self.reject_bool:
-            terms.append(f"not isinstance({var}, bool)")
-        return terms
+        return f"isinstance({var}, {cls_expr})"
 
 
 @dataclass(frozen=True)
@@ -251,10 +242,8 @@ def _render_overload_branch(
     alias: str = "_to_fn",
     target_override: tuple[str, str] | None = None,
 ) -> list[str]:
-    terms: list[str] = []
-    for arg, var in zip(ov.args, param_vars, strict=True):
-        terms.extend(arg.predicate_terms(var))
-    cond = " and ".join(terms)
+    preds = [arg.predicate(var) for arg, var in zip(ov.args, param_vars, strict=True)]
+    cond = " and ".join(preds)
     arg_exprs = (param_vars[0], "self") if swapped else ("self", *param_vars)
 
     cond_line = f"        if {cond}:"
@@ -262,9 +251,9 @@ def _render_overload_branch(
         lines = [cond_line]
     else:
         lines = ["        if ("]
-        for idx, term in enumerate(terms):
+        for idx, pred in enumerate(preds):
             prefix = "            " if idx == 0 else "            and "
-            lines.append(f"{prefix}{term}")
+            lines.append(f"{prefix}{pred}")
         lines.append("        ):")
     lines.extend(
         _render_call(ov, arg_exprs, "            ", alias=alias, target_override=target_override)
