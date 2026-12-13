@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 
 from tapeout.codegen.registry import MethodSpec, NodeSpec, RegistrySpec
 from tapeout.ir.refs import ExternalRef, OutputRef
@@ -51,6 +51,7 @@ class Method:
 class Copy:
     source: Ref
     target: Ref
+    _: KW_ONLY
     count: int = 1
     source_stride: int = 1
     target_stride: int = 1
@@ -64,7 +65,11 @@ class Entry:
 
 @dataclass(frozen=True)
 class BoardSpec:
-    """Instances in construction order, default entry first. None binds a synthetic call."""
+    """Instances in construction order, default entry first. None binds a synthetic call.
+
+    Method outputs use the instance index in OutputRef. Buffers and views use distinct
+    upstream IDs; they don't need a corresponding instance.
+    """
 
     instances: tuple[Instance, ...]
     externals: Mapping[str, str | Buffer]
@@ -220,34 +225,51 @@ def _check_entry(
             stack.append(iter(item.items))
 
 
-# Buffer -> element -> fields written in place and their owning instances.
-type _InPlace = dict[OutputRef, dict[int, list[tuple[tuple[str, ...], int]]]]
+# At boundary i, copies run in tuple order (negative positions) before instance i (zero).
+type _Order = tuple[int, int]
+type _Owners = dict[OutputRef, dict[int, list[tuple[tuple[str, ...], _Order]]]]
+
+
+def _overlap(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
+    common = min(len(a), len(b))
+    return a[:common] == b[:common]
+
+
+def _claim(owners: _Owners, ref: Ref, order: _Order, count: int = 1, stride: int = 1) -> None:
+    assert isinstance(ref.base, OutputRef) and ref.index is not None
+    elements = owners.setdefault(ref.base, {})
+    for index in range(ref.index, ref.index + count * stride, stride):
+        fields = elements.setdefault(index, [])
+        if any(_overlap(path, ref.fields) for path, _ in fields):
+            raise ValueError(f"overlapping writes to {ref.base} element {index}: {ref.fields}")
+        fields.append((ref.fields, order))
 
 
 def _check_init_source(
-    ref: Ref, owners: _InPlace, boundary: int, context: str, count: int = 1, stride: int = 1
+    ref: Ref, owners: _Owners, order: _Order, context: str, count: int = 1, stride: int = 1
 ) -> None:
-    """Check physical storage so a buffer spelling cannot bypass an in-place producer."""
+    """Check physical storage, including projections of in-place and copied values."""
     if isinstance(ref.base, ExternalRef):
         return
     if ref.index is None:
-        if ref.base.node_id >= boundary:
-            raise ValueError(f"{context} reads {ref} before construction")
+        if ref.base.node_id >= order[0]:
+            raise ValueError(f"{context} reads {ref} before construction of instance {ref.base.node_id}")
         return
 
     elements = owners.get(ref.base)
     if not elements:
         return
-    indices = range(ref.index, ref.index + count * stride, stride)
-    for index in indices if count <= len(elements) else elements:
-        if index in indices:
-            for path, producer in elements.get(index, ()):
-                common = min(len(path), len(ref.fields))
-                if producer >= boundary and path[:common] == ref.fields[:common]:
-                    raise ValueError(f"{context} reads {ref} before construction")
+    for index in range(ref.index, ref.index + count * stride, stride):
+        for path, producer in elements.get(index, ()):
+            if producer >= order and _overlap(path, ref.fields):
+                kind = "instance" if producer[1] == 0 else "copy at boundary"
+                raise ValueError(
+                    f"{context} reads {ref.base} element {index} before construction "
+                    f"by {kind} {producer[0]}"
+                )
 
 
-def _check_reads(board: BoundBoard, spec: BoardSpec, owners: _InPlace) -> None:
+def _check_reads(board: BoundBoard, spec: BoardSpec, owners: _Owners) -> None:
     for i, node in enumerate(board.nodes):
         reads = spec.instances[i].reads
         inputs: set[str] = set()
@@ -264,7 +286,7 @@ def _check_reads(board: BoundBoard, spec: BoardSpec, owners: _InPlace) -> None:
                         f"input {i}:{node.name}.{port.name} expects {port.type}, got {actual}"
                     )
                 if method.kind == "init":
-                    _check_init_source(ref, owners, i, f"init of instance {i}")
+                    _check_init_source(ref, owners, (i, 0), f"init of instance {i}")
         if extra := reads.keys() - inputs:
             raise ValueError(f"unknown inputs on {i}:{node.name}: {sorted(extra)}")
 
@@ -334,7 +356,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
             raise ValueError(f"default entry missing copy {call_id}")
     aliases = _flatten(spec.aliases)
     board = BoundBoard(tuple(nodes), methods, types, aliases, sizes, fields)
-    owners: _InPlace = {}
+    owners: _Owners = {}
     for key, ref in aliases.items():
         if key in spec.buffers or key in triggers:
             raise ValueError(f"cannot alias buffer or event output {key}")
@@ -347,25 +369,30 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
                 or actual != types[key]
             ):
                 raise ValueError(f"output {key} requires an owned {types[key]} buffer element")
-            elements = owners.setdefault(ref.base, {})
-            elements.setdefault(ref.index, []).append((ref.fields, key.node_id))
+            _claim(owners, ref, (key.node_id, 0))
         types[key] = actual
 
-    _check_reads(board, spec, owners)
     for call in spec.calls.values():
         if isinstance(call, Copy):
             board._check_copy(call)
+    init: list[tuple[_Order, NodeId, Copy]] = []
     for boundary, copies in spec.init_copies.items():
         if not 0 <= boundary <= len(nodes):
             raise ValueError(f"invalid init copy boundary {boundary}")
-        for call_id in copies:
+        for offset, call_id in enumerate(copies, -len(copies)):
             operation = spec.calls.get(call_id)
             if not isinstance(operation, Copy):
                 raise ValueError(f"init copy {call_id} does not name a copy")
-            _check_init_source(
-                board.resolve(operation.source), owners, boundary, f"init copy {call_id}",
-                operation.count, operation.source_stride,
-            )
+            order = (boundary, offset)
+            _claim(owners, board.resolve(operation.target), order, operation.count, operation.target_stride)
+            init.append((order, call_id, operation))
+
+    _check_reads(board, spec, owners)
+    for order, call_id, operation in init:
+        _check_init_source(
+            board.resolve(operation.source), owners, order, f"init copy {call_id}",
+            operation.count, operation.source_stride,
+        )
 
     for ref in spec.outputs.values():
         board.type_of(ref)

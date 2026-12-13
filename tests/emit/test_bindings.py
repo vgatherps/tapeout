@@ -182,7 +182,9 @@ def test_read_port_contract(reads: dict[str, Ref], error: str) -> None:
 POINT = OutputRef(0, "point")
 POINTS, PRICES, VIEW = OutputRef(8, "points"), OutputRef(9, "prices"), OutputRef(10, "view")
 COPY = NodeId(30)
-STRIDED = Copy(Ref(BOOKS, 1, ("ask", "price")), Ref(PRICES, 0), 2, 2, 3)
+STRIDED = Copy(
+    Ref(BOOKS, 1, ("ask", "price")), Ref(PRICES, 0), count=2, source_stride=2, target_stride=3
+)
 
 
 def _copy_board(copy: Copy = STRIDED) -> BoardSpec:
@@ -237,6 +239,43 @@ def test_in_place_output_requires_owned_element_of_the_right_type(target: Ref) -
         check_board(REGISTRY, replace(_copy_board(), aliases={POINT: target}))
 
 
+def test_in_place_writers_can_share_an_element_but_not_a_field() -> None:
+    left, right = OutputRef(0, "negated"), OutputRef(0, "doubled")
+    x, y = Ref(POINTS, 0, ("x",)), Ref(POINTS, 0, ("y",))
+    spec = replace(
+        _copy_board(),
+        instances=(Instance("Interleaved", {"input": Ref(PRICES, 0)}),),
+        aliases={left: x, right: y},
+        outputs={"result": Ref(POINTS)},
+    )
+    assert check_board(REGISTRY, spec).resolve(Ref(right)) == y
+    with pytest.raises(ValueError, match="overlapping writes"):
+        check_board(REGISTRY, replace(spec, aliases={left: x, right: x}))
+
+
+def test_init_copy_cannot_overwrite_a_field_of_an_in_place_output() -> None:
+    copy = replace(STRIDED, count=1, target=Ref(POINTS, 1, ("x",)))
+    with pytest.raises(ValueError, match="overlapping writes"):
+        check_board(REGISTRY, _copy_board(copy))
+
+
+def test_init_copies_at_one_boundary_run_in_tuple_order() -> None:
+    spec = _copy_board()
+    final, save = OutputRef(11, "final"), NodeId(31)
+    plan = spec.entries["all"].plan
+    plan = replace(plan, root=(*plan.root, NodeItem(save)), node_types={**plan.node_types, save: PlainNode()})
+    spec = replace(
+        spec,
+        calls={**spec.calls, save: Copy(Ref(PRICES, 3), Ref(final, 0))},
+        buffers={**spec.buffers, final: Buffer("F64", 1)},
+        entries={"all": Entry(plan, ("books",))},
+        init_copies={1: (COPY, save)},
+    )
+    assert check_board(REGISTRY, spec).type_of(Ref(final, 0)) == "F64"
+    with pytest.raises(ValueError, match="init copy 31 .*before construction"):
+        check_board(REGISTRY, replace(spec, init_copies={1: (save, COPY)}))
+
+
 def test_alias_cycle() -> None:
     with pytest.raises(ValueError, match="alias cycle"):
         check_board(REGISTRY, replace(_copy_board(), aliases={POINT: Ref(VIEW), VIEW: Ref(POINT)}))
@@ -281,6 +320,8 @@ def test_init_can_read_a_copied_buffer_but_not_a_later_instance() -> None:
     )
     board = check_board(registry, spec)
     assert board.type_of(spec.instances[1].reads["seed"]) == "F64"
+    with pytest.raises(ValueError, match="init of instance 1 .*copy at boundary 2"):
+        check_board(registry, replace(spec, init_copies={2: (COPY,)}))
     later = Instance("Seed", {"seed": Ref(OutputRef(2, "output"))})
     with pytest.raises(ValueError, match="before construction"):
         check_board(registry, replace(spec, instances=(spec.instances[0], later, constant)))
