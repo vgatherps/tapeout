@@ -235,7 +235,9 @@ def _overlap(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
     return a[:common] == b[:common]
 
 
-def _claim(owners: _Owners, ref: Ref, order: _Order | None, count: int = 1, stride: int = 1) -> None:
+def _claim(
+    owners: _Owners, ref: Ref, order: _Order | None, count: int = 1, stride: int = 1
+) -> None:
     assert isinstance(ref.base, OutputRef) and ref.index is not None
     elements = owners.setdefault(ref.base, {})
     for index in range(ref.index, ref.index + count * stride, stride):
