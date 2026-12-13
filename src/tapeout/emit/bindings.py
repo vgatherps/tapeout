@@ -253,7 +253,9 @@ def _check_init_source(
         return
     if ref.index is None:
         if ref.base.node_id >= order[0]:
-            raise ValueError(f"{context} reads {ref} before construction of instance {ref.base.node_id}")
+            raise ValueError(
+                f"{context} reads {ref} before construction of instance {ref.base.node_id}"
+            )
         return
 
     elements = owners.get(ref.base)
@@ -384,7 +386,8 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
             if not isinstance(operation, Copy):
                 raise ValueError(f"init copy {call_id} does not name a copy")
             order = (boundary, offset)
-            _claim(owners, board.resolve(operation.target), order, operation.count, operation.target_stride)
+            target = board.resolve(operation.target)
+            _claim(owners, target, order, operation.count, operation.target_stride)
             init.append((order, call_id, operation))
 
     _check_reads(board, spec, owners)

@@ -263,7 +263,9 @@ def test_init_copies_at_one_boundary_run_in_tuple_order() -> None:
     spec = _copy_board()
     final, save = OutputRef(11, "final"), NodeId(31)
     plan = spec.entries["all"].plan
-    plan = replace(plan, root=(*plan.root, NodeItem(save)), node_types={**plan.node_types, save: PlainNode()})
+    plan = replace(
+        plan, root=(*plan.root, NodeItem(save)), node_types={**plan.node_types, save: PlainNode()}
+    )
     spec = replace(
         spec,
         calls={**spec.calls, save: Copy(Ref(PRICES, 3), Ref(final, 0))},
