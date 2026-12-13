@@ -38,6 +38,11 @@ class Routes:
 
 @dataclass(frozen=True)
 class Layout:
+    """Off-board values need no persistent field across the entire family of entries.
+
+    Each entry routes only the values it touches. Use off_board and local for membership,
+    not declaration order; walk the scheduled calls to emit declarations.
+    """
     off_board: frozenset[OutputRef]
     entries: tuple[Routes, ...]
 
@@ -108,18 +113,13 @@ def plan_storage(
 type _Position = tuple[int, int]
 
 
-@dataclass
-class _Interval:
-    start: _Position
-    end: _Position
-
-
 def _route(
     runs: tuple[Chunk, ...], access: Mapping[NodeId, Access], off_board: frozenset[OutputRef]
 ) -> Routes:
     if not off_board:
         return Routes(runs, off_board, {})
-    intervals: dict[OutputRef, _Interval] = {}
+    first: dict[OutputRef, _Position] = {}
+    last: dict[OutputRef, _Position] = {}
     for i, run in enumerate(runs):
         for j, call in enumerate(run.calls):
             action = access[call]
@@ -127,24 +127,22 @@ def _route(
             # Even a dead store can clobber another value's live slot.
             for value in chain(action.reads, action.writes):
                 if value in off_board:
-                    if value in intervals:
-                        intervals[value].end = pos
-                    else:
-                        intervals[value] = _Interval(pos, pos)
+                    first.setdefault(value, pos)
+                    last[value] = pos
 
-    local = frozenset(v for v, span in intervals.items() if span.start[0] == span.end[0])
-    crossing = [(v, span) for v, span in intervals.items() if v not in local]
-    crossing.sort(key=lambda p: (p[1].start, p[1].end, p[0].node_id, p[0].port))
+    local = frozenset(v for v in first if first[v][0] == last[v][0])
+    crossing = [v for v in first if v not in local]
+    crossing.sort(key=lambda v: (first[v], last[v], v.node_id, v.port))
     active: list[tuple[_Position, int]] = []
     free: list[int] = []
     slots: dict[OutputRef, int] = {}
-    for value, span in crossing:
+    for value in crossing:
         # Skipped frames remove calls but never reorder them. Intervals are closed:
         # a last input read and a first output write in one call must not alias.
-        while active and active[0][0] < span.start:
+        while active and active[0][0] < first[value]:
             _, slot = heappop(active)
             heappush(free, slot)
         slot = heappop(free) if free else len(active)
         slots[value] = slot
-        heappush(active, (span.end, slot))
+        heappush(active, (last[value], slot))
     return Routes(runs, local, slots)

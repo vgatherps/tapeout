@@ -1,5 +1,6 @@
 """Storage decisions for runtime plans sharing a board."""
 
+from collections.abc import Iterator
 from random import Random
 
 import pytest
@@ -149,6 +150,14 @@ def test_dead_store_after_last_read_extends_lifetime() -> None:
         assert entry.slots == {a: 0, b: 1}
 
 
+def _executed(items: tuple[ExecutionItem, ...], mask: int) -> Iterator[NodeId]:
+    for item in items:
+        if isinstance(item, NodeItem):
+            yield item.node_id
+        elif isinstance(item, ExecutionFrame) and mask & (1 << item.event_id):
+            yield from _executed(item.items, mask)
+
+
 def test_random_guarded_updates_match_persistent_write_stamps() -> None:
     rng = Random(823)
     values = [OutputRef(i, "out") for i in range(8)]
@@ -158,7 +167,8 @@ def test_random_guarded_updates_match_persistent_write_stamps() -> None:
         for i, value in enumerate(values):
             # Interleave new lifetimes with optional overwrites of earlier values.
             start = len(access)
-            items.append(call(start))
+            write = call(start)
+            items.append(frame(rng.randrange(3), write) if rng.randrange(2) else write)
             access[NodeId(start)] = Access(writes=(value,))
             previous = values[rng.randrange(i + 1)]
             if rng.randrange(3):
@@ -171,12 +181,19 @@ def test_random_guarded_updates_match_persistent_write_stamps() -> None:
             items.append(frame(rng.randrange(3), read) if rng.randrange(2) else read)
             access[NodeId(reader)] = Access(reads=(previous, value))
 
-        layout = plan_storage([plan(*items)], access, values)
-        assert layout.off_board == set(values)
+        schedule = plan(*items)
+        layout = plan_storage([schedule], access, values)
         entry = layout.entries[0]
-        board: dict[OutputRef, int] = {}
-        stamp = 0
+        board = dict.fromkeys(values, -1)
+        persistent = board.copy()
         for mask in range(8):
+            expected = []
+            for node in _executed(schedule.root, mask):
+                expected.extend(board[v] for v in access[node].reads)
+                for value in access[node].writes:
+                    board[value] = mask * len(access) + node
+
+            actual = []
             scratch: dict[int, int] = {}
             for run in entry.chunks:
                 if not all(mask & (1 << event) for event in run.guards):
@@ -185,13 +202,17 @@ def test_random_guarded_updates_match_persistent_write_stamps() -> None:
                 for node in run.calls:
                     for value in access[node].reads:
                         if value in entry.local:
-                            assert local[value] == board[value]
+                            actual.append(local[value])
+                        elif value in entry.slots:
+                            actual.append(scratch[entry.slots[value]])
                         else:
-                            assert scratch[entry.slots[value]] == board[value]
+                            actual.append(persistent[value])
                     for value in access[node].writes:
-                        stamp += 1
-                        board[value] = stamp
+                        stamp = mask * len(access) + node
                         if value in entry.local:
                             local[value] = stamp
-                        else:
+                        elif value in entry.slots:
                             scratch[entry.slots[value]] = stamp
+                        else:
+                            persistent[value] = stamp
+            assert actual == expected
