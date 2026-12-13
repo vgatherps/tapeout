@@ -227,7 +227,7 @@ def _check_entry(
 
 # At boundary i, copies run in tuple order (negative positions) before instance i (zero).
 type _Order = tuple[int, int]
-type _Owners = dict[OutputRef, dict[int, list[tuple[tuple[str, ...], _Order]]]]
+type _Owners = dict[OutputRef, dict[int, list[tuple[tuple[str, ...], _Order | None]]]]
 
 
 def _overlap(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
@@ -235,7 +235,7 @@ def _overlap(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
     return a[:common] == b[:common]
 
 
-def _claim(owners: _Owners, ref: Ref, order: _Order, count: int = 1, stride: int = 1) -> None:
+def _claim(owners: _Owners, ref: Ref, order: _Order | None, count: int = 1, stride: int = 1) -> None:
     assert isinstance(ref.base, OutputRef) and ref.index is not None
     elements = owners.setdefault(ref.base, {})
     for index in range(ref.index, ref.index + count * stride, stride):
@@ -263,7 +263,7 @@ def _check_init_source(
         return
     for index in range(ref.index, ref.index + count * stride, stride):
         for path, producer in elements.get(index, ()):
-            if producer >= order and _overlap(path, ref.fields):
+            if producer is not None and producer >= order and _overlap(path, ref.fields):
                 kind = "instance" if producer[1] == 0 else "copy at boundary"
                 raise ValueError(
                     f"{context} reads {ref.base} element {index} before construction "
@@ -374,10 +374,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
             _claim(owners, ref, (key.node_id, 0))
         types[key] = actual
 
-    for call in spec.calls.values():
-        if isinstance(call, Copy):
-            board._check_copy(call)
-    init: list[tuple[_Order, NodeId, Copy]] = []
+    init: dict[NodeId, tuple[_Order, Copy]] = {}
     for boundary, copies in spec.init_copies.items():
         if not 0 <= boundary <= len(nodes):
             raise ValueError(f"invalid init copy boundary {boundary}")
@@ -385,15 +382,21 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
             operation = spec.calls.get(call_id)
             if not isinstance(operation, Copy):
                 raise ValueError(f"init copy {call_id} does not name a copy")
-            order = (boundary, offset)
-            target = board.resolve(operation.target)
-            _claim(owners, target, order, operation.count, operation.target_stride)
-            init.append((order, call_id, operation))
+            if call_id in init:
+                raise ValueError(f"duplicate init copy {call_id}")
+            init[call_id] = (boundary, offset), operation
+
+    # Runtime-only copies own their destination too, but don't supply an init value.
+    for call_id, call in spec.calls.items():
+        if isinstance(call, Copy):
+            board._check_copy(call)
+            order = init[call_id][0] if call_id in init else None
+            _claim(owners, board.resolve(call.target), order, call.count, call.target_stride)
 
     _check_reads(board, spec, owners)
-    for order, call_id, operation in init:
+    for call_id, (position, operation) in init.items():
         _check_init_source(
-            board.resolve(operation.source), owners, order, f"init copy {call_id}",
+            board.resolve(operation.source), owners, position, f"init copy {call_id}",
             operation.count, operation.source_stride,
         )
 

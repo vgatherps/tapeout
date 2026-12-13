@@ -253,10 +253,12 @@ def test_in_place_writers_can_share_an_element_but_not_a_field() -> None:
         check_board(REGISTRY, replace(spec, aliases={left: x, right: x}))
 
 
-def test_init_copy_cannot_overwrite_a_field_of_an_in_place_output() -> None:
+@pytest.mark.parametrize("initialize", [True, False])
+def test_copy_cannot_overwrite_a_field_of_an_in_place_output(initialize: bool) -> None:
     copy = replace(STRIDED, count=1, target=Ref(POINTS, 1, ("x",)))
+    spec = _copy_board(copy)
     with pytest.raises(ValueError, match="overlapping writes"):
-        check_board(REGISTRY, _copy_board(copy))
+        check_board(REGISTRY, spec if initialize else replace(spec, init_copies={}))
 
 
 def test_init_copies_at_one_boundary_run_in_tuple_order() -> None:
@@ -283,7 +285,9 @@ def test_alias_cycle() -> None:
         check_board(REGISTRY, replace(_copy_board(), aliases={POINT: Ref(VIEW), VIEW: Ref(POINT)}))
 
 
-@pytest.mark.parametrize("copies", [{2: (COPY,)}, {1: (COMPUTE,)}, {0: (NodeId(999),)}])
+@pytest.mark.parametrize(
+    "copies", [{2: (COPY,)}, {1: (COMPUTE,)}, {0: (NodeId(999),)}, {0: (COPY,), 1: (COPY,)}]
+)
 def test_invalid_construction_copy(copies: dict[int, tuple[NodeId, ...]]) -> None:
     with pytest.raises(ValueError, match="init copy"):
         check_board(REGISTRY, replace(_copy_board(), init_copies=copies))
