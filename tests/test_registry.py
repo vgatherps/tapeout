@@ -1,0 +1,537 @@
+"""Tests for the shared neutral v2 registry schema (tapeout.registry)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tapeout.codegen import load_registry as load_codegen_registry
+from tapeout.registry import (
+    F32_MAX,
+    MethodSpec,
+    NodeSpec,
+    ParamBounds,
+    ParamFieldSpec,
+    ParamsSpec,
+    PortSpec,
+    RegistryError,
+    RegistrySpec,
+    TypeSpec,
+    load_registry_schema,
+)
+
+BASIC_REGISTRY_PATH = (
+    Path(__file__).resolve().parent.parent / "cpp" / "tests" / "golden" / "basic_registry.json"
+)
+
+
+def _minimal_node(
+    name: str = "N",
+    *,
+    cpp_type: str | None = None,
+    has_state: bool = False,
+    params: dict[str, Any] | None = None,
+    methods: list[dict[str, Any]] | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    node: dict[str, Any] = {
+        "name": name,
+        "cpp_type": cpp_type or f"app::{name}",
+        "has_state": has_state,
+        "methods": methods
+        if methods is not None
+        else [
+            {
+                "kind": "compute",
+                "name": "compute",
+                "static": True,
+                "ports": [{"name": "out", "access": "write", "kind": "scalar", "type": "F64"}],
+            }
+        ],
+        **extra,
+    }
+    if params is not None:
+        node["params"] = params
+    return node
+
+
+def _base_registry(
+    *,
+    types: list[dict[str, Any]] | None = None,
+    nodes: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return {
+        "schema_version": 2,
+        "types": types
+        if types is not None
+        else [
+            {"name": "F64", "cpp_type": "double", "kind": "builtin"},
+            {"name": "Unit", "cpp_type": "tapeout::Unit", "kind": "opaque"},
+        ],
+        "nodes": nodes if nodes is not None else [],
+    }
+
+
+def test_real_cpp_basic_registry_matches_across_neutral_and_codegen() -> None:
+    neutral = load_registry_schema(BASIC_REGISTRY_PATH)
+    codegen = load_codegen_registry(BASIC_REGISTRY_PATH)
+    assert isinstance(neutral, RegistrySpec)
+    assert neutral == codegen
+    assert neutral.schema_version == 2
+    assert len(neutral.types) == 6
+    assert len(neutral.nodes) == 10
+    assert set(neutral.type_map()) == {"BBO", "F64", "LabelledReading", "Level", "Point2D", "Unit"}
+
+    by_name = {n.name: n for n in neutral.nodes}
+    assert isinstance(by_name["Constant"], NodeSpec)
+    assert by_name["Constant"].params == ParamsSpec(
+        cpp_type="tapeout_test::ConstantInit",
+        type="struct",
+        fields=(ParamFieldSpec(name="value", type="f64"),),
+    )
+    assert by_name["Counter"].params == ParamsSpec(cpp_type="double", type="f64")
+    assert by_name["Counter"].methods[1] == MethodSpec(
+        kind="event",
+        name="on_increment",
+        is_static=False,
+        event_port="trigger",
+        ports=(
+            PortSpec(name="trigger", access="read", kind="event_payload", type="Unit"),
+            PortSpec(name="value", access="write", kind="scalar", type="F64"),
+        ),
+    )
+
+
+def test_strict_json_rejects_duplicate_keys_raw_nan_inf_and_overflow() -> None:
+    with pytest.raises(RegistryError, match="duplicate JSON object key"):
+        load_registry_schema('{"schema_version": 2, "types": [], "types": [], "nodes": []}')
+
+    with pytest.raises(RegistryError, match="non-standard JSON constant"):
+        load_registry_schema('{"schema_version": 2, "types": [], "nodes": [], "extra": NaN}')
+
+    with pytest.raises(RegistryError, match="non-finite numeric literal"):
+        load_registry_schema('{"schema_version": 2, "types": [], "nodes": [], "extra": 1e309}')
+
+    with pytest.raises(RegistryError, match="must be an object"):
+        load_registry_schema("[]")
+
+    with pytest.raises(RegistryError, match="schema_version"):
+        load_registry_schema({"schema_version": True, "types": [], "nodes": []})
+
+
+def test_empty_param_struct_rejected_by_both_neutral_and_codegen() -> None:
+    payload = _base_registry(
+        nodes=[
+            _minimal_node(
+                "BadEmpty",
+                params={"cpp_type": "app::EmptyCfg", "type": "struct", "fields": []},
+                methods=[
+                    {
+                        "kind": "init",
+                        "name": "init",
+                        "static": True,
+                        "ports": [
+                            {"name": "cfg", "access": "read", "kind": "param", "type": "struct"}
+                        ],
+                    }
+                ],
+            )
+        ]
+    )
+    with pytest.raises(RegistryError, match="non-empty list"):
+        load_registry_schema(payload)
+    with pytest.raises(RegistryError, match="non-empty list"):
+        load_codegen_registry(payload)
+
+
+def test_huge_integer_in_float_bounds_and_allowed_values_raises_contextual_registry_error() -> None:
+    huge_int = 10**400
+
+    for bound_key, bound_val in (
+        ("min_inc", huge_int),
+        ("max_exc", huge_int),
+        ("allowed_values", [1.0, huge_int]),
+    ):
+        # Top-level scalar param
+        scalar_payload = _base_registry(
+            nodes=[
+                _minimal_node(
+                    "HugeScalarNode",
+                    params={
+                        "cpp_type": "double",
+                        "type": "f64",
+                        "bounds": {bound_key: bound_val},
+                    },
+                    methods=[
+                        {
+                            "kind": "init",
+                            "name": "init",
+                            "static": True,
+                            "ports": [
+                                {"name": "p", "access": "read", "kind": "param", "type": "f64"}
+                            ],
+                        }
+                    ],
+                )
+            ]
+        )
+        raw_json = json.dumps(scalar_payload)
+        with pytest.raises(RegistryError, match=r"HugeScalarNode.*overflows finite float"):
+            load_registry_schema(raw_json)
+
+        # Struct field param
+        struct_payload = _base_registry(
+            nodes=[
+                _minimal_node(
+                    "HugeStructNode",
+                    params={
+                        "cpp_type": "app::Cfg",
+                        "type": "struct",
+                        "fields": [
+                            {"name": "gain", "type": "f64", "bounds": {bound_key: bound_val}}
+                        ],
+                    },
+                    methods=[
+                        {
+                            "kind": "init",
+                            "name": "init",
+                            "static": True,
+                            "ports": [
+                                {"name": "cfg", "access": "read", "kind": "param", "type": "struct"}
+                            ],
+                        }
+                    ],
+                )
+            ]
+        )
+        with pytest.raises(RegistryError, match=r"HugeStructNode.*gain.*overflows finite float"):
+            load_registry_schema(struct_payload)
+
+
+def test_param_bounds_typed_dataclass_and_f32_limits() -> None:
+    payload = _base_registry(
+        nodes=[
+            _minimal_node(
+                "Bounded",
+                params={
+                    "cpp_type": "app::BoundedCfg",
+                    "type": "struct",
+                    "fields": [
+                        {
+                            "name": "scale",
+                            "type": "f32",
+                            "bounds": {"min_inc": 0.0, "max_inc": F32_MAX},
+                        },
+                        {
+                            "name": "mode",
+                            "type": "string",
+                            "bounds": {"non_empty": True, "allowed_values": ["fast", "safe"]},
+                        },
+                    ],
+                },
+                methods=[
+                    {
+                        "kind": "init",
+                        "name": "init",
+                        "static": True,
+                        "ports": [
+                            {"name": "cfg", "access": "read", "kind": "param", "type": "struct"}
+                        ],
+                    }
+                ],
+            )
+        ]
+    )
+    spec = load_registry_schema(payload)
+    params = spec.nodes[0].params
+    assert params is not None
+    assert params.fields[0].bounds == ParamBounds(min_inc=0.0, max_inc=F32_MAX)
+    assert params.fields[1].bounds == ParamBounds(non_empty=True, allowed_values=("fast", "safe"))
+
+    # f32 bound overflow rejected
+    overflow_payload = _base_registry(
+        nodes=[
+            _minimal_node(
+                "F32Overflow",
+                params={"cpp_type": "float", "type": "f32", "bounds": {"max_inc": 1e100}},
+                methods=[
+                    {
+                        "kind": "init",
+                        "name": "init",
+                        "static": True,
+                        "ports": [{"name": "x", "access": "read", "kind": "param", "type": "f32"}],
+                    }
+                ],
+            )
+        ]
+    )
+    with pytest.raises(RegistryError, match=r"F32Overflow.*overflows target float"):
+        load_registry_schema(overflow_payload)
+
+
+def test_value_type_uniqueness_and_struct_acyclicity() -> None:
+    # Duplicate cpp_type in both orders
+    for types in (
+        [
+            {"name": "Count", "cpp_type": "int", "kind": "builtin"},
+            {"name": "I32", "cpp_type": "int", "kind": "builtin"},
+        ],
+        [
+            {"name": "I32", "cpp_type": "int", "kind": "builtin"},
+            {"name": "Count", "cpp_type": "int", "kind": "builtin"},
+        ],
+    ):
+        with pytest.raises(RegistryError, match="share C\\+\\+ type 'int'"):
+            load_registry_schema(_base_registry(types=types))
+
+    # Cyclic struct
+    with pytest.raises(RegistryError, match="cyclic struct"):
+        load_registry_schema(
+            _base_registry(
+                types=[
+                    {
+                        "name": "A",
+                        "cpp_type": "app::A",
+                        "kind": "struct",
+                        "fields": [{"name": "b", "type": "B"}],
+                    },
+                    {
+                        "name": "B",
+                        "cpp_type": "app::B",
+                        "kind": "struct",
+                        "fields": [{"name": "a", "type": "A"}],
+                    },
+                ]
+            )
+        )
+
+    # Empty struct value type rejected
+    with pytest.raises(RegistryError, match="non-empty list"):
+        load_registry_schema(
+            _base_registry(
+                types=[{"name": "Empty", "cpp_type": "app::Empty", "kind": "struct", "fields": []}]
+            )
+        )
+
+
+def test_cross_node_param_cpp_type_structural_agreement() -> None:
+    def _pair(first_type: str, second_type: str) -> dict[str, Any]:
+        return _base_registry(
+            nodes=[
+                _minimal_node(
+                    "N1",
+                    params={
+                        "cpp_type": "app::Config",
+                        "type": "struct",
+                        "fields": [{"name": "value", "type": first_type}],
+                    },
+                    methods=[
+                        {
+                            "kind": "init",
+                            "name": "init",
+                            "static": True,
+                            "ports": [
+                                {"name": "cfg", "access": "read", "kind": "param", "type": "struct"}
+                            ],
+                        }
+                    ],
+                ),
+                _minimal_node(
+                    "N2",
+                    params={
+                        "cpp_type": "app::Config",
+                        "type": "struct",
+                        "fields": [{"name": "value", "type": second_type}],
+                    },
+                    methods=[
+                        {
+                            "kind": "init",
+                            "name": "init",
+                            "static": True,
+                            "ports": [
+                                {"name": "cfg", "access": "read", "kind": "param", "type": "struct"}
+                            ],
+                        }
+                    ],
+                ),
+            ]
+        )
+
+    assert len(load_registry_schema(_pair("f64", "f64")).nodes) == 2
+    with pytest.raises(RegistryError, match="conflicting parameter schemas"):
+        load_registry_schema(_pair("f64", "bool"))
+    with pytest.raises(RegistryError, match="conflicting parameter schemas"):
+        load_registry_schema(_pair("bool", "f64"))
+
+
+def test_node_method_port_tensor_and_ephemeral_rules() -> None:
+    # Empty methods rejected
+    with pytest.raises(RegistryError, match="non-empty list"):
+        load_registry_schema(_base_registry(nodes=[_minimal_node("Empty", methods=[])]))
+
+    # Non-static init rejected
+    with pytest.raises(RegistryError, match="init method .* must be static"):
+        load_registry_schema(
+            _base_registry(
+                nodes=[
+                    _minimal_node(
+                        "BadInit",
+                        has_state=True,
+                        methods=[{"kind": "init", "name": "init", "static": False, "ports": []}],
+                    )
+                ]
+            )
+        )
+
+    # Non-static compute on stateless node rejected
+    with pytest.raises(RegistryError, match="stateless node .* must be static"):
+        load_registry_schema(
+            _base_registry(
+                nodes=[
+                    _minimal_node(
+                        "BadStateless",
+                        has_state=False,
+                        methods=[
+                            {"kind": "compute", "name": "compute", "static": False, "ports": []}
+                        ],
+                    )
+                ]
+            )
+        )
+
+    # ephemeral + has_cleanup rejected
+    with pytest.raises(RegistryError, match="ephemeral=True and has_cleanup=True"):
+        load_registry_schema(
+            _base_registry(nodes=[_minimal_node("BadEph", ephemeral=True, has_cleanup=True)])
+        )
+
+    # ephemeral write port on has_cleanup type rejected
+    with pytest.raises(RegistryError, match="cannot be ephemeral"):
+        load_registry_schema(
+            _base_registry(
+                types=[
+                    {
+                        "name": "Handle",
+                        "cpp_type": "app::Handle",
+                        "kind": "opaque",
+                        "has_cleanup": True,
+                    }
+                ],
+                nodes=[
+                    _minimal_node(
+                        "BadPortEph",
+                        methods=[
+                            {
+                                "kind": "compute",
+                                "name": "compute",
+                                "static": True,
+                                "ports": [
+                                    {
+                                        "name": "h",
+                                        "access": "write",
+                                        "kind": "scalar",
+                                        "type": "Handle",
+                                        "ephemeral": True,
+                                    }
+                                ],
+                            }
+                        ],
+                    )
+                ],
+            )
+        )
+
+    # Tensor ndim must be 1 or 2
+    with pytest.raises(RegistryError, match="<= 2"):
+        load_registry_schema(
+            _base_registry(
+                nodes=[
+                    _minimal_node(
+                        "Rank3",
+                        methods=[
+                            {
+                                "kind": "compute",
+                                "name": "compute",
+                                "static": True,
+                                "ports": [
+                                    {
+                                        "name": "t",
+                                        "access": "write",
+                                        "kind": "tensor",
+                                        "type": "F64",
+                                        "ndim": 3,
+                                    }
+                                ],
+                            }
+                        ],
+                    )
+                ]
+            )
+        )
+
+    # Valid tensor, aggregate, event_tensor, and cleanup node parses cleanly
+    rich = load_registry_schema(
+        _base_registry(
+            nodes=[
+                _minimal_node(
+                    "TensorWorker",
+                    has_state=True,
+                    always_live=True,
+                    has_cleanup=True,
+                    methods=[
+                        {
+                            "kind": "event",
+                            "name": "on_mat",
+                            "static": False,
+                            "ports": [
+                                {
+                                    "name": "ev_mat",
+                                    "access": "read",
+                                    "kind": "event_tensor_payload",
+                                    "type": "F64",
+                                    "ndim": 2,
+                                    "dims": [2, 3],
+                                },
+                                {
+                                    "name": "agg_s",
+                                    "access": "read",
+                                    "kind": "aggregate_scalar",
+                                    "type": "F64",
+                                },
+                                {
+                                    "name": "agg_t",
+                                    "access": "read",
+                                    "kind": "aggregate_tensor",
+                                    "type": "F64",
+                                    "ndim": 1,
+                                    "dims": [None],
+                                },
+                                {
+                                    "name": "out_ev",
+                                    "access": "write",
+                                    "kind": "event_tensor",
+                                    "type": "F64",
+                                    "ndim": 1,
+                                    "dims": [4],
+                                },
+                            ],
+                        },
+                        {"kind": "cleanup", "name": "cleanup", "static": False, "ports": []},
+                    ],
+                )
+            ]
+        )
+    )
+    node = rich.nodes[0]
+    assert node.always_live is True
+    assert node.has_cleanup is True
+    assert node.methods[0].event_port == "ev_mat"
+    ev_port, agg_s, agg_t, out_ev = node.methods[0].ports
+    assert ev_port.is_tensor and ev_port.is_event and not ev_port.is_param
+    assert agg_s.is_aggregate and not agg_s.is_tensor
+    assert agg_t.is_aggregate and agg_t.is_tensor
+    assert out_ev.is_tensor and out_ev.is_event
+    assert isinstance(rich.types[0], TypeSpec)

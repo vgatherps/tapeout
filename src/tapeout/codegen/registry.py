@@ -1,17 +1,29 @@
-"""Typed schema and validator for C++20 Tapeout registry JSON (schema_version == 2)."""
+"""Python codegen validation and port resolution over the neutral ``tapeout.registry`` schema."""
 
 from __future__ import annotations
 
-import hashlib
-import json
 import keyword
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
-SUPPORTED_SCHEMA_VERSION = 2
-
-SCALAR_PARAM_TYPES: frozenset[str] = frozenset({"f64", "f32", "i64", "u64", "bool", "string"})
+from tapeout.registry import (
+    SCALAR_PARAM_TYPES,
+    SUPPORTED_SCHEMA_VERSION,
+    MethodSpec,
+    NodeSpec,
+    ParamBounds,
+    ParamFieldSpec,
+    ParamsSpec,
+    PortSpec,
+    RegistryError,
+    RegistrySpec,
+    TypeFieldSpec,
+    TypeSpec,
+    load_registry_schema,
+    unqualified_cpp_name,
+)
 
 RESERVED_STRUCT_FIELDS: frozenset[str] = frozenset(
     {
@@ -66,23 +78,7 @@ RESERVED_PARAM_FIELDS: frozenset[str] = frozenset(
     }
 )
 
-
-def unqualified_cpp_name(cpp_name: str) -> str:
-    """Strip outer C++ namespace prefixes while respecting ``<...>`` template nesting."""
-    depth = 0
-    last_sep = -1
-    i = 0
-    while i < len(cpp_name):
-        ch = cpp_name[i]
-        if ch == "<":
-            depth += 1
-        elif ch == ">":
-            depth = max(0, depth - 1)
-        elif depth == 0 and ch == ":" and i + 1 < len(cpp_name) and cpp_name[i + 1] == ":":
-            last_sep = i + 2
-            i += 1
-        i += 1
-    return cpp_name[last_sep:] if last_sep != -1 else cpp_name
+_CODEGEN_METHOD_KINDS: frozenset[str] = frozenset({"init", "compute", "event"})
 
 
 def require_python_identifier(name: str, *, context: str) -> str:
@@ -117,74 +113,6 @@ def docstring_literal(text: str) -> str:
 
 
 @dataclass(frozen=True)
-class TypeFieldSpec:
-    name: str
-    type: str
-
-
-@dataclass(frozen=True)
-class TypeSpec:
-    name: str
-    cpp_type: str
-    kind: Literal["builtin", "struct", "opaque"]
-    fields: tuple[TypeFieldSpec, ...] = ()
-    doc: str | None = None
-
-    @property
-    def python_name(self) -> str:
-        return unqualified_cpp_name(self.name)
-
-
-@dataclass(frozen=True)
-class ParamFieldSpec:
-    name: str
-    type: str
-    doc: str | None = None
-
-
-@dataclass(frozen=True)
-class ParamsSpec:
-    cpp_type: str
-    type: str
-    fields: tuple[ParamFieldSpec, ...] = ()
-
-    @property
-    def is_struct(self) -> bool:
-        return self.type == "struct"
-
-    @property
-    def python_struct_name(self) -> str:
-        return unqualified_cpp_name(self.cpp_type)
-
-
-@dataclass(frozen=True)
-class PortSpec:
-    name: str
-    access: Literal["read", "write"]
-    kind: Literal["scalar", "event_payload", "event", "param"]
-    type: str
-
-
-@dataclass(frozen=True)
-class MethodSpec:
-    kind: Literal["init", "compute", "event"]
-    name: str
-    is_static: bool
-    event_port: str | None
-    ports: tuple[PortSpec, ...]
-
-
-@dataclass(frozen=True)
-class NodeSpec:
-    name: str
-    cpp_type: str
-    has_state: bool
-    params: ParamsSpec | None
-    methods: tuple[MethodSpec, ...]
-    doc: str | None = None
-
-
-@dataclass(frozen=True)
 class ResolvedNodePorts:
     """Deduplicated node-level ports aggregated consistently across all methods of a node."""
 
@@ -194,24 +122,13 @@ class ResolvedNodePorts:
     param_port_name: str | None = None
 
 
-@dataclass(frozen=True)
-class RegistrySpec:
-    schema_version: int
-    types: tuple[TypeSpec, ...]
-    nodes: tuple[NodeSpec, ...]
-    fingerprint: str
-
-    def type_map(self) -> dict[str, TypeSpec]:
-        return {t.name: t for t in self.types}
-
-
 def resolve_node_ports(
     node: NodeSpec,
     known_types: set[str],
     *,
     disallowed_input_names: frozenset[str] = frozenset(),
 ) -> ResolvedNodePorts:
-    """Aggregate and validate ports across all methods of ``node``."""
+    """Aggregate ports across ``node`` methods and enforce Python binding naming rules."""
     scalar_inputs: dict[str, PortSpec] = {}
     event_inputs: dict[str, PortSpec] = {}
     outputs: dict[str, PortSpec] = {}
@@ -219,12 +136,12 @@ def resolve_node_ports(
 
     for method in node.methods:
         for port in method.ports:
-            if port.kind == "param":
+            require_python_identifier(port.name, context=f"node '{node.name}' port")
+            if port.is_param:
                 if port.access != "read":
                     raise ValueError(
                         f"node '{node.name}' param port '{port.name}' must have access='read'"
                     )
-                require_python_identifier(port.name, context=f"node '{node.name}' param port")
                 if port.name == "graph":
                     raise ValueError(
                         f"node '{node.name}' param port 'graph' collides with reserved kwarg"
@@ -250,7 +167,7 @@ def resolve_node_ports(
                     )
                 param_port_name = port.name
                 continue
-            require_python_identifier(port.name, context=f"node '{node.name}' port")
+
             if port.type not in known_types:
                 raise ValueError(
                     f"node '{node.name}' port '{port.name}' references unknown type {port.type!r}"
@@ -267,14 +184,13 @@ def resolve_node_ports(
                         f"type/param symbol"
                     )
                 if port.kind == "scalar":
-                    target = scalar_inputs
-                    other = event_inputs
+                    target, other = scalar_inputs, event_inputs
                 elif port.kind == "event_payload":
-                    target = event_inputs
-                    other = scalar_inputs
+                    target, other = event_inputs, scalar_inputs
                 else:
                     raise ValueError(
-                        f"node '{node.name}' read port '{port.name}' has invalid kind {port.kind!r}"
+                        f"node '{node.name}' read port '{port.name}' has unsupported codegen "
+                        f"kind {port.kind!r}"
                     )
                 if port.name in other:
                     raise ValueError(
@@ -290,8 +206,8 @@ def resolve_node_ports(
             else:
                 if port.kind not in ("scalar", "event"):
                     raise ValueError(
-                        f"node '{node.name}' write port '{port.name}' has invalid kind "
-                        f"{port.kind!r}"
+                        f"node '{node.name}' write port '{port.name}' has unsupported codegen "
+                        f"kind {port.kind!r}"
                     )
                 prev = outputs.get(port.name)
                 if prev is not None and prev != port:
@@ -334,103 +250,6 @@ def resolve_node_ports(
     )
 
 
-def _parse_params(raw: dict[str, Any], *, node_name: str) -> ParamsSpec:
-    cpp_type = str(raw["cpp_type"])
-    param_type = str(raw["type"])
-    if param_type == "struct":
-        raw_fields = raw.get("fields", [])
-        if not isinstance(raw_fields, list):
-            raise ValueError(f"node '{node_name}' struct params 'fields' must be a list")
-        fields: list[ParamFieldSpec] = []
-        seen: set[str] = set()
-        for f in raw_fields:
-            fname = require_python_identifier(
-                str(f["name"]), context=f"param struct '{cpp_type}' field"
-            )
-            if fname.startswith("_") or fname in RESERVED_PARAM_FIELDS:
-                raise ValueError(
-                    f"param struct '{cpp_type}' field {fname!r} collides with reserved "
-                    f"Pydantic BaseModel member"
-                )
-            if fname in seen:
-                raise ValueError(f"duplicate field {fname!r} in param struct '{cpp_type}'")
-            seen.add(fname)
-            ftype = str(f["type"])
-            if ftype not in SCALAR_PARAM_TYPES:
-                raise ValueError(
-                    f"unsupported param field type {ftype!r} on '{cpp_type}.{fname}'"
-                )
-            fields.append(ParamFieldSpec(name=fname, type=ftype, doc=f.get("doc")))
-        struct_py_name = unqualified_cpp_name(cpp_type)
-        require_python_identifier(struct_py_name, context=f"param struct '{cpp_type}'")
-        return ParamsSpec(cpp_type=cpp_type, type="struct", fields=tuple(fields))
-
-    if param_type not in SCALAR_PARAM_TYPES:
-        raise ValueError(f"node '{node_name}' has unsupported param type {param_type!r}")
-    return ParamsSpec(cpp_type=cpp_type, type=param_type)
-
-
-def _parse_type(raw: dict[str, Any]) -> TypeSpec:
-    name = str(raw["name"])
-    cpp_type = str(raw["cpp_type"])
-    kind = raw.get("kind", "builtin")
-    if kind not in ("builtin", "struct", "opaque"):
-        raise ValueError(f"type '{name}' has invalid kind {kind!r}")
-    py_name = unqualified_cpp_name(name)
-    require_python_identifier(py_name, context=f"value type '{name}'")
-
-    raw_fields = raw.get("fields", [])
-    if kind != "struct" and raw_fields:
-        raise ValueError(f"non-struct type '{name}' (kind={kind!r}) must not declare fields")
-
-    fields: list[TypeFieldSpec] = []
-    seen_fields: set[str] = set()
-    for f in raw_fields:
-        fname = require_python_identifier(str(f["name"]), context=f"struct type '{name}' field")
-        if fname.startswith("_") or fname in RESERVED_STRUCT_FIELDS:
-            raise ValueError(
-                f"struct type '{name}' field '{fname}' collides with reserved Edge/Scalar member"
-            )
-        if fname in seen_fields:
-            raise ValueError(f"duplicate field '{fname}' in struct type '{name}'")
-        seen_fields.add(fname)
-        fields.append(TypeFieldSpec(name=fname, type=str(f["type"])))
-
-    if kind == "struct" and not fields:
-        raise ValueError(f"struct type '{name}' must declare at least one field")
-    return TypeSpec(
-        name=name,
-        cpp_type=cpp_type,
-        kind=kind,
-        fields=tuple(fields),
-        doc=raw.get("doc"),
-    )
-
-
-def _parse_method(raw: dict[str, Any], *, node_name: str) -> MethodSpec:
-    kind = raw["kind"]
-    if kind not in ("init", "compute", "event"):
-        raise ValueError(f"node '{node_name}' has unsupported method kind {kind!r}")
-    ports: list[PortSpec] = []
-    for p in raw.get("ports", []):
-        access = p["access"]
-        if access not in ("read", "write"):
-            raise ValueError(f"node '{node_name}' port has invalid access {access!r}")
-        pkind = p["kind"]
-        if pkind not in ("scalar", "event_payload", "event", "param"):
-            raise ValueError(f"node '{node_name}' port has invalid kind {pkind!r}")
-        ports.append(
-            PortSpec(name=str(p["name"]), access=access, kind=pkind, type=str(p["type"]))
-        )
-    return MethodSpec(
-        kind=kind,
-        name=str(raw["name"]),
-        is_static=bool(raw.get("static", True)),
-        event_port=raw.get("event_port"),
-        ports=tuple(ports),
-    )
-
-
 def _claim_symbol(symbols: dict[str, str], name: str, owner: str) -> None:
     existing = symbols.get(name)
     if existing is not None:
@@ -441,111 +260,105 @@ def _claim_symbol(symbols: dict[str, str], name: str, owner: str) -> None:
     symbols[name] = owner
 
 
-def load_registry(source: dict[str, Any] | str | Path) -> RegistrySpec:
-    """Parse and validate a C++20 Tapeout registry JSON payload (dict, JSON str, or Path)."""
-    if isinstance(source, Path):
-        data = json.loads(source.read_text(encoding="utf-8"))
-    elif isinstance(source, str):
-        data = json.loads(source)
-    else:
-        data = source
-
-    if not isinstance(data, dict):
-        raise ValueError("registry JSON root must be an object")
-    schema_version = data.get("schema_version")
-    if schema_version != SUPPORTED_SCHEMA_VERSION:
-        raise ValueError(
-            f"unsupported registry schema_version {schema_version!r} "
-            f"(expected {SUPPORTED_SCHEMA_VERSION})"
-        )
-
-    fingerprint = hashlib.sha256(
-        json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    ).hexdigest()
-
+def _validate_python_bindings(spec: RegistrySpec) -> None:
+    """Enforce Python identifier, reserved-member, and symbol-uniqueness rules on ``spec``."""
     exported_symbols: dict[str, str] = {}
-    types: list[TypeSpec] = []
-    seen_type_names: set[str] = set()
-    for raw_type in data.get("types", []):
-        spec = _parse_type(raw_type)
-        if spec.name in seen_type_names:
-            raise ValueError(f"duplicate type name {spec.name!r} in registry")
-        _claim_symbol(exported_symbols, spec.python_name, f"value type '{spec.name}'")
-        seen_type_names.add(spec.name)
-        types.append(spec)
+    known_types: set[str] = set()
 
-    # Validate struct field references against registered types
-    for spec in types:
-        for field in spec.fields:
-            if field.type not in seen_type_names:
+    for type_spec in spec.types:
+        require_python_identifier(type_spec.python_name, context=f"value type '{type_spec.name}'")
+        _claim_symbol(exported_symbols, type_spec.python_name, f"value type '{type_spec.name}'")
+        known_types.add(type_spec.name)
+        for field in type_spec.fields:
+            require_python_identifier(field.name, context=f"struct type '{type_spec.name}' field")
+            if field.name.startswith("_") or field.name in RESERVED_STRUCT_FIELDS:
                 raise ValueError(
-                    f"struct type '{spec.name}' field '{field.name}' references unknown type "
-                    f"{field.type!r}"
+                    f"struct type '{type_spec.name}' field '{field.name}' collides with reserved "
+                    f"Edge/Scalar member"
                 )
 
-    nodes: list[NodeSpec] = []
     seen_param_structs: dict[str, ParamsSpec] = {}
-    for raw_node in data.get("nodes", []):
-        raw_name = str(raw_node["name"])
-        if "<" in raw_name or ">" in raw_name:
+    for node in spec.nodes:
+        if "<" in node.name or ">" in node.name:
             raise ValueError(
-                f"C++ template specialization node name {raw_name!r} is not a valid Python "
+                f"C++ template specialization node name {node.name!r} is not a valid Python "
                 f"identifier; register a Python-valid alias or untemplated name"
             )
-        nname = require_python_identifier(raw_name, context="node name")
-        _claim_symbol(exported_symbols, nname, f"node '{nname}'")
+        require_python_identifier(node.name, context="node name")
+        _claim_symbol(exported_symbols, node.name, f"node '{node.name}'")
 
-        params = (
-            _parse_params(raw_node["params"], node_name=nname)
-            if raw_node.get("params") is not None
-            else None
-        )
-        if params is not None and params.is_struct:
-            sname = params.python_struct_name
+        if node.params is not None and node.params.is_struct:
+            sname = node.params.python_struct_name
+            require_python_identifier(sname, context=f"param struct '{node.params.cpp_type}'")
+            for pfield in node.params.fields:
+                require_python_identifier(
+                    pfield.name, context=f"param struct '{node.params.cpp_type}' field"
+                )
+                if pfield.name.startswith("_") or pfield.name in RESERVED_PARAM_FIELDS:
+                    raise ValueError(
+                        f"param struct '{node.params.cpp_type}' field {pfield.name!r} collides "
+                        f"with reserved Pydantic BaseModel member"
+                    )
             prev_param = seen_param_structs.get(sname)
             if prev_param is not None:
-                if prev_param != params:
+                if prev_param != node.params:
                     raise ValueError(
                         f"param struct {sname!r} declared inconsistently across nodes: "
-                        f"{prev_param.cpp_type!r} vs {params.cpp_type!r}"
+                        f"{prev_param.cpp_type!r} vs {node.params.cpp_type!r}"
                     )
             else:
-                _claim_symbol(exported_symbols, sname, f"param struct '{params.cpp_type}'")
-                seen_param_structs[sname] = params
+                _claim_symbol(exported_symbols, sname, f"param struct '{node.params.cpp_type}'")
+                seen_param_structs[sname] = node.params
 
-        methods = tuple(
-            _parse_method(m, node_name=nname) for m in raw_node.get("methods", [])
-        )
-        node_spec = NodeSpec(
-            name=nname,
-            cpp_type=str(raw_node["cpp_type"]),
-            has_state=bool(raw_node.get("has_state", False)),
-            params=params,
-            methods=methods,
-            doc=raw_node.get("doc"),
-        )
-        nodes.append(node_spec)
+        for method in node.methods:
+            if method.kind not in _CODEGEN_METHOD_KINDS:
+                raise ValueError(
+                    f"node '{node.name}' has unsupported codegen method kind {method.kind!r}"
+                )
 
-    # Second pass: resolve ports (catching collisions with ALL types/param structs + Outputs class)
     type_and_param_names = frozenset(
-        {t.python_name for t in types} | set(seen_param_structs.keys())
+        {t.python_name for t in spec.types} | set(seen_param_structs.keys())
     )
-    for node_spec in nodes:
+    for node in spec.nodes:
         ports = resolve_node_ports(
-            node_spec,
-            seen_type_names,
-            disallowed_input_names=type_and_param_names,
+            node, known_types, disallowed_input_names=type_and_param_names
         )
         if len(ports.outputs) > 1:
             _claim_symbol(
                 exported_symbols,
-                f"{node_spec.name}Outputs",
-                f"multi-output handle for node '{node_spec.name}'",
+                f"{node.name}Outputs",
+                f"multi-output handle for node '{node.name}'",
             )
 
-    return RegistrySpec(
-        schema_version=schema_version,
-        types=tuple(types),
-        nodes=tuple(nodes),
-        fingerprint=fingerprint,
-    )
+
+def load_registry(source: Mapping[str, Any] | str | Path) -> RegistrySpec:
+    """Load a v2 registry via ``tapeout.registry`` and validate Python codegen bindings."""
+    spec = load_registry_schema(source)
+    _validate_python_bindings(spec)
+    return spec
+
+
+__all__ = [
+    "RESERVED_NODE_OUTPUT_PORTS",
+    "RESERVED_PARAM_FIELDS",
+    "RESERVED_STRUCT_FIELDS",
+    "SCALAR_PARAM_TYPES",
+    "SUPPORTED_SCHEMA_VERSION",
+    "MethodSpec",
+    "NodeSpec",
+    "ParamBounds",
+    "ParamFieldSpec",
+    "ParamsSpec",
+    "PortSpec",
+    "RegistryError",
+    "RegistrySpec",
+    "ResolvedNodePorts",
+    "TypeFieldSpec",
+    "TypeSpec",
+    "docstring_literal",
+    "load_registry",
+    "require_module_path",
+    "require_python_identifier",
+    "resolve_node_ports",
+    "unqualified_cpp_name",
+]
