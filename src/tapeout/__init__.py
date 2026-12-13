@@ -1,6 +1,7 @@
 """Tapeout: typed Python signal graph frontend for C++20 AOT compilation."""
 
 from tapeout.ir import (
+    Endpoint,
     EventRef,
     ExternalDecl,
     ExternalRef,
@@ -39,6 +40,7 @@ from tapeout.types import (
 
 __all__ = [
     "Edge",
+    "Endpoint",
     "Event",
     "EventEdge",
     "EventRef",

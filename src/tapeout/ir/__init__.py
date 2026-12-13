@@ -17,6 +17,7 @@ from tapeout.ir.nodes import (
     TensorTranspose,
 )
 from tapeout.ir.refs import (
+    Endpoint,
     EventRef,
     ExternalRef,
     Link,
@@ -31,6 +32,7 @@ __all__ = [
     "DimIndex",
     "DimRange",
     "DimSpec",
+    "Endpoint",
     "EventRef",
     "EventTensorSpec",
     "ExternalDecl",

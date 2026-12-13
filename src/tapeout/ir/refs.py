@@ -20,6 +20,9 @@ class ExternalRef:
     name: str
 
 
+type Endpoint = OutputRef | ExternalRef
+
+
 @dataclass(frozen=True)
 class EventRef:
     """Reference to a triggered edge: a trigger source paired with a data source.
@@ -29,11 +32,11 @@ class EventRef:
     - Linked event (``x.trigger_like(ev)``): ``trigger=ev.trigger``, ``data=x.data``
     """
 
-    trigger: OutputRef | ExternalRef
-    data: OutputRef | ExternalRef
+    trigger: Endpoint
+    data: Endpoint
 
 
-type Link = OutputRef | ExternalRef | EventRef
+type Link = Endpoint | EventRef
 
 
 def data_node_id(ref: Link) -> int | None:
@@ -45,7 +48,7 @@ def data_node_id(ref: Link) -> int | None:
     return None
 
 
-def data_of(ref: Link) -> OutputRef | ExternalRef:
+def data_of(ref: Link) -> Endpoint:
     """Return the underlying data endpoint of any link."""
     if isinstance(ref, EventRef):
         return ref.data
