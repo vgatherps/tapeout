@@ -2,6 +2,7 @@
 
 `tapeout.prep` is the compiler frontend sitting between Python/wire Graph IR (`tapeout.ir`)
 and downstream scheduling / memory planning (`tapeout.sort`, gather allocation, codegen).
+The single entry point `prepare_graph(graph, registry)` runs all four stages in order.
 
 ## Pipeline
 
@@ -20,7 +21,7 @@ and downstream scheduling / memory planning (`tapeout.sort`, gather allocation, 
                                                               │
                                                               ▼
                                                        CompactedGraph
-                                                              │  (prep/03)
+                                                              │
                                                               ▼
                                               build_access_table_and_call_graph()
                                                               │
@@ -49,20 +50,43 @@ and downstream scheduling / memory planning (`tapeout.sort`, gather allocation, 
 - **`dce.py`**: Visibility-root dead code elimination over active-method wires and dense
   node-ID compaction (`dataclasses.replace` preserves `params`, `nttp_args`, and
   `map_variant`).
+- **`access_table.py`**: Dense per-method `AccessTable` and `MethodAccess` using canonical
+  `tapeout.ir.refs.Endpoint` directly.
+- **`call_graph.py`**: O(V + E) transparent view/gather resolution (shared `_DepNode` DAGs
+  plus direct `TensorIndex(TensorGather)` element selection), synthetic event-join and
+  consumed-marker synthesis, and deterministic runtime call dependency lowering.
+- **`pipeline.py`**: High-level `prepare_graph` facade.
 
-## Active-Method Selection vs. Phase-Specific Rules
+## `MethodAccess.upstream_reads` vs. Storage / Gather-Copy Attachment
 
-All stages share ONE active-method rule in `_ir_walk.py`: a `NodeCall`'s emitted methods
-are `init`, `compute`, `cleanup`, and every `event` handler whose `event_port` is wired.
-Phase-specific questions stay cleanly separated:
+`MethodAccess.upstream_reads` is the **deduplicated upstream scheduling dependency set**
+obtained by flattening through transparent views and gathers — NOT necessarily the raw
+storage buffer read by the method.
 
-- **Pre-DCE validation** validates *all* wires on every node (even dead ones or wires only
-  consumed by unwired handlers) and validates concrete tensor storage shapes for writes of
-  *every emitted method* (including `cleanup`).
-- **Readable outputs** exclude `cleanup`-only writes; **runtime event triggers** include
-  only `compute` and wired `event` handlers.
-- **DCE** follows and retains only wires belonging to active methods, stripping dead
-  unwired-handler wires from surviving `NodeCall`s.
+Consider `VecSum(gather(x, x))`:
+- `VecSum.compute`'s `MethodAccess.upstream_reads` is `(ExternalRef("x"),)` because
+  scheduling only needs `x` to be ready before `VecSum` runs.
+- Downstream gather/copy planning must resolve against `compacted.snapshot.nodes`'s
+  compacted IR input links **before** flattening so it sees the `TensorGather` node and
+  emits the copy into slot 1 before `VecSum` executes.
+
+## Synthetic Calls & Ordering Rules
+
+- **`SYNTHETIC_EVENT_JOIN`**: Synthesized when 2+ runtime calls write the same internal
+  event port; `PreparedGraph.event_producers[ev]` points to the single scheduling producer
+  (writer or join), while `AccessTable.event_writers_of(ev)` retains only real method
+  writers.
+- **`SYNTHETIC_EXTERNAL_HANDLER`**: Synthesized per external input *only when actually
+  consumed* as a dependency by a runtime call (using the exact same skip rule as
+  `_build_call_deps`). A `Counter` triggered solely by `tick` keeps `tick` in
+  `external_events` without emitting an unreferenced synthetic `tick` marker; adding an
+  ordinary reader of `tick` restores the marker.
+- **`SYNTHETIC_EVENT_HANDLER`**: Synthesized per internal `EventRef` trigger encountered
+  through ordinary reads or transparent views/gathers so event-frame guards survive
+  flattening.
+- **Same-node ordering**: Every earlier-declared external handler on a node precedes every
+  later-declared external handler on a distinct external (matching Breadboard
+  `builder.rs:1169-1185`), and all `EVENT_HANDLER` calls on a node precede its `COMPUTE`.
 
 ## Live vs. Wire `NodeCall.params` Handling
 
