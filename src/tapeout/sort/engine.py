@@ -7,9 +7,18 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from tapeout.sort._event_index import _FramePathIndex
-from tapeout.sort.scheduler import FifoScheduler, Scheduler, SortView
+from tapeout.sort.live_tracker import LiveVariableTracker
+from tapeout.sort.scheduler import (
+    _DEFAULT_HEADROOM_CONFIG,
+    FscHeadroomScheduler,
+    HeadroomConfig,
+    Scheduler,
+    SchedulerFactory,
+    SortView,
+)
 from tapeout.sort.types import (
     CutContinuation,
+    EdgeId,
     EventHandler,
     EventId,
     ExecutionClass,
@@ -53,10 +62,29 @@ class SortStats:
     peak_retained_heap_entries: int
     final_retained_heap_entries: int
     peak_tracked_event_entries: int = 0
+    maintenance_edge_ops: int = 0
 
 
+<<<<<<< HEAD
 def _validate_nodes_and_deps(graph: ExecutionGraph) -> None:
     """Verify node/node_types parity and that every dependency target exists."""
+=======
+def validate_graph(graph: ExecutionGraph) -> None:
+    """Validate structural graph invariants before sorting.
+
+    Enforces all pre-sort checks:
+    1. Every node in `graph.nodes` has an entry in `graph.node_types` (and vice versa),
+       and every dependency references an existing node in `graph.nodes`.
+    2. Every `EventHandler`'s event exists in `graph.events` or `graph.external_events`.
+    3. Every triggered event on any node exists in `graph.events` or `graph.external_events`.
+    4. Every registered internal event's producer exists in `graph.nodes`, actually
+       triggers that event, and is not also registered as an external event.
+    5. Every `ExecutionHints.weight` is a non-negative `int` (excluding `bool`).
+    6. All keys in `graph.node_outputs` and `graph.edge_consumers` exist in `graph.nodes`,
+       and each `EdgeId` is produced by at most one `NodeId`.
+    """
+    # 1. Node dependencies and node_types coverage.
+>>>>>>> 9eea59b (feat(sort): add O(1) LiveVariableTracker and session-isolated FscHeadroomScheduler)
     for node_id, deps in graph.nodes.items():
         if node_id not in graph.node_types:
             raise SortError(f"Node {node_id} is missing from node_types")
@@ -110,9 +138,22 @@ def _validate_hints_and_edges(graph: ExecutionGraph) -> None:
                 "(must be a non-negative int)"
             )
 
+<<<<<<< HEAD
     for node_id in graph.node_outputs:
+=======
+    # 6. Data-edge metadata keys belong to graph.nodes; each EdgeId has <= 1 producer.
+    edge_producer: dict[EdgeId, NodeId] = {}
+    for node_id, outputs in graph.node_outputs.items():
+>>>>>>> 9eea59b (feat(sort): add O(1) LiveVariableTracker and session-isolated FscHeadroomScheduler)
         if node_id not in graph.nodes:
             raise SortError(f"Node {node_id} in node_outputs is missing from nodes")
+        for edge_id in outputs:
+            prev_producer = edge_producer.get(edge_id)
+            if prev_producer is not None and prev_producer != node_id:
+                raise SortError(
+                    f"Edge {edge_id} has multiple producers: {prev_producer} and {node_id}"
+                )
+            edge_producer[edge_id] = node_id
     for node_id in graph.edge_consumers:
         if node_id not in graph.nodes:
             raise SortError(f"Node {node_id} in edge_consumers is missing from nodes")
@@ -246,9 +287,15 @@ class _CutTracker:
 class _SortView:
     """Thin read-only `SortView` facade passed to schedulers."""
 
-    def __init__(self, indexed: _IndexedGraph, cut_tracker: _CutTracker) -> None:
+    def __init__(
+        self,
+        indexed: _IndexedGraph,
+        cut_tracker: _CutTracker,
+        live_tracker: LiveVariableTracker,
+    ) -> None:
         self._indexed = indexed
         self._cut_tracker = cut_tracker
+        self._live_tracker = live_tracker
 
     def execution_class(self, node: NodeId) -> ExecutionClass:
         idx = self._indexed.node_to_idx.get(node)
@@ -270,6 +317,21 @@ class _SortView:
 
     def cut_epoch(self) -> int:
         return self._cut_tracker.cut_epoch
+
+    def live_count(self) -> int:
+        return self._live_tracker.count_live()
+
+    def storage_frontier_count(self) -> int:
+        return self._live_tracker.count_storage_frontier()
+
+    def compute_delta(self, node: NodeId) -> int:
+        return self._live_tracker.compute_delta(node)
+
+    def consumes_live(self, node: NodeId) -> bool:
+        return self._live_tracker.consumes_live(node)
+
+    def is_retiring_or_consumes_live(self, node: NodeId) -> bool:
+        return self._live_tracker.is_retiring_or_consumes_live(node)
 
 
 class _ActiveFrame:
@@ -309,7 +371,12 @@ class _SortEngine:
         indexed = _IndexedGraph(graph)
         self._indexed = indexed
         self._cut_tracker = _CutTracker(cut_config)
-        self._view = _SortView(indexed, self._cut_tracker)
+        self._live_tracker = LiveVariableTracker(
+            graph.node_outputs,
+            graph.edge_consumers,
+            graph.execution_hints,
+        )
+        self._view = _SortView(indexed, self._cut_tracker, self._live_tracker)
         self._event_index = _FramePathIndex(
             num_events=indexed.num_events,
             external_flag=indexed.external_flag,
@@ -436,9 +503,13 @@ class _SortEngine:
         indexed = self._indexed
         node_id = indexed.idx_to_node[node_idx]
         w_node = indexed.weights[node_idx]
+        live_tracker = self._live_tracker
 
-        if self._cut_tracker.should_cut(w_node):
+        if self._cut_tracker.should_cut(
+            w_node, lambda: live_tracker.compute_delta(node_id)
+        ):
             frame.items.append(_CUT)
+            live_tracker.clear_all()
             self._cut_tracker.on_cut()
 
         frame.items.append(NodeItem(node_id))
@@ -447,7 +518,8 @@ class _SortEngine:
 
         self._scheduled[node_idx] = True
         self._scheduled_count += 1
-        self._cut_tracker.on_node_scheduled(w_node, live_count=0)
+        live_tracker.mark_node_scheduled(node_id)
+        self._cut_tracker.on_node_scheduled(w_node, live_tracker.count_live())
         self._call_frame[node_idx] = frame.frame_idx
         self._call_anchor[node_idx] = frame.event_idx
 
@@ -489,6 +561,7 @@ class _SortEngine:
         )
         if finished.has_materializing:
             parent.has_materializing = True
+            self._live_tracker.clear_all()
         self._cut_tracker.on_frame_exit(
             finished.saved_weight, has_materializing=finished.has_materializing
         )
@@ -623,11 +696,25 @@ class _SortEngine:
 
 
 def _resolve_scheduler(
-    scheduler: Scheduler | Callable[[], Scheduler] | None,
+    scheduler: Scheduler | SchedulerFactory | None,
+    headroom_config: HeadroomConfig = _DEFAULT_HEADROOM_CONFIG,
 ) -> Scheduler:
     if scheduler is None:
-        return FifoScheduler()
-    return scheduler() if callable(scheduler) else scheduler
+        resolved: Scheduler = FscHeadroomScheduler(config=headroom_config)
+    elif callable(scheduler):
+        resolved = scheduler()
+    else:
+        resolved = scheduler
+
+    if isinstance(resolved, FscHeadroomScheduler):
+        if resolved._bound_to_sort:
+            raise SortError(
+                f"{resolved.name} instances are single-use and cannot be reused across "
+                "sorts; pass FscHeadroomPolicy(...) or a zero-argument SchedulerFactory "
+                "(e.g. lambda: FscHeadroomScheduler(...)) instead"
+            )
+        resolved._bound_to_sort = True
+    return resolved
 
 
 def _build_plan(graph: ExecutionGraph, root: tuple[ExecutionItem, ...]) -> ExecutionPlan:
@@ -642,14 +729,15 @@ def _build_plan(graph: ExecutionGraph, root: tuple[ExecutionItem, ...]) -> Execu
 def topological_sort(
     graph: ExecutionGraph,
     *,
-    scheduler: Scheduler | Callable[[], Scheduler] | None = None,
+    scheduler: Scheduler | SchedulerFactory | None = None,
     cut_config: CutConfig = _DEFAULT_CUT_CONFIG,
+    headroom_config: HeadroomConfig = _DEFAULT_HEADROOM_CONFIG,
     validate: bool = True,
 ) -> ExecutionPlan:
-    """Sort `graph` with `scheduler` (default `FifoScheduler`) and optionally validate."""
+    """Sort `graph` with `scheduler` (default `FscHeadroomScheduler`) and optionally validate."""
     validate_graph(graph)
     engine = _SortEngine(graph, cut_config=cut_config)
-    root = engine.run(_resolve_scheduler(scheduler))
+    root = engine.run(_resolve_scheduler(scheduler, headroom_config))
     plan = _build_plan(graph, root)
     if validate:
         validate_plan(plan, graph)
@@ -658,12 +746,12 @@ def topological_sort(
 
 def topological_sort_with_scheduler(
     graph: ExecutionGraph,
-    scheduler: Scheduler | Callable[[], Scheduler],
+    scheduler: Scheduler | SchedulerFactory,
     *,
     cut_config: CutConfig = _DEFAULT_CUT_CONFIG,
     validate: bool = True,
 ) -> ExecutionPlan:
-    """Sort `graph` with an explicit scheduler instance or zero-argument factory."""
+    """Sort `graph` with an explicit scheduler instance or zero-argument `SchedulerFactory`."""
     return topological_sort(
         graph,
         scheduler=scheduler,
@@ -712,8 +800,9 @@ class _StatsProbeScheduler:
 def _sort_with_stats(
     graph: ExecutionGraph,
     *,
-    scheduler: Scheduler | Callable[[], Scheduler] | None = None,
+    scheduler: Scheduler | SchedulerFactory | None = None,
     cut_config: CutConfig = _DEFAULT_CUT_CONFIG,
+    headroom_config: HeadroomConfig = _DEFAULT_HEADROOM_CONFIG,
     validate: bool = True,
     track_event: EventId | None = None,
 ) -> tuple[ExecutionPlan, SortStats]:
@@ -726,7 +815,7 @@ def _sort_with_stats(
         else -1
     )
     probe = _StatsProbeScheduler(
-        _resolve_scheduler(scheduler), engine._event_index, tracked_idx
+        _resolve_scheduler(scheduler, headroom_config), engine._event_index, tracked_idx
     )
     root = engine.run(probe)
     plan = _build_plan(graph, root)
@@ -738,5 +827,6 @@ def _sort_with_stats(
         peak_retained_heap_entries=probe.peak_retained,
         final_retained_heap_entries=engine._event_index.retained_internal_heap_entries(),
         peak_tracked_event_entries=probe.peak_tracked_event,
+        maintenance_edge_ops=engine._live_tracker._maintenance_edge_ops,
     )
     return plan, stats

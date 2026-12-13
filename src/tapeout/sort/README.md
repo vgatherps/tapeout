@@ -123,6 +123,70 @@ To prevent generated AOT functions from growing unboundedly large, `_CutTracker`
     parent's saved weight and does not bump `cut_epoch`, so parent accumulation continues
     uninterrupted.
 
+- **Continuation cut register clearing (Tapeout AOT policy)**: Whenever a `CutContinuation`
+  is emitted or a legitimate frame exits, register-live edges are cleared (`clear_all()`)
+  because AOT chunk boundaries spill values to storage; `storage_frontier_edges` is
+  preserved until each edge's last consumer runs.
+
+## Live-Variable & Storage-Frontier Tracking (`LiveVariableTracker`)
+
+`LiveVariableTracker` (`live_tracker.py`) enforces a **single-writer-per-`EdgeId`** contract
+(matching Breadboard's `(call, port)` edge keying — each `EdgeId` may be produced by at most
+one `NodeId`, verified in both `validate_graph` and `LiveVariableTracker.__init__`) and
+distinguishes two lifetimes for every data edge that has at least one consumer:
+
+1. **Register-live edges (`live_edges`)**: Produced edges currently hot in registers.
+   Cleared on every `OPAQUE_CALL` (register clobber), every `CutContinuation`, and every
+   legitimate frame exit.
+2. **Storage-frontier edges (`storage_frontier_edges`)**: Produced edges that still have
+   at least one unscheduled consumer. Never cleared by opaque calls, cuts, or frame exits;
+   an edge retires only when its final consumer executes.
+
+Query and maintenance costs are cleanly separated:
+
+- **O(1) candidate-loop burst queries**: `count_live`, `count_storage_frontier`,
+  `consumes_live`, and `is_retiring_or_consumes_live` execute in strictly **O(1)** time
+  with zero edge scans using three incremental per-node counters (`_live_input_count`,
+  `_retiring_frontier`, `_retiring_live`) backed by `remaining_xor[e]` (bitwise XOR of
+  unscheduled consumer indices, identifying the sole remaining consumer in O(1) when
+  `remaining[e] == 1`).
+- **Per-selected-call cut transition checks**: `compute_delta(node)` and
+  `storage_delta(node)` (called only for the single selected node on cut evaluation, never
+  inside candidate scan loops) read `retired` in O(1) from `_retiring_live` /
+  `_retiring_frontier` and compute `created` directly over `node`'s own outputs in
+  `O(out_degree(node))` (accurately handling self-consumed sole and shared edges).
+- **Unconditionally linear maintenance**: Because each `EdgeId` has at most one producer,
+  each edge enters and leaves `live_edges` at most once per sort, bounding total edge-incidence
+  maintenance across `mark_node_scheduled` and `clear_all` to `O(V + ∑ deg(e))`.
+
+## Frontier / Stack-Cut Headroom Scheduler (`FscHeadroomScheduler` & `FscHeadroomPolicy`)
+
+`FscHeadroomScheduler` (`scheduler.py`, default scheduler for `topological_sort`) balances
+register locality against storage-frontier growth using two signals — the storage
+**F**rontier and **S**tack-**C**ut (`cut_epoch`) boundaries:
+
+- **Sticky cohorts**: Ready arrivals are grouped into fixed-size batches (`cohort_n`,
+  default 16) split into `inline` and `opaque` FIFO deques. By default the scheduler stays
+  sticky to the active `ExecutionClass` within the newest cohort.
+- **Two-tier headroom widening**: While in inline mode and both register pressure
+  (`live_count < n_headroom`, default 10) and storage pressure
+  (`storage_frontier_count < frontier_cap`, default 32) stay below cap, the scheduler
+  reaches back up to `reach` older cohorts to widen inline runs before taking an opaque
+  clobber.
+- **Cut-epoch flip**: Seeing a new `cut_epoch` switches to opaque mode immediately, since
+  registers are already cold at a chunk boundary.
+- **Burst break**: During long opaque runs (`opaque_run >= break_burst`, default 4) under
+  an elevated storage frontier (`storage_frontier_count >= n_headroom`), if at least
+  `break_chunk` (default 4) reachable inline nodes satisfy
+  `view.is_retiring_or_consumes_live(node)`, the scheduler interleaves the first such
+  inline node from the newest qualifying cohort to drain the frontier.
+- **Clean separation between `Scheduler` queue and reusable factory**: `FscHeadroomScheduler`
+  implements the `Scheduler` protocol directly (`add_ready`, `next_node`), so subclassing
+  and overriding queue methods works cleanly; instances are single-use across sorts (reusing
+  an already-bound `FscHeadroomScheduler` raises `SortError`). For repeated sorts, pass the
+  stateless frozen factory `FscHeadroomPolicy(config)` (or any zero-argument
+  `SchedulerFactory = Callable[[], Scheduler]`).
+
 ## Module Layout
 
 | Module | Responsibility |
@@ -132,5 +196,6 @@ To prevent generated AOT functions from growing unboundedly large, `_CutTracker`
 | `guards.py` | Event-chain lineage (`EventChains`) and guard bitset computation (`PlanGuards`) |
 | `reachability.py` | Reachability queries (`ReachabilityIndex`, `forward_closure`, `restrict_to`) |
 | `_event_index.py` | `_UniqueMinHeap` and `_FramePathIndex` (frame tree, path trie, closed-path cache) |
-| `scheduler.py` | `SortView`, `Scheduler` protocol, and `FifoScheduler` |
+| `live_tracker.py` | Single-writer refcounted `LiveVariableTracker` (register-live vs. storage-frontier) |
+| `scheduler.py` | `SortView`, `Scheduler`, `SchedulerFactory`, `FifoScheduler`, `HeadroomConfig`, `FscHeadroomScheduler`, `FscHeadroomPolicy` |
 | `engine.py` | `validate_graph`, `_IndexedGraph`, `_CutTracker`, `_SortView`, `_SortEngine`, `topological_sort` |
