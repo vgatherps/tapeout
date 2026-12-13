@@ -187,7 +187,7 @@ def test_random_guarded_updates_match_persistent_write_stamps() -> None:
         board = dict.fromkeys(values, -1)
         persistent = board.copy()
         for mask in range(8):
-            expected = []
+            expected: list[int] = []
             for node in _executed(schedule.root, mask):
                 expected.extend(board[v] for v in access[node].reads)
                 for value in access[node].writes:
