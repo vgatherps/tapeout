@@ -22,7 +22,7 @@ class ExecutionClass(Enum):
     OPAQUE_CALL = "opaque_call"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ExecutionHints:
     """Execution hints for live-variable tracking, splitting, and frame classification.
 
@@ -54,14 +54,14 @@ class ExecutionHints:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PlainNode:
     """Regular compute node subject to event-frame subsumption."""
 
     triggered_events: tuple[EventId, ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class EventHandler:
     """Event handler forced directly into a frame of its own event."""
 
@@ -114,19 +114,19 @@ class ExecutionGraph:
         self.edge_consumers.setdefault(node_id, set()).add(edge_id)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CutContinuation:
     """Continuation cut marker (function split hint for codegen)."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class NodeItem:
     """Execute a single node in the plan."""
 
     node_id: NodeId
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ExecutionFrame:
     """Conditional frame associated with an event."""
 
