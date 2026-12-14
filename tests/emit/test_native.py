@@ -17,7 +17,7 @@ from tapeout.emit import (
 )
 from tapeout.ir.refs import ExternalRef, OutputRef
 from tapeout.sort.types import CutContinuation, ExecutionPlan, NodeId, NodeItem, PlainNode
-from tests.emit import compile_cpp
+from tests.emit import compile_cpp, dump_registry
 
 _EMPTY = ExecutionPlan((), {}, {}, frozenset())
 
@@ -47,7 +47,7 @@ struct Step {
                    "kind": "opaque", "copy_assignable": True}],
         "nodes": [{
             "name": "Step", "cpp_type": "::Step", "cpp_header": "step.hpp",
-            "methods": [{"name": "compute", "kind": "compute", "ports": [
+            "methods": [{"name": "compute", "kind": "compute", "static": True, "ports": [
                 {"name": "output", "type": "Payload", "access": "write", "kind": "scalar",
                  "ephemeral": True},
             ]}],
@@ -151,7 +151,7 @@ struct Pair {
         ],
         "nodes": [{
             "name": node, "cpp_type": node, "cpp_header": "sizes.hpp",
-            "methods": [{"kind": "compute", "name": "compute", "ports": [
+            "methods": [{"kind": "compute", "name": "compute", "static": True, "ports": [
                 {"name": "x", "type": "F64", "access": "read", "kind": "scalar"},
                 *({"name": name, "type": t, "access": "write", "kind": "scalar", "ephemeral": True}
                   for name in names),
@@ -240,7 +240,8 @@ template<> struct tapeout::ValueSpec<Element> {
                    "kind": "opaque", "copy_assignable": False}],
         "nodes": [{
             "name": "Tracked", "cpp_type": "Tracked", "cpp_header": "tracked.hpp",
-            "has_state": True, "methods": [{"kind": "init", "name": "init", "ports": []}],
+            "has_state": True,
+            "methods": [{"kind": "init", "name": "init", "static": True, "ports": []}],
         }],
     })
     spec = BoardSpec(
@@ -259,19 +260,16 @@ int main() {
 
 
 def test_runtime_and_structural_float_constants(tmp_path: Path) -> None:
-    types = [("F32", "float"), ("F64", "double")]
-    registry = load_registry({
-        "types": [{"name": name, "cpp_type": cpp, "cpp_header": "tapeout/value.hpp",
-                   "kind": "builtin", "copy_assignable": True} for name, cpp in types],
-        "nodes": [{
-            "name": f"RuntimeConstant{name}", "cpp_type": f"tapeout::RuntimeConstant{name}",
-            "cpp_header": "tapeout/constant.hpp", "params": {"type": name.lower(), "cpp_type": cpp},
-            "methods": [{"kind": "init", "name": "init", "ports": [
-                {"name": "value", "type": name.lower(), "kind": "param", "access": "read"},
-                {"name": "output", "type": name, "kind": "scalar", "access": "write"},
-            ]}],
-        } for name, cpp in types],
-    })
+    registry = dump_registry(tmp_path, """\
+#include <tapeout/constant.hpp>
+#include <tapeout/registry.hpp>
+#include <iostream>
+
+static const tapeout::Register<tapeout::RuntimeConstantF32> f32{};
+static const tapeout::Register<tapeout::RuntimeConstantF64> f64{};
+
+int main() { return tapeout::dump_registry(std::cout, std::cerr); }
+""")
     spec = BoardSpec(
         instances={
             2: StructuralConstant("F32", -0.0), 3: StructuralConstant("F64", 0.0),
@@ -296,4 +294,4 @@ int main() {
     assert(*static_cast<const float*>(a.output("7").data) == 7 && value(a.output("9")) == 4);
     assert(*static_cast<const float*>(b.output("7").data) == 2 && value(b.output("9")) == 9);
 }
-""", board=emit_board(registry, spec, shared=False))
+""", board=emit_board(load_registry(registry), spec, shared=False))

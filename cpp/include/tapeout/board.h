@@ -46,6 +46,7 @@ typedef struct tapeout_view {
 
 typedef struct tapeout_group {
     tapeout_name name;
+    /* Requires a live board. */
     bool (*run)(void* board, tapeout_error* error);
 } tapeout_group;
 
@@ -62,8 +63,10 @@ typedef struct tapeout_descriptor {
     /* create returns NULL on failure. Errors are optional, caller-owned, NUL-terminated. */
     void* (*create)(const char* json, size_t length, tapeout_error* error);
     void (*destroy)(void* board);
+    /* Both return an all-null handle for a NULL board or an out-of-range index. */
     tapeout_input (*input)(void* board, size_t index);
     tapeout_view (*output)(void* board, size_t index);
+    /* Requires a live board. */
     void (*cleanup)(void* board);
 } tapeout_descriptor;
 

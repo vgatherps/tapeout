@@ -86,8 +86,8 @@ def _init(render: Render, namespace: str) -> str:
         *_includes({node.cpp_header for node in nodes.values()} - render.headers),
         "",
         f"namespace {namespace} {{",
-        "Board::Board() {}",
-        "Board::~Board() {",
+        "TAPEOUT_INIT Board::Board() {}",
+        "TAPEOUT_INIT Board::~Board() {",
         *(
             f"    if (constructed >= {n}) std::destroy_at(std::addressof(state{i}));"
             for n, i in zip(range(len(states), 0, -1), reversed(states), strict=True)
@@ -95,7 +95,12 @@ def _init(render: Render, namespace: str) -> str:
         "}",
     ]
     if render.init_members:
-        lines.extend(["struct Init {", *(f"    {m}" for m in render.init_members), "};"])
+        lines.extend([
+            "struct Init {",
+            *(f"    {m}" for m in render.init_members),
+            "    TAPEOUT_INIT Init() {}",
+            "};",
+        ])
     args = "[[maybe_unused]] Board* b, [[maybe_unused]] const Params& params"
     extra = ", [[maybe_unused]] Init& init" if render.init_members else ""
     body = []

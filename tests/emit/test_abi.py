@@ -1,72 +1,61 @@
 """Host configuration is validated before constructing any node."""
 
-import json
 from pathlib import Path
 
 from tapeout.codegen import load_registry
 from tapeout.emit import BoardSpec, Entry, Instance, Ref, StructuralConstant, emit_board
 from tapeout.ir.refs import OutputRef
 from tapeout.sort.types import ExecutionPlan
-from tests.emit import REGISTRY_PATH, compile_cpp
+from tests.emit import compile_cpp, dump_registry
 
 
 def test_sparse_configuration_and_explicit_selectors(tmp_path: Path) -> None:
-    (tmp_path / "configured.hpp").write_text("""\
+    (tmp_path / "config.hpp").write_text("""\
 #pragma once
 #include <cstdint>
 #include <string>
-#include <tapeout/node.hpp>
+#include <tapeout/type.hpp>
 struct Config {
     std::int64_t low;
     std::uint64_t high;
     bool enabled;
     std::string label;
     float scale = std::stof(label); // must not run when JSON supplies the field
+    float bias;
 };
+TAPEOUT_TYPE(Config, "config.hpp");
+""")
+    (tmp_path / "configured.hpp").write_text("""\
+#pragma once
+#include <tapeout/node.hpp>
+struct Config;
 struct Configured {
     inline static int calls = 0;
-    static Configured init(tapeout::Param<Config, "config"> p, tapeout::Out<double,"out"> out) {
-        ++calls;
-        if (p->low == INT64_MIN && p->high == UINT64_MAX && p->enabled && p->label == "abc")
-            out.set(p->scale);
-        return {};
-    }
+    static Configured init(tapeout::Param<Config, "config">, tapeout::Out<double, "out">);
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, Configured, init)>;
 };
+TAPEOUT_TYPE(Configured, "configured.hpp");
 """)
-    raw = json.loads(REGISTRY_PATH.read_text())
-    raw["nodes"].append(
-        {
-            "name": "Configured",
-            "cpp_type": "Configured",
-            "cpp_header": "configured.hpp",
-            "params": {
-                "type": "struct",
-                "cpp_type": "Config",
-                "fields": [
-                    {"name": name, "type": kind}
-                    for name, kind in [
-                        ("low", "i64"),
-                        ("high", "u64"),
-                        ("enabled", "bool"),
-                        ("label", "string"),
-                        ("scale", "f32"),
-                    ]
-                ],
-            },
-            "methods": [
-                {
-                    "kind": "init",
-                    "name": "init",
-                    "static": True,
-                    "ports": [
-                        {"name": "config", "kind": "param", "type": "struct", "access": "read"},
-                        {"name": "out", "kind": "scalar", "type": "F64", "access": "write"},
-                    ],
-                }
-            ],
-        }
-    )
+    node = """\
+#include "configured.hpp"
+#include "config.hpp"
+Configured Configured::init(tapeout::Param<Config, "config"> p, tapeout::Out<double, "out"> out) {
+    ++calls;
+    if (p->low == INT64_MIN && p->high == UINT64_MAX && p->enabled && p->label == "abc")
+        out.set(p->scale - p->bias);
+    return {};
+}
+"""
+    registry = dump_registry(tmp_path, node + """
+#include <nodes/basic.hpp>
+#include <tapeout/registry.hpp>
+#include <iostream>
+
+static const tapeout::Register<Configured> configured{};
+static const tapeout::Register<tapeout_test::Constant> constant{};
+
+int main() { return tapeout::dump_registry(std::cout, std::cerr); }
+""")
     empty = ExecutionPlan((), {}, {}, frozenset())
     spec = BoardSpec(
         instances={
@@ -84,7 +73,8 @@ struct Configured {
         unique_names={"9": 38, "old": 65},
         dead_params=frozenset({65}),
     )
-    bundle = emit_board(load_registry(raw), spec, shared=False)
+    bundle = emit_board(load_registry(registry), spec, shared=False)
+    bundle["configured.cpp"] = node
     compile_cpp(
         tmp_path,
         r"""
@@ -100,11 +90,11 @@ struct Configured {
                 return d.create(json.data(), json.size(), &error);
             };
             const std::string cfg = R"({"node_id":9,"value":{"low":-9223372036854775808,)"
-                R"("high":18446744073709551615,"enabled":true,"label":"abc","scale":1.25}})";
+                R"("high":18446744073709551615,"enabled":true,"label":"abc","bias":1,"scale":1.25}})";
             const std::string qty = R"({"unique_name":"9","value":{"value":"-Infinity"}})";
             auto* b = create("[" + qty + "," + cfg + R"(,{"unique_name":"old","value":null}])");
             assert(b && Configured::calls == 1);
-            assert(*static_cast<const double*>(d.output(b, 0).data) == 1.25);
+            assert(*static_cast<const double*>(d.output(b, 0).data) == 0.25);
             assert(*static_cast<const double*>(d.output(b, 1).data) == -INFINITY);
             d.destroy(b);
             auto reject = [&](const std::string& json, const char* reason) {

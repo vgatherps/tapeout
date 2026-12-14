@@ -44,7 +44,7 @@ struct Tick {
             "name": "Tick",
             "cpp_type": "Tick",
             "cpp_header": "tick.hpp",
-            "methods": [{"kind": "init", "name": "init", "ports": []}],
+            "methods": [{"kind": "init", "name": "init", "static": True, "ports": []}],
         }],
     })
 
@@ -160,7 +160,7 @@ struct Board {
     compute = {"kind": "compute", "name": "compute", "static": False, "ports": [output]}
     registry = load_registry({
         "types": [{"name": "F64", "cpp_type": "double", "cpp_header": "tapeout/value.hpp",
-                   "copy_assignable": True}],
+                   "kind": "builtin", "copy_assignable": True}],
         "nodes": [
             {
                 "name": "Zero", "cpp_type": "Zero", "cpp_header": "nodes.hpp",
@@ -170,7 +170,7 @@ struct Board {
                 "name": "Seed", "cpp_type": "Seed", "cpp_header": "nodes.hpp",
                 "params": {"cpp_type": "double", "type": "f64"},
                 "methods": [
-                    {"kind": "init", "name": "init", "ports": [
+                    {"kind": "init", "name": "init", "static": True, "ports": [
                         {"name": "start", "kind": "param", "type": "f64", "access": "read"},
                         output,
                     ]},
@@ -181,11 +181,11 @@ struct Board {
                 "name": "Board", "cpp_type": "Board", "cpp_header": "nodes.hpp",
                 "has_state": True,
                 "params": {
-                    "cpp_type": "Params", "type": "struct",
+                    "cpp_type": "Params", "cpp_header": "nodes.hpp", "type": "struct",
                     "fields": [{"name": "bias", "type": "f64"}],
                 },
                 "methods": [
-                    {"kind": "init", "name": "init", "ports": [
+                    {"kind": "init", "name": "init", "static": True, "ports": [
                         {"name": "input", "kind": "scalar", "type": "F64", "access": "read"},
                         {"name": "config", "kind": "param", "type": "struct", "access": "read"},
                     ]},

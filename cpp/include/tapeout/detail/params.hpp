@@ -15,7 +15,8 @@
 #include <vector>
 
 #include <nlohmann/json.hpp>
-#include <tapeout/node_rules.hpp>
+#include <tapeout/detail/param_scalar.hpp>
+#include <tapeout/name.hpp>
 
 namespace tapeout::detail {
 

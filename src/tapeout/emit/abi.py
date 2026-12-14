@@ -31,15 +31,8 @@ def emit_catalog(names: Sequence[str]) -> str:
 
 
 def _configuration(render: Render, ns: str) -> dict[str, str]:
-    nodes = render.bound.nodes
-    headers = sorted({node.cpp_header for node in nodes.values() if node.params is not None})
-    params = [
-        "#pragma once",
-        '#include "board_layout.hpp"',
-        *(f"#include <{h}>" for h in headers),
-        f"namespace {ns} {{",
-        "struct Params {",
-    ]
+    headers: set[str] = set()
+    members: list[str] = []
     spec = render.spec
     create = [
         '#include "params.hpp"',
@@ -55,14 +48,20 @@ def _configuration(render: Render, ns: str) -> dict[str, str]:
         create.append("    };")
     names = "names" if spec.unique_names else "{}"
     create.append(f"    tapeout::detail::Parameters input(json, size, {names});")
-    if headers:
-        create.append("    std::unique_ptr<Params> config(new Params{")
-    for key, node in nodes.items():
+    for key, node in render.bound.nodes.items():
         schema = node.params
         if schema is None:
             continue
+        if schema.cpp_header is not None:
+            headers.add(schema.cpp_header)
+        elif schema.type == "string":
+            headers.add("string")
+        elif schema.type in ("i64", "u64"):
+            headers.add("cstdint")
+        if not members:
+            create.append("    std::unique_ptr<Params> config(new Params{")
         t = cpp_type(schema.cpp_type)
-        params.append(f"    {t} p{key};")
+        members.append(f"    {t} p{key};")
         if not schema.is_struct:
             create.append(f'        input.take({key}ULL).scalar<{t}, "{schema.type}">(),')
             continue
@@ -80,8 +79,19 @@ def _configuration(render: Render, ns: str) -> dict[str, str]:
                 f'.scalar<decltype({t}::{name}), "{field.type}">(),'
             )
         create.extend(["            };", "        }(),"])
-    params.extend(["};", "void initialize(Board* b, const Params& params);", "}", ""])
-    if headers:
+    params = [
+        "#pragma once",
+        '#include "board_layout.hpp"',
+        *(f"#include <{h}>" for h in sorted(headers)),
+        f"namespace {ns} {{",
+        "struct Params {",
+        *members,
+        "};",
+        "void initialize(Board* b, const Params& params);",
+        "}",
+        "",
+    ]
+    if members:
         create.append("    });")
     if spec.dead_params:
         ids = ", ".join(f"{key}ULL" for key in sorted(spec.dead_params))
@@ -90,7 +100,7 @@ def _configuration(render: Render, ns: str) -> dict[str, str]:
         [
             f"    input.finish({'dead' if spec.dead_params else '{}'});",
             "    auto b = std::make_unique<Board>();",
-            f"    initialize(b.get(), {'*config' if headers else '{}'});",
+            f"    initialize(b.get(), {'*config' if members else '{}'});",
             "    return b.release();",
             "}",
             "}",
@@ -134,6 +144,7 @@ def _ports(render: Render, inputs: bool) -> list[str]:
         *table,
         "};",
         f"static {handle} {noun}(void* ptr, size_t index) noexcept {{",
+        "    if (!ptr) return {};",
         "    [[maybe_unused]] auto* b = static_cast<Board*>(ptr);",
         "    switch (index) {",
         *cases,

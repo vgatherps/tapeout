@@ -130,6 +130,11 @@ def test_alert_logs_price_and_samples_counter(tmp_path: Path) -> None:
             assert(plain.data == count.data && !plain.fired);
             assert(d.input(a.board, d.input_count).data == nullptr);
             assert(d.output(a.board, d.output_count).data == nullptr);
+            auto missing = d.input(nullptr, 0);
+            assert(!missing.data && !missing.flag && !missing.pending);
+            assert(!missing.board && !missing.cleanup);
+            auto view = d.output(nullptr, 0);
+            assert(!view.data && !view.fired);
 
             // Propagation ignores both guards but skips the handlers and clears the pulse.
             assert(value(count) == 4 && value(last) == 0 && value(total) == 10);
@@ -213,7 +218,7 @@ def test_throwing_producer_does_not_replay_its_trigger(tmp_path: Path) -> None:
     })
     raw["nodes"].append({
         "name": "Signal", "cpp_type": "Signal", "cpp_header": "signal.hpp",
-        "methods": [{"name": "compute", "kind": "compute", "ports": [
+        "methods": [{"name": "compute", "kind": "compute", "static": True, "ports": [
             {"name": "x", "type": "F64", "kind": "scalar", "access": "read"},
             {"name": "sample", "type": "Cell", "kind": "scalar", "access": "write",
              "ephemeral": True},
