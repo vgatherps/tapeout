@@ -27,6 +27,8 @@ Supply an `ExecutionPlan` with `CutContinuation` markers where the sorter wants 
 
 [`plan_storage`](storage.py) lowers validated runtime plans to forward continuations. Each nonempty entry starts at chunk 0. After its calls, follow `next` unless `event` is present and false, in which case follow `skip`. A missing target returns. Every writer of a flag must precede its first test.
 
-`Out` may retain a value. `EphemeralOut` must set or invalidate the entire output on every call. Port references cannot escape a call. [Rendering](render.py) keeps exposed values and any potentially unwritten reads on the board. Other outputs use chunk locals or fixed scratch. The target compiler chooses the smaller of mixed and type-grouped layouts per entry. Construction uses separate temporary storage. Use `reuse=False` for comparison.
+One method owns each `EphemeralOut`. It must call `set`, `emplace` or `invalidate` exactly once on normal return. Never retain a reference after the call. `Out` and conditional `EventOut` payloads stay on the board. A trigger can have several writers; firing proves only the conditions common to all of them.
+
+[Rendering](render.py) also keeps exposed values and any output that can be read before its writer on the board. For other outputs, the entry's slots map each `OutputRef` that crosses a chunk boundary to scratch. The rest stay local. The compiler chooses the smaller of mixed and type-grouped layouts. Construction uses separate temporaries. Use `reuse=False` for comparison.
 
 See [construction](../../../tests/emit/test_construction.py), [group execution](../../../tests/emit/test_execution.py), [storage planning](../../../tests/emit/test_storage.py), [scratch reuse](../../../tests/emit/test_scratch.py), [native lifetimes](../../../tests/emit/test_native.py) and [loading](../../../tests/emit/test_loader.py).
