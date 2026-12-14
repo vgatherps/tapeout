@@ -1,11 +1,16 @@
-"""Bind a validated schedule to registry methods, typed lvalues and explicit copies."""
+"""Bind sorted schedules to registry methods, typed locations and explicit copies."""
 
 from __future__ import annotations
 
+import math
+import struct
+import sys
 from collections.abc import Iterator, Mapping
-from dataclasses import KW_ONLY, dataclass, field
+from dataclasses import KW_ONLY, dataclass, field, replace
+from typing import Literal
 
-from tapeout.codegen.registry import MethodSpec, NodeSpec, RegistrySpec
+from tapeout.codegen.registry import MethodSpec, NodeSpec, RegistrySpec, TypeSpec
+from tapeout.emit.storage import Access
 from tapeout.ir.refs import ExternalRef, OutputRef
 from tapeout.sort.types import (
     EventHandler,
@@ -17,7 +22,20 @@ from tapeout.sort.types import (
     NodeItem,
 )
 
-type _Root = OutputRef | ExternalRef
+
+@dataclass(frozen=True)
+class BufferRef:
+    id: int
+
+
+@dataclass(frozen=True)
+class ViewRef:
+    id: int
+
+
+type _Trigger = OutputRef | ExternalRef
+type _Alias = OutputRef | ViewRef
+type _Root = _Trigger | BufferRef | ViewRef
 
 
 @dataclass(frozen=True)
@@ -39,6 +57,14 @@ class Buffer:
 class Instance:
     definition: str
     reads: Mapping[str, Ref]
+
+
+@dataclass(frozen=True)
+class StructuralConstant:
+    """Compile-time value with one immutable port named `output` and no calls."""
+
+    type: Literal["F32", "F64"]
+    value: float
 
 
 @dataclass(frozen=True)
@@ -65,23 +91,26 @@ class Entry:
 
 @dataclass(frozen=True)
 class BoardSpec:
-    """Instances in construction order, default entry first. None binds a synthetic call.
+    """Stable graph IDs in construction order. Call IDs belong to the sorted plans.
 
-    Method outputs use the instance index in OutputRef. Buffers and views use distinct
-    upstream IDs; they don't need a corresponding instance.
+    None binds a synthetic call. The first runtime entry clears every external;
+    propagation is the separate complete plan, including work unreachable at runtime.
     """
 
-    instances: tuple[Instance, ...]
+    instances: Mapping[int, Instance | StructuralConstant]
     externals: Mapping[str, str | Buffer]
-    buffers: Mapping[OutputRef, Buffer]
+    buffers: Mapping[BufferRef, Buffer]
     calls: Mapping[NodeId, Method | Copy | None]
-    events: Mapping[EventId, _Root]
+    events: Mapping[EventId, _Trigger]
     outputs: Mapping[str, Ref]
     entries: Mapping[str, Entry]
-    aliases: Mapping[OutputRef, Ref] = field(default_factory=dict)
-    output_events: Mapping[str, _Root] = field(default_factory=dict)
-    # Run these copies after constructing the given number of instances, before propagation.
+    propagation: ExecutionPlan
+    aliases: Mapping[_Alias, Ref] = field(default_factory=dict)
+    output_events: Mapping[str, _Trigger] = field(default_factory=dict)
+    # Run after this many instances (including structural constants), in tuple order.
     init_copies: Mapping[int, tuple[NodeId, ...]] = field(default_factory=dict)
+    dead_params: frozenset[int] = frozenset()
+    unique_names: Mapping[str, int] = field(default_factory=dict)
 
 
 def _project(base: Ref, ref: Ref) -> Ref:
@@ -92,142 +121,195 @@ def _project(base: Ref, ref: Ref) -> Ref:
     return Ref(base.base, base.index if ref.index is None else ref.index, base.fields + ref.fields)
 
 
-def _flatten(aliases: Mapping[OutputRef, Ref]) -> dict[OutputRef, Ref]:
-    resolved: dict[OutputRef, Ref] = {}
+def _flatten(aliases: Mapping[_Alias, Ref]) -> dict[_Alias, Ref]:
+    resolved: dict[_Alias, Ref] = {}
     for root in aliases:
-        if root in resolved:
-            continue
-        path: dict[OutputRef, Ref] = {}
+        if not isinstance(root, (OutputRef, ViewRef)):
+            raise ValueError(f"invalid alias root {root}")
+        path: dict[_Alias, Ref] = {}
         key: _Root = root
-        while isinstance(key, OutputRef) and key in aliases and key not in resolved:
+        while isinstance(key, (OutputRef, ViewRef)) and key in aliases and key not in resolved:
             if key in path:
                 raise ValueError(f"alias cycle at {key}")
             path[key] = aliases[key]
             key = aliases[key].base
         for name, ref in reversed(path.items()):
-            if isinstance(ref.base, OutputRef) and ref.base in resolved:
+            if isinstance(ref.base, (OutputRef, ViewRef)) and ref.base in resolved:
                 ref = _project(resolved[ref.base], ref)
             resolved[name] = ref
     return resolved
 
 
-@dataclass(frozen=True)
-class BoundBoard:
-    nodes: tuple[NodeSpec, ...]
-    methods: Mapping[NodeId, MethodSpec]
-    types: Mapping[_Root, str]
-    _aliases: Mapping[OutputRef, Ref]
-    _sizes: Mapping[_Root, int]
-    _fields: Mapping[str, Mapping[str, str]]
+@dataclass
+class _Locations:
+    aliases: Mapping[_Alias, Ref]
+    fields: Mapping[str, Mapping[str, str]]
+    types: dict[_Root, str] = field(default_factory=dict)
+    sizes: dict[_Root, int] = field(default_factory=dict)
+
+    def add(self, root: _Root, value: str | Buffer) -> None:
+        if isinstance(value, Buffer):
+            if type(value.size) is not int or not 0 < value.size <= sys.maxsize:
+                raise ValueError(f"buffer size must be a positive integer for {root}")
+            self.sizes[root] = value.size
+            value = value.type
+        if value not in self.fields:
+            raise ValueError(f"unknown type {value!r} for {root}")
+        self.types[root] = value
 
     def resolve(self, ref: Ref) -> Ref:
-        """Return the physical backing location, including any view projections."""
-        if isinstance(ref.base, OutputRef) and ref.base in self._aliases:
-            return _project(self._aliases[ref.base], ref)
+        if isinstance(ref.base, (OutputRef, ViewRef)) and ref.base in self.aliases:
+            return _project(self.aliases[ref.base], ref)
         return ref
 
-    def type_of(self, ref: Ref) -> str:
-        return self._location(ref)[1]
-
-    def _location(self, ref: Ref, *, scalar: bool = False) -> tuple[Ref, str]:
+    def location(self, ref: Ref, *, scalar: bool = False) -> tuple[Ref, str]:
         location = self.resolve(ref)
         name = self.types.get(location.base)
         if name is None:
             raise ValueError(f"unknown reference {ref}")
-        size = self._sizes.get(location.base)
+        size = self.sizes.get(location.base)
         if location.index is not None:
-            if size is None or not 0 <= location.index < size:
+            if size is None or type(location.index) is not int or not 0 <= location.index < size:
                 raise ValueError(f"invalid element index for {location}")
         elif size is not None and (scalar or location.fields):
             raise ValueError(f"expected element index for {location}")
         for part in location.fields:
-            fields = self._fields[name]
+            fields = self.fields[name]
             if part not in fields:
                 raise ValueError(f"unknown field {name}.{part} in {ref}")
             name = fields[part]
         return location, name
 
-    def _check_copy(self, copy: Copy) -> None:
-        if min(copy.count, copy.source_stride, copy.target_stride) <= 0:
-            raise ValueError(f"copy count and strides must be positive: {copy}")
-        src, source_type = self._location(copy.source, scalar=True)
-        dst, target_type = self._location(copy.target, scalar=True)
-        if not isinstance(dst.base, OutputRef) or dst.index is None:
+    def check_copy(self, copy: Copy, types: Mapping[str, TypeSpec]) -> Copy:
+        for n in (copy.count, copy.source_stride, copy.target_stride):
+            if type(n) is not int or not 0 < n <= sys.maxsize:
+                raise ValueError(f"copy count and strides must be positive integers: {copy}")
+        src, source_type = self.location(copy.source, scalar=True)
+        dst, target_type = self.location(copy.target, scalar=True)
+        if not isinstance(dst.base, BufferRef) or dst.index is None:
             raise ValueError(f"copy target must be an owned buffer element: {dst}")
         if src.base == dst.base:
             raise ValueError(f"copy requires distinct storage roots: {copy}")
         if source_type != target_type:
             raise ValueError(f"copy type mismatch: {source_type} to {target_type}")
+        if not types[target_type].copy_assignable:
+            raise ValueError(f"copy target type {target_type} is not copy assignable: {dst}")
         if copy.count > 1:
             for ref, stride in ((src, copy.source_stride), (dst, copy.target_stride)):
                 if (
                     ref.index is None
-                    or ref.index + (copy.count - 1) * stride >= self._sizes[ref.base]
+                    or ref.index + (copy.count - 1) * stride >= self.sizes[ref.base]
                 ):
                     raise ValueError(f"copy out of bounds at {ref}")
+        if src is copy.source and dst is copy.target:
+            return copy
+        return replace(copy, source=src, target=dst)
 
 
-def _check_entry(
+@dataclass(frozen=True)
+class BoundBoard:
+    nodes: Mapping[int, NodeSpec]
+    methods: Mapping[NodeId, MethodSpec]
+    access: Mapping[NodeId, Access | None]
+    candidates: Mapping[OutputRef, str]
+    _locations: _Locations
+
+    @property
+    def types(self) -> Mapping[_Root, str]:
+        return self._locations.types
+
+    def resolve(self, ref: Ref) -> Ref:
+        """Return the physical backing location, including any view projections."""
+        return self._locations.resolve(ref)
+
+    def type_of(self, ref: Ref) -> str:
+        return self._locations.location(ref)[1]
+
+
+def _check_plan(
     spec: BoardSpec,
-    name: str,
-    entry: Entry,
-    methods: Mapping[NodeId, MethodSpec],
-    writes: Mapping[NodeId, set[OutputRef]],
-) -> None:
-    plan = entry.plan
-    clears = set(entry.clears)
-    if len(clears) != len(entry.clears) or not clears <= spec.externals.keys():
-        raise ValueError(f"invalid external clears for entry {name!r}: {entry.clears}")
-
-    # A synthetic join can be the scheduled producer. Check the actual writing methods,
-    # not just the join: no writer may change a flag after its first guard test.
-    written: set[OutputRef] = set()
-    tested: set[OutputRef] = set()
-    stack: list[Iterator[ExecutionItem]] = [iter(plan.root)]
+    board: BoundBoard,
+    plan: ExecutionPlan,
+    context: str,
+    clears: set[str],
+    complete: set[NodeId] | None = None,
+) -> set[NodeId]:
+    # An ordering join may be the nominal producer. Every actual writer must run
+    # before the first test of the physical flag, even in a different frame.
+    scheduled: set[NodeId] = set()
+    invoked: set[Method] = set()
+    written: set[EventId] = set()
+    tested: set[EventId] = set()
+    stack: list[tuple[EventId | None, Iterator[ExecutionItem]]] = [(None, iter(plan.root))]
     while stack:
-        item = next(stack[-1], None)
+        frame, items = stack[-1]
+        item = next(items, None)
         if item is None:
             stack.pop()
         elif isinstance(item, NodeItem):
             key = item.node_id
+            if key in scheduled:
+                raise ValueError(f"{context} duplicate scheduled call {key}")
+            scheduled.add(key)
             if key not in spec.calls:
-                raise ValueError(f"entry {name!r} missing call binding {key}")
+                raise ValueError(f"{context} missing call binding {key}")
+            role = plan.node_types.get(key)
+            if role is None:
+                raise ValueError(f"{context} missing role for call {key}")
+            if isinstance(role, EventHandler) and role.event != frame:
+                raise ValueError(f"{context} call {key} outside handler event {role.event}")
+            if complete is not None:
+                if key not in complete:
+                    raise ValueError(f"{context} call {key} absent from propagation")
+                original = spec.propagation.node_types[key]
+                if isinstance(role, EventHandler) and (
+                    not isinstance(original, EventHandler) or role.event != original.event
+                ):
+                    raise ValueError(f"{context} call {key} changed handler trigger")
             call = spec.calls[key]
             if call is None:
                 continue
-            role = plan.node_types[key]
-            handler = isinstance(call, Method) and methods[key].kind == "event"
+            handler = isinstance(call, Method) and board.methods[key].kind == "event"
             if isinstance(role, EventHandler) != handler:
-                raise ValueError(f"entry {name!r} call {key} has wrong handler role")
-            if key in writes:
-                if tested & writes[key]:
-                    raise ValueError(f"entry {name!r} call {key} writes after first event frame")
-                written.update(writes[key])
+                raise ValueError(f"{context} call {key} has wrong handler role")
+            access = board.access[key]
+            assert access is not None
+            if not tested.isdisjoint(access.triggers):
+                raise ValueError(f"{context} call {key} writes after first event frame")
+            written.update(access.triggers)
+            if isinstance(call, Method):
+                if call in invoked:
+                    raise ValueError(f"{context} call {key} duplicates method {call}")
+                invoked.add(call)
         elif isinstance(item, ExecutionFrame):
             event = item.event_id
             trigger = spec.events.get(event)
             if trigger is None:
-                raise ValueError(f"entry {name!r} missing event binding {event}")
+                raise ValueError(f"{context} missing event binding {event}")
             if event in plan.external_events:
                 if not isinstance(trigger, ExternalRef) or trigger.name not in clears:
-                    raise ValueError(f"entry {name!r} must clear external event {event}: {trigger}")
+                    raise ValueError(f"{context} must clear external event {event}: {trigger}")
             else:
-                producer = plan.events[event]
-                if not isinstance(trigger, OutputRef) or trigger not in written:
-                    raise ValueError(
-                        f"entry {name!r} missing writer before event {event}: {trigger}"
-                    )
-                if spec.calls[producer] is not None and (
-                    producer not in writes or trigger not in writes[producer]
-                ):
-                    raise ValueError(f"entry {name!r} producer {producer} does not write {trigger}")
-                tested.add(trigger)
-            stack.append(iter(item.items))
+                producer = plan.events.get(event)
+                if producer is None:
+                    raise ValueError(f"{context} missing producer for event {event}")
+                if producer not in spec.calls:
+                    raise ValueError(f"{context} missing producer call binding {producer}")
+                if event not in written:
+                    raise ValueError(f"{context} missing writer before event {event}: {trigger}")
+                if producer not in scheduled:
+                    raise ValueError(f"{context} missing producer call {producer} before {event}")
+                writer = board.access[producer]
+                if writer is not None and event not in writer.triggers:
+                    raise ValueError(f"{context} producer {producer} does not write {trigger}")
+                tested.add(event)
+            stack.append((event, iter(item.items)))
+    return scheduled
 
 
-# At boundary i, copies run in tuple order (negative positions) before instance i (zero).
+# Copies at a boundary have negative offsets and precede the instance at offset zero.
 type _Order = tuple[int, int]
-type _Owners = dict[OutputRef, dict[int, list[tuple[tuple[str, ...], _Order | None]]]]
+type _Writer = OutputRef | NodeId
 
 
 def _overlap(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
@@ -235,47 +317,82 @@ def _overlap(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
     return a[:common] == b[:common]
 
 
-def _claim(
-    owners: _Owners, ref: Ref, order: _Order | None, count: int = 1, stride: int = 1
-) -> None:
-    assert isinstance(ref.base, OutputRef) and ref.index is not None
-    elements = owners.setdefault(ref.base, {})
-    for index in range(ref.index, ref.index + count * stride, stride):
-        fields = elements.setdefault(index, [])
-        if any(_overlap(path, ref.fields) for path, _ in fields):
-            raise ValueError(f"overlapping writes to {ref.base} element {index}: {ref.fields}")
-        fields.append((ref.fields, order))
+@dataclass
+class _Construction:
+    positions: Mapping[int, int]
+    initialized: set[OutputRef] = field(default_factory=set)
+    copies: dict[NodeId, Copy] = field(default_factory=dict)
+    order: dict[NodeId, _Order] = field(default_factory=dict)
+    owners: dict[tuple[BufferRef, int], list[tuple[tuple[str, ...], _Writer]]] = field(
+        default_factory=dict
+    )
 
+    def claim(self, ref: Ref, writer: _Writer, count: int = 1, stride: int = 1) -> None:
+        assert isinstance(ref.base, BufferRef) and ref.index is not None
+        for index in range(ref.index, ref.index + count * stride, stride):
+            fields = self.owners.setdefault((ref.base, index), [])
+            if any(_overlap(path, ref.fields) for path, _ in fields):
+                raise ValueError(f"overlapping writes to {ref.base} element {index}: {ref.fields}")
+            fields.append((ref.fields, writer))
 
-def _check_init_source(
-    ref: Ref, owners: _Owners, order: _Order, context: str, count: int = 1, stride: int = 1
-) -> None:
-    """Check physical storage, including projections of in-place and copied values."""
-    if isinstance(ref.base, ExternalRef):
-        return
-    if ref.index is None:
-        if ref.base.node_id >= order[0]:
+    def check_source(self, ref: Ref, order: _Order, context: str, *, required: bool) -> None:
+        # Early assignments may sample invalid pre-compute values. If an initializer
+        # relies on one, trace its exact fields and strided element back to the source.
+        pending = [ref]
+        while pending:
+            source = pending.pop()
+            root = source.base
+            if isinstance(root, OutputRef):
+                self.check_output(root, order, context, required)
+            elif isinstance(root, BufferRef):
+                assert source.index is not None
+                for path, writer in self.owners.get((root, source.index), ()):
+                    if not _overlap(path, source.fields):
+                        continue
+                    if isinstance(writer, OutputRef):
+                        self.check_output(writer, order, context, required)
+                        continue
+                    position = self.order.get(writer)
+                    if position is None:
+                        raise ValueError(f"{context} reads {source} without init copy {writer}")
+                    if position >= order:
+                        raise ValueError(
+                            f"{context} reads {source} before construction by copy at boundary "
+                            f"{position[0]} (call {writer})"
+                        )
+                    if required:
+                        copy = self.copies[writer]
+                        assert copy.target.index is not None
+                        i = (source.index - copy.target.index) // copy.target_stride
+                        selected = _element(copy, i)
+                        suffix = source.fields[len(path):]
+                        if suffix:
+                            selected = replace(selected, fields=selected.fields + suffix)
+                        pending.append(selected)
+
+    def check_output(self, root: OutputRef, order: _Order, context: str, required: bool) -> None:
+        if self.positions[root.node_id] >= order[0]:
             raise ValueError(
-                f"{context} reads {ref} before construction of instance {ref.base.node_id}"
+                f"{context} reads {root} before construction of instance {root.node_id}"
             )
-        return
-
-    elements = owners.get(ref.base)
-    if not elements:
-        return
-    for index in range(ref.index, ref.index + count * stride, stride):
-        for path, producer in elements.get(index, ()):
-            if producer is not None and producer >= order and _overlap(path, ref.fields):
-                kind = "instance" if producer[1] == 0 else "copy at boundary"
-                raise ValueError(
-                    f"{context} reads {ref.base} element {index} before construction "
-                    f"by {kind} {producer[0]}"
-                )
+        if required and root not in self.initialized:
+            raise ValueError(f"{context} reads {root} without an initializing writer")
 
 
-def _check_reads(board: BoundBoard, spec: BoardSpec, owners: _Owners) -> None:
-    for i, node in enumerate(board.nodes):
-        reads = spec.instances[i].reads
+def _element(copy: Copy, i: int) -> Ref:
+    if i == 0:
+        return copy.source
+    assert copy.source.index is not None
+    return replace(copy.source, index=copy.source.index + i * copy.source_stride)
+
+
+def _check_reads(
+    locations: _Locations, spec: BoardSpec, nodes: Mapping[int, NodeSpec], init: _Construction
+) -> None:
+    for i, node in nodes.items():
+        instance = spec.instances[i]
+        assert isinstance(instance, Instance)
+        reads = instance.reads
         inputs: set[str] = set()
         for method in node.methods:
             for port in method.ports:
@@ -284,134 +401,211 @@ def _check_reads(board: BoundBoard, spec: BoardSpec, owners: _Owners) -> None:
                 inputs.add(port.name)
                 if port.name not in reads:
                     raise ValueError(f"missing input {i}:{node.name}.{port.name}")
-                ref, actual = board._location(reads[port.name], scalar=True)
+                ref, actual = locations.location(reads[port.name], scalar=True)
                 if actual != port.type:
                     raise ValueError(
                         f"input {i}:{node.name}.{port.name} expects {port.type}, got {actual}"
                     )
                 if method.kind == "init":
-                    _check_init_source(ref, owners, (i, 0), f"init of instance {i}")
+                    init.check_source(
+                        ref, (init.positions[i], 0), f"init of instance {i}", required=True
+                    )
         if extra := reads.keys() - inputs:
             raise ValueError(f"unknown inputs on {i}:{node.name}: {sorted(extra)}")
 
 
+def _bind_storage(
+    spec: BoardSpec, locations: _Locations, init: _Construction, types: Mapping[str, TypeSpec],
+    triggers: set[_Trigger],
+) -> None:
+    for key, ref in locations.aliases.items():
+        actual = locations.location(ref)[1]
+        if isinstance(key, OutputRef):
+            if key in triggers:
+                raise ValueError(f"cannot alias event output {key}")
+            if key not in locations.types or isinstance(
+                spec.instances[key.node_id], StructuralConstant
+            ):
+                raise ValueError(f"expected registered method output for alias {key}")
+            expected = locations.types[key]
+            if not isinstance(ref.base, BufferRef) or ref.index is None or actual != expected:
+                raise ValueError(f"output {key} requires an owned {expected} buffer element")
+            init.claim(ref, key)
+        else:
+            locations.types[key] = actual
+
+    for boundary, copies in spec.init_copies.items():
+        if type(boundary) is not int or not 0 <= boundary <= len(spec.instances):
+            raise ValueError(f"invalid init copy boundary {boundary}")
+        for offset, call_id in enumerate(copies, -len(copies)):
+            if not isinstance(spec.calls.get(call_id), Copy):
+                raise ValueError(f"init copy {call_id} does not name a copy")
+            if call_id in init.order:
+                raise ValueError(f"duplicate init copy {call_id}")
+            init.order[call_id] = boundary, offset
+
+    for call_id, call in spec.calls.items():
+        if isinstance(call, Copy):
+            copy = init.copies[call_id] = locations.check_copy(call, types)
+            init.claim(copy.target, call_id, copy.count, copy.target_stride)
+    for call_id, position in init.order.items():
+        copy = init.copies[call_id]
+        if isinstance(copy.source.base, ExternalRef):
+            continue
+        for i in range(copy.count):
+            init.check_source(_element(copy, i), position, f"init copy {call_id}", required=False)
+
+
+def _bind_calls(
+    spec: BoardSpec, runtime: Mapping[Method, MethodSpec], locations: _Locations,
+    copies: Mapping[NodeId, Copy],
+) -> tuple[dict[NodeId, MethodSpec], dict[NodeId, Access | None]]:
+    methods: dict[NodeId, MethodSpec] = {}
+    access: dict[NodeId, Access | None] = {}
+    events: dict[OutputRef, list[EventId]] = {}
+    for event, trigger in spec.events.items():
+        if isinstance(trigger, OutputRef):
+            events.setdefault(trigger, []).append(event)
+    for key, call in spec.calls.items():
+        if call is None:
+            access[key] = None
+        elif isinstance(call, Copy):
+            source = copies[key].source.base
+            access[key] = Access((source,) if isinstance(source, OutputRef) else ())
+        else:
+            if call not in runtime:
+                raise ValueError(f"unknown runtime method for call {key}: {call}")
+            method = methods[key] = runtime[call]
+            instance = spec.instances[call.instance]
+            assert isinstance(instance, Instance)
+            reads: list[OutputRef] = []
+            writes: list[OutputRef] = []
+            triggers: list[EventId] = []
+            for port in method.ports:
+                if port.access == "write":
+                    root = OutputRef(call.instance, port.name)
+                    if root not in spec.aliases:
+                        writes.append(root)
+                    if port.kind == "event":
+                        triggers.extend(events.get(root, ()))
+                elif port.kind != "param":
+                    source = locations.resolve(instance.reads[port.name]).base
+                    if isinstance(source, OutputRef):
+                        reads.append(source)
+            access[key] = Access(tuple(reads), tuple(writes), tuple(triggers))
+    return methods, access
+
+
+def _check_schedules(
+    spec: BoardSpec, board: BoundBoard, runtime: Mapping[Method, MethodSpec]
+) -> None:
+    complete = _check_plan(spec, board, spec.propagation, "propagation", set(spec.externals))
+    computes = {call for call, method in runtime.items() if method.kind == "compute"}
+    for key, call in spec.calls.items():
+        if isinstance(call, Copy) and key not in complete:
+            raise ValueError(f"propagation missing copy {key}")
+        if isinstance(call, Method) and board.methods[key].kind == "compute":
+            if key not in complete:
+                raise ValueError(f"propagation missing compute call {key}: {call}")
+            computes.discard(call)
+    if computes:
+        raise ValueError(f"missing compute binding for {next(iter(computes))}")
+    for name, entry in spec.entries.items():
+        clears = set(entry.clears)
+        if len(clears) != len(entry.clears) or not clears <= spec.externals.keys():
+            raise ValueError(f"invalid external clears for entry {name!r}: {entry.clears}")
+        _check_plan(spec, board, entry.plan, f"entry {name!r}", clears, complete)
+
+
+def _check_constant(i: int, constant: StructuralConstant, types: Mapping[str, TypeSpec]) -> None:
+    value = constant.value
+    registered = types.get(constant.type)
+    if constant.type not in ("F32", "F64") or registered is None or registered.cpp_type != (
+        "float" if constant.type == "F32" else "double"
+    ):
+        raise ValueError(f"invalid structural constant type {constant.type!r} at instance {i}")
+    if not isinstance(value, float) or not math.isfinite(value):
+        raise ValueError(f"structural constant at instance {i} must be a finite float")
+    if constant.type == "F32":
+        try:
+            struct.pack(">f", value)
+        except OverflowError as exc:
+            raise ValueError(f"structural constant at instance {i} overflows F32") from exc
+
+
+def _valid_id(i: int) -> bool:
+    return type(i) is int and 0 <= i < 2**64
+
+
 def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
-    """Check the emitter inputs, without repeating dependency or schedule validation."""
+    """Check bindings and construction without sorting or inferring reachability."""
     if not spec.entries:
         raise ValueError("missing default entry")
-    default = next(iter(spec.entries.values()))
-    if set(default.clears) != spec.externals.keys():
+    if set(next(iter(spec.entries.values())).clears) != spec.externals.keys():
         raise ValueError("default entry must clear all externals")
+    for i in spec.dead_params:
+        if not _valid_id(i) or i in spec.instances:
+            raise ValueError(f"invalid eliminated parameter owner {i}")
+    for name, i in spec.unique_names.items():
+        if not _valid_id(i) or (i not in spec.instances and i not in spec.dead_params):
+            raise ValueError(f"unknown node {i} for unique name {name!r}")
 
+    types = registry.type_map()
     fields = {t.name: {f.name: f.type for f in t.fields} for t in registry.types}
-    types: dict[_Root, str] = {}
-    sizes: dict[_Root, int] = {}
+    locations = _Locations(_flatten(spec.aliases), fields)
+    triggers: set[_Trigger] = set()
     for name, external in spec.externals.items():
-        root = ExternalRef(name)
-        if isinstance(external, Buffer):
-            sizes[root] = external.size
-            types[root] = external.type
-        else:
-            types[root] = external
+        locations.add(ExternalRef(name), external)
+        triggers.add(ExternalRef(name))
     for key, buffer in spec.buffers.items():
-        sizes[key] = buffer.size
-        types[key] = buffer.type
-    for base, type_name in types.items():
-        if type_name not in fields:
-            raise ValueError(f"unknown type {type_name!r} for {base}")
-        if base in sizes and sizes[base] <= 0:
-            raise ValueError(f"buffer size must be positive for {base}")
+        if not isinstance(key, BufferRef):
+            raise ValueError(f"expected BufferRef for owned buffer {key}")
+        locations.add(key, buffer)
 
     definitions = {node.name: node for node in registry.nodes}
-    nodes: list[NodeSpec] = []
+    nodes: dict[int, NodeSpec] = {}
     runtime: dict[Method, MethodSpec] = {}
-    triggers: set[_Root] = {ExternalRef(name) for name in spec.externals}
-    for i, instance in enumerate(spec.instances):
+    init = _Construction({i: pos for pos, i in enumerate(spec.instances)})
+    candidates: dict[OutputRef, str] = {}
+    for i, instance in spec.instances.items():
+        if not _valid_id(i):
+            raise ValueError(f"invalid graph node ID {i}")
+        if isinstance(instance, StructuralConstant):
+            _check_constant(i, instance, types)
+            output = OutputRef(i, "output")
+            locations.add(output, instance.type)
+            init.initialized.add(output)
+            continue
         if instance.definition not in definitions:
             raise ValueError(f"unknown node definition {instance.definition!r} at instance {i}")
-        node = definitions[instance.definition]
-        nodes.append(node)
+        node = nodes[i] = definitions[instance.definition]
         for method in node.methods:
             if method.kind != "init":
                 runtime[Method(i, method.name)] = method
             for port in method.ports:
                 if port.access == "write":
                     output = OutputRef(i, port.name)
-                    if output in spec.buffers:
-                        raise ValueError(f"buffer conflicts with method output {output}")
-                    types[output] = port.type
+                    locations.add(output, port.type)
+                    if method.kind == "init":
+                        init.initialized.add(output)
                     if port.kind == "event":
                         triggers.add(output)
+                    if port.ephemeral and output not in spec.aliases:
+                        candidates[output] = port.type
 
-    methods: dict[NodeId, MethodSpec] = {}
-    writes: dict[NodeId, set[OutputRef]] = {}
-    computes = {call for call, method in runtime.items() if method.kind == "compute"}
-    for call_id, call in spec.calls.items():
-        if isinstance(call, Method):
-            if call not in runtime:
-                raise ValueError(f"unknown runtime method for call {call_id}: {call}")
-            method = methods[call_id] = runtime[call]
-            for port in method.ports:
-                if port.kind == "event":
-                    writes.setdefault(call_id, set()).add(OutputRef(call.instance, port.name))
-            if call_id in default.plan.node_types:
-                computes.discard(call)
-        elif isinstance(call, Copy) and call_id not in default.plan.node_types:
-            raise ValueError(f"default entry missing copy {call_id}")
-    aliases = _flatten(spec.aliases)
-    board = BoundBoard(tuple(nodes), methods, types, aliases, sizes, fields)
-    owners: _Owners = {}
-    for key, ref in aliases.items():
-        if key in spec.buffers or key in triggers:
-            raise ValueError(f"cannot alias buffer or event output {key}")
-        actual = board.type_of(ref)
-        if key in types:
-            if (
-                not isinstance(ref.base, OutputRef)
-                or ref.base not in spec.buffers
-                or ref.index is None
-                or actual != types[key]
-            ):
-                raise ValueError(f"output {key} requires an owned {types[key]} buffer element")
-            _claim(owners, ref, (key.node_id, 0))
-        types[key] = actual
-
-    init: dict[NodeId, tuple[_Order, Copy]] = {}
-    for boundary, copies in spec.init_copies.items():
-        if not 0 <= boundary <= len(nodes):
-            raise ValueError(f"invalid init copy boundary {boundary}")
-        for offset, call_id in enumerate(copies, -len(copies)):
-            operation = spec.calls.get(call_id)
-            if not isinstance(operation, Copy):
-                raise ValueError(f"init copy {call_id} does not name a copy")
-            if call_id in init:
-                raise ValueError(f"duplicate init copy {call_id}")
-            init[call_id] = (boundary, offset), operation
-
-    # Runtime-only copies own their destination too, but don't supply an init value.
-    for call_id, call in spec.calls.items():
-        if isinstance(call, Copy):
-            board._check_copy(call)
-            order = init[call_id][0] if call_id in init else None
-            _claim(owners, board.resolve(call.target), order, call.count, call.target_stride)
-
-    _check_reads(board, spec, owners)
-    for call_id, (position, operation) in init.items():
-        _check_init_source(
-            board.resolve(operation.source), owners, position, f"init copy {call_id}",
-            operation.count, operation.source_stride,
-        )
-
+    _bind_storage(spec, locations, init, types, triggers)
+    _check_reads(locations, spec, nodes, init)
     for ref in spec.outputs.values():
-        board.type_of(ref)
+        base = locations.location(ref)[0].base
+        if isinstance(base, OutputRef):
+            candidates.pop(base, None)
     for name, trigger in spec.output_events.items():
         if name not in spec.outputs or trigger not in triggers:
             raise ValueError(f"invalid output event {name!r}: {trigger}")
     for event, trigger in spec.events.items():
         if trigger not in triggers:
             raise ValueError(f"invalid trigger for event {event}: {trigger}")
-    for name, entry in spec.entries.items():
-        _check_entry(spec, name, entry, methods, writes)
-    if computes:
-        raise ValueError(f"default entry missing compute {next(iter(computes))}")
+    methods, access = _bind_calls(spec, runtime, locations, init.copies)
+    board = BoundBoard(nodes, methods, access, candidates, locations)
+    _check_schedules(spec, board, runtime)
     return board
