@@ -1,6 +1,6 @@
 # Execution and storage
 
-Start with [`plan_storage`](storage.py). Pass validated runtime plans, the physical reads, writes and trigger IDs of each call (`None` for a synthetic marker), and the logical type of each non-escaping output overwritten on every call. Exclude conditional `EventOut` payloads: a call can return without firing. Construction has separate temporaries.
+[Bind the board](BINDINGS.md) before calling [`plan_storage`](storage.py). Pass validated runtime plans, the physical reads, writes and trigger IDs of each call (`None` for a synthetic marker), and the logical type of each non-escaping output overwritten on every call. Exclude conditional `EventOut` payloads: a call can return without firing. Construction has separate temporaries.
 
 Start each nonempty entry at chunk 0. After its calls, follow `next` unless `event` is present and false, in which case follow `skip`. A missing target returns. Every real writer of a trigger must precede its first test; the flag must remain stable after that.
 
