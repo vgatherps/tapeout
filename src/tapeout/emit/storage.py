@@ -119,9 +119,12 @@ def _guarded(
             frames.pop()
         if run.calls:
             facts: set[EventId] = set()
-            for event, _ in frames:
-                facts.add(event)
-                facts.update(implied.get(event, ()))
+            # Each implication set is already transitively closed. In a producer
+            # chain the innermost event usually accounts for every outer test.
+            for event, _ in reversed(frames):
+                if event not in facts:
+                    facts.add(event)
+                    facts.update(implied.get(event, ()))
             guards = frozenset(facts)
             for call in run.calls:
                 action = access[call]
@@ -147,6 +150,10 @@ def _connect(
 ) -> dict[_Use, _Use]:
     parents: dict[_Use, _Use] = {}
     writers: defaultdict[OutputRef, list[tuple[NodeId, frozenset[EventId]]]] = defaultdict(list)
+    # Firing an event guarantees every output common to its possible producers
+    # has been written since the first of them, even under unrelated guards.
+    first: dict[EventId, dict[OutputRef, NodeId]] = {}
+    previous: dict[OutputRef, tuple[frozenset[EventId], _Use]] = {}
     for call, action, guards in _guarded(runs, access):
         for value in action.reads:
             if value not in eligible:
@@ -155,25 +162,36 @@ def _connect(
                 # Starting a new object in the slot would invalidate this very input.
                 eligible.remove(value)
                 continue
-            read = _root(parents, (call, value))
+            prior = previous.get(value)
+            if prior is not None and prior[0] == guards:
+                if prior[1][0] != call:  # Two ports can consume the same root.
+                    parents[call, value] = prior[1]
+                continue
+            read = (call, value)
+            previous[value] = guards, read
+            guaranteed = {first[e][value] for e in guards if e in first and value in first[e]}
             later: list[frozenset[EventId]] = []
             for writer, required in reversed(writers[value]):
                 # If both endpoints execute, an intervening definition may be
                 # inevitable even when neither endpoint alone guarantees it.
-                if later:
-                    both = required | guards
-                    if any(kill <= both for kill in later):
-                        continue
-                source = _root(parents, (writer, value))
-                parents[read] = source
-                read = source
-                if required <= guards:
+                both = required | guards if later else guards
+                if not any(kill <= both for kill in later):
+                    source = _root(parents, (writer, value))
+                    parents[read] = source
+                    read = source
+                    later.append(required)
+                if required <= guards or writer in guaranteed:
                     break
-                later.append(required)
             else:
                 eligible.remove(value)  # May need a value from a previous update.
+        for event in action.triggers:
+            if event not in first:
+                first[event] = {v: call for v in action.writes if v in eligible}
+            else:
+                first[event] = {v: k for v, k in first[event].items() if v in action.writes}
         for value in action.writes:
             if value in eligible:
+                previous.pop(value, None)
                 if not guards:
                     writers[value].clear()
                 writers[value].append((call, guards))

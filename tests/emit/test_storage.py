@@ -169,6 +169,38 @@ def test_transitive_implication_uses_all_physical_writers_not_the_join() -> None
     assert slots[NodeId(1), a] == slots[NodeId(6), a]
 
 
+def test_alternative_trigger_writers_each_overwrite_the_payload() -> None:
+    schedule = plan(call(0), frame(0, call(1)), frame(1, call(2)), frame(2, call(3), call(4)))
+    writers = Access(writes=(a,), triggers=(EventId(2),))
+    access = {
+        NodeId(0): Access(writes=(a,)),
+        NodeId(1): writers,
+        NodeId(2): writers,
+        NodeId(3): Access(reads=(a, a)),
+        NodeId(4): Access(reads=(a,)),
+    }
+    for entry in (schedule, plan(*schedule.root[1:])):
+        layout = plan_storage([entry], access, {a: "f64"})
+        assert layout.off_board == {a}
+        slots = layout.entries[0].slots
+        assert (NodeId(0), a) not in slots  # overwritten on every path to a read
+        assert len({slots[NodeId(i), a] for i in range(1, 5)}) == 1
+
+
+def test_deep_trigger_chain_implies_its_first_writer() -> None:
+    depth = 2000
+    access = {NodeId(depth): Access(reads=(a,))}
+    nested: ExecutionItem = call(depth)
+    for i in reversed(range(depth)):
+        nested = frame(i, call(i), nested)
+        access[NodeId(i)] = Access(writes=(a,) if i == 0 else (), triggers=(EventId(i + 1),))
+    schedule = plan(nested, frame(depth, call(depth + 1)))
+    access[NodeId(depth + 1)] = Access(reads=(a,))
+    layout = plan_storage([schedule], access, {a: "f64"})
+    assert layout.off_board == {a}
+    assert layout.entries[0].slots[NodeId(0), a] == layout.entries[0].slots[NodeId(depth + 1), a]
+
+
 def test_independent_trigger_writer_can_fire_without_linked_payload() -> None:
     # The nominal producer sits under A. B can still fire the physical flag.
     access = {
