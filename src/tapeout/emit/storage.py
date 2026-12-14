@@ -1,7 +1,7 @@
 """Route complete-overwrite outputs across a family of runtime entry points."""
 
 from collections import defaultdict
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from heapq import heappop, heappush
 from itertools import chain
@@ -21,128 +21,250 @@ from tapeout.sort.types import (
 class Access:
     reads: tuple[OutputRef, ...] = ()
     writes: tuple[OutputRef, ...] = ()
+    triggers: tuple[EventId, ...] = ()
 
 
 @dataclass(frozen=True)
 class Chunk:
+    """Run calls, then go to next unless event is false. A None target returns."""
+
     calls: tuple[NodeId, ...]
-    guards: tuple[EventId, ...]
+    next: int | None
+    event: EventId | None = None
+    skip: int | None = None
+
+
+type _Access = Mapping[NodeId, Access | None]
+type _Use = tuple[NodeId, OutputRef]
 
 
 @dataclass(frozen=True)
 class Routes:
+    """Two colorings of the same cross-chunk lifetimes, keyed by call and root."""
+
     chunks: tuple[Chunk, ...]
-    local: frozenset[OutputRef]
-    slots: Mapping[OutputRef, int]
+    slots: Mapping[_Use, int]
+    typed_slots: Mapping[_Use, int]
 
 
 @dataclass(frozen=True)
 class Layout:
-    """Off-board values need no persistent field across the entire family of entries.
+    """An off-board use without a slot is local to the chunk."""
 
-    Each entry routes only the values it touches. Use off_board and local for membership,
-    not declaration order; walk the scheduled calls to emit declarations.
-    """
     off_board: frozenset[OutputRef]
     entries: tuple[Routes, ...]
 
 
-def chunks(plan: ExecutionPlan) -> tuple[Chunk, ...]:
-    """Split straight-line runs at cuts and both boundaries of every physical frame."""
-    runs: list[Chunk] = []
+def chunks(plan: ExecutionPlan, access: _Access) -> tuple[Chunk, ...]:
+    """Lower a validated schedule. Only explicit None bindings are synthetic."""
+    blocks: list[tuple[tuple[NodeId, ...], EventId | None]] = []
+    skips: dict[int, int] = {}
     calls: list[NodeId] = []
-    guards: list[EventId] = []
+    pending: list[EventId] = []
+    opened: list[int] = []
+    cut = False
     stack: list[Iterator[ExecutionItem]] = [iter(plan.root)]
     while stack:
         item = next(stack[-1], None)
-        if isinstance(item, NodeItem):
-            calls.append(item.node_id)
-            continue
-
-        if calls:
-            runs.append(Chunk(tuple(calls), tuple(guards)))
-            calls.clear()
         if isinstance(item, ExecutionFrame):
-            guards.append(item.event_id)
+            pending.append(item.event_id)
             stack.append(iter(item.items))
+        elif isinstance(item, NodeItem):
+            if access[item.node_id] is None:
+                continue
+            # Delay tests until the first real call. The first test terminates the
+            # preceding run, unless a frame exit already closed it at a join.
+            for event in pending:
+                opened.append(len(blocks))
+                blocks.append((tuple(calls), event))
+                calls.clear()
+            pending.clear()
+            if cut and calls:
+                blocks.append((tuple(calls), None))
+                calls.clear()
+            cut = False
+            calls.append(item.node_id)
         elif item is None:
             stack.pop()
-            if stack:
-                guards.pop()
-    return tuple(runs)
+            if pending:
+                pending.pop()  # Empty frame, including any cuts inside it.
+                continue
+            if calls:
+                blocks.append((tuple(calls), None))
+                calls.clear()
+            if opened:
+                skips[opened.pop()] = len(blocks)
+        elif not pending:
+            cut = True
+
+    def target(index: int) -> int | None:
+        return index if index < len(blocks) else None
+
+    return tuple(
+        Chunk(run, target(i + 1), event, target(skips[i]) if event is not None else None)
+        for i, (run, event) in enumerate(blocks)
+    )
 
 
-def plan_storage(
-    plans: Sequence[ExecutionPlan],
-    access: Mapping[NodeId, Access],
-    candidates: Collection[OutputRef],
-) -> Layout:
-    """Consider only unpinned candidates, with access supplied even for synthetic calls.
-
-    Flags must be stable from first test through the end of the entry. Thus a read
-    implies an earlier write ran if all the writer's physical guards enclose the
-    reader too, even in reopened frames. Any uncovered read needs persistent storage
-    in *every* entry, since the previous value could come from any of them.
-    """
-    entries = tuple(chunks(plan) for plan in plans)
-    eligible = set(candidates)
-    read: set[OutputRef] = set()
-    for runs in entries:
-        writers: defaultdict[OutputRef, set[frozenset[EventId]]] = defaultdict(set)
-        for run in runs:
-            guards = frozenset(run.guards)
+def _guarded(
+    runs: tuple[Chunk, ...], access: _Access,
+) -> Iterator[tuple[NodeId, Access, frozenset[EventId]]]:
+    # PlanGuards' innermost-parent chain cannot express an independent physical
+    # enclosure. Keep all enclosures and intersect closed facts at real writers,
+    # not the nominal (possibly synthetic) producer. All writers precede the test.
+    implied: dict[EventId, frozenset[EventId]] = {}
+    frames: list[tuple[EventId, int | None]] = []
+    for i, run in enumerate(runs):
+        while frames and frames[-1][1] == i:
+            frames.pop()
+        if run.calls:
+            facts: set[EventId] = set()
+            for event, _ in frames:
+                facts.add(event)
+                facts.update(implied.get(event, ()))
+            guards = frozenset(facts)
             for call in run.calls:
                 action = access[call]
-                # Only strictly earlier calls can supply this call's inputs.
-                for value in action.reads:
-                    if value in eligible:
-                        if any(writer <= guards for writer in writers[value]):
-                            read.add(value)
-                        else:
-                            eligible.remove(value)
-                for value in action.writes:
-                    if value in eligible:
-                        writers[value].add(guards)
+                assert action is not None
+                for event in action.triggers:
+                    implied[event] = implied[event] & guards if event in implied else guards
+                yield call, action, guards
+        if run.event is not None:
+            frames.append((run.event, run.skip))
 
-    # A covered runtime read also witnesses a runtime writer.
-    off_board = frozenset(read.intersection(eligible))
-    return Layout(off_board, tuple(_route(runs, access, off_board) for runs in entries))
+
+def _root(parents: dict[_Use, _Use], key: _Use) -> _Use:
+    """Find the shared lifetime of definitions reaching a common read."""
+    parents.setdefault(key, key)
+    while parents[key] != key:
+        parents[key] = parents[parents[key]]
+        key = parents[key]
+    return key
+
+
+def _connect(
+    runs: tuple[Chunk, ...], access: _Access, eligible: set[OutputRef],
+) -> dict[_Use, _Use]:
+    parents: dict[_Use, _Use] = {}
+    writers: defaultdict[OutputRef, list[tuple[NodeId, frozenset[EventId]]]] = defaultdict(list)
+    for call, action, guards in _guarded(runs, access):
+        for value in action.reads:
+            if value not in eligible:
+                continue
+            if value in action.writes:
+                # Starting a new object in the slot would invalidate this very input.
+                eligible.remove(value)
+                continue
+            read = _root(parents, (call, value))
+            later: list[frozenset[EventId]] = []
+            for writer, required in reversed(writers[value]):
+                # If both endpoints execute, an intervening definition may be
+                # inevitable even when neither endpoint alone guarantees it.
+                if later:
+                    both = required | guards
+                    if any(kill <= both for kill in later):
+                        continue
+                source = _root(parents, (writer, value))
+                parents[read] = source
+                read = source
+                if required <= guards:
+                    break
+                later.append(required)
+            else:
+                eligible.remove(value)  # May need a value from a previous update.
+        for value in action.writes:
+            if value in eligible:
+                if not guards:
+                    writers[value].clear()
+                writers[value].append((call, guards))
+    return parents
 
 
 # Lexicographic order is execution order: chunk index, then call index within it.
 type _Position = tuple[int, int]
 
 
+@dataclass
+class _Lifetime:
+    value: OutputRef
+    first: _Position
+    last: _Position
+    calls: list[NodeId]
+
+
+def _color(
+    crossing: list[_Lifetime], types: Mapping[OutputRef, str] | None,
+) -> dict[_Use, int]:
+    active: list[tuple[_Position, int, str | None]] = []
+    free: defaultdict[str | None, list[int]] = defaultdict(list)
+    slots: dict[_Use, int] = {}
+    count = 0
+    for life in crossing:
+        # Closed intervals: a last input read and first output write in the same
+        # call cannot alias, even when the two values have the same type.
+        while active and active[0][0] < life.first:
+            _, slot, kind = heappop(active)
+            heappush(free[kind], slot)
+        kind = types[life.value] if types is not None else None
+        if free[kind]:
+            slot = heappop(free[kind])
+        else:
+            slot = count
+            count += 1
+        heappush(active, (life.last, slot, kind))
+        for call in life.calls:
+            slots[call, life.value] = slot
+    return slots
+
+
 def _route(
-    runs: tuple[Chunk, ...], access: Mapping[NodeId, Access], off_board: frozenset[OutputRef]
+    runs: tuple[Chunk, ...], access: _Access, parents: dict[_Use, _Use],
+    off_board: frozenset[OutputRef], candidates: Mapping[OutputRef, str],
 ) -> Routes:
-    if not off_board:
-        return Routes(runs, off_board, {})
-    first: dict[OutputRef, _Position] = {}
-    last: dict[OutputRef, _Position] = {}
+    if not parents or not off_board:
+        empty: dict[_Use, int] = {}
+        return Routes(runs, empty, empty)
+    # First use in schedule order also gives the sweep order for coloring.
+    lives: dict[_Use, _Lifetime] = {}
     for i, run in enumerate(runs):
         for j, call in enumerate(run.calls):
             action = access[call]
-            pos = (i, j)
-            # Even a dead store can clobber another value's live slot.
+            assert action is not None
             for value in chain(action.reads, action.writes):
-                if value in off_board:
-                    first.setdefault(value, pos)
-                    last[value] = pos
+                key = call, value
+                if value not in off_board or key not in parents:
+                    continue  # Persistent, or a dead write to a local sink.
+                group = _root(parents, key)
+                if group not in lives:
+                    lives[group] = _Lifetime(value, (i, j), (i, j), [call])
+                else:
+                    life = lives[group]
+                    life.last = i, j
+                    life.calls.append(call)
+    crossing = [life for life in lives.values() if life.first[0] != life.last[0]]
+    slots = _color(crossing, None)
+    kinds: dict[int, str] = {}
+    for (_, value), slot in slots.items():
+        kind = candidates[value]
+        if kinds.setdefault(slot, kind) != kind:
+            return Routes(runs, slots, _color(crossing, candidates))
+    return Routes(runs, slots, slots)
 
-    local = frozenset(v for v in first if first[v][0] == last[v][0])
-    crossing = [v for v in first if v not in local]
-    crossing.sort(key=lambda v: (first[v], last[v], v.node_id, v.port))
-    active: list[tuple[_Position, int]] = []
-    free: list[int] = []
-    slots: dict[OutputRef, int] = {}
-    for value in crossing:
-        # Skipped frames remove calls but never reorder them. Intervals are closed:
-        # a last input read and a first output write in one call must not alias.
-        while active and active[0][0] < first[value]:
-            _, slot = heappop(active)
-            heappush(free, slot)
-        slot = heappop(free) if free else len(active)
-        slots[value] = slot
-        heappush(active, (last[value], slot))
-    return Routes(runs, local, slots)
+
+def plan_storage(
+    plans: Sequence[ExecutionPlan], access: _Access, candidates: Mapping[OutputRef, str],
+) -> Layout:
+    """Plan validated runtime entries together. An uncovered read pins every entry.
+
+    Candidates exclude escaping values. Construction uses separate temporaries,
+    so a candidate with only construction uses needs no persistent field either.
+    """
+    eligible = set(candidates)
+    entries = [chunks(plan, access) for plan in plans]
+    groups = [_connect(runs, access, eligible) if eligible else {} for runs in entries]
+    off_board = frozenset(eligible)
+    routes = tuple(
+        _route(runs, access, parents, off_board, candidates)
+        for runs, parents in zip(entries, groups, strict=True)
+    )
+    return Layout(off_board, routes)

@@ -1,6 +1,6 @@
 """Storage decisions for runtime plans sharing a board."""
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from random import Random
 
 import pytest
@@ -36,40 +36,89 @@ b = OutputRef(0, "b")
 c = OutputRef(1, "a")
 
 
-def test_chunks_preserve_nesting_across_cuts_and_skip_empty_runs() -> None:
+def _executed(schedule: ExecutionPlan, mask: int) -> Iterator[NodeId]:
+    """Interpret the original tree, including synthetic markers and empty frames."""
+    todo = list(reversed(schedule.root))
+    while todo:
+        item = todo.pop()
+        if isinstance(item, NodeItem):
+            yield item.node_id
+        elif isinstance(item, ExecutionFrame) and mask & (1 << item.event_id):
+            todo.extend(reversed(item.items))
+
+
+def _taken(runs: tuple[Chunk, ...], mask: int) -> Iterator[Chunk]:
+    index: int | None = 0 if runs else None
+    while index is not None:
+        run = runs[index]
+        yield run
+        taken = run.event is None or mask & (1 << run.event)
+        target = run.next if taken else run.skip
+        assert target is None or target > index
+        index = target
+
+
+def test_continuations_preserve_cuts_and_prune_empty_frames_before_splitting() -> None:
     schedule = plan(
         cut,
         call(1),
+        frame(3, cut, frame(2, call(9))),
         call(2),
-        frame(7, call(3), frame(8, cut, call(4), cut, cut, call(5)), call(6)),
+        frame(0, call(3), frame(1, cut, call(4), cut, cut, call(5)), call(6)),
         call(7),
-        frame(9),
+        frame(2),
         call(8),
         cut,
     )
-    e, f = EventId(7), EventId(8)
-    assert chunks(schedule) == (
-        Chunk((NodeId(1), NodeId(2)), ()),
-        Chunk((NodeId(3),), (e,)),
-        Chunk((NodeId(4),), (e, f)),
-        Chunk((NodeId(5),), (e, f)),
-        Chunk((NodeId(6),), (e,)),
-        Chunk((NodeId(7),), ()),
-        Chunk((NodeId(8),), ()),
+    access: dict[NodeId, Access | None] = dict.fromkeys(schedule.all_nodes(), Access())
+    access[NodeId(9)] = None
+    assert chunks(schedule, access) == (
+        Chunk((NodeId(1), NodeId(2)), 1, EventId(0), 5),
+        Chunk((NodeId(3),), 2, EventId(1), 4),
+        Chunk((NodeId(4),), 3),
+        Chunk((NodeId(5),), 4),
+        Chunk((NodeId(6),), 5),
+        Chunk((NodeId(7), NodeId(8)), None),
     )
+    assert not chunks(plan(cut, frame(1, call(9)), cut), access)
+
+
+def test_leading_adjacent_and_reopened_tests_match_tree_on_every_mask() -> None:
+    schedule = plan(
+        frame(0, frame(1, call(0)), call(1)),
+        frame(2, call(2), cut, call(3)),
+        frame(0, call(4)),
+        frame(1, cut, call(5)),
+        frame(2),
+        call(6),
+        frame(1, frame(2, call(7))),
+    )
+    access: dict[NodeId, Access | None] = dict.fromkeys(schedule.all_nodes(), Access())
+    access[NodeId(5)] = None
+    runs = chunks(schedule, access)
+    for mask in range(8):
+        expected = [node for node in _executed(schedule, mask) if access[node] is not None]
+        assert [node for run in _taken(runs, mask) for node in run.calls] == expected
 
 
 def test_deep_frames_are_iterative() -> None:
     item: ExecutionItem = call(0)
-    events = tuple(map(EventId, range(2000)))
-    for event in reversed(events):
+    for event in reversed(range(2000)):
         item = frame(event, item)
-    assert chunks(plan(item)) == (Chunk((NodeId(0),), events),)
+    schedule = plan(item, call(1))
+    access = {NodeId(0): Access(writes=(a,)), NodeId(1): Access(reads=(a,))}
+    layout = plan_storage([schedule], access, {a: "f64"})
+    assert not layout.off_board
+    runs = layout.entries[0].chunks
+    all_fired = (1 << 2000) - 1
+    for mask in (0, all_fired, all_fired ^ (1 << 1000)):
+        actual = [node for run in _taken(runs, mask) for node in run.calls]
+        assert actual == list(_executed(schedule, mask))
 
 
 def test_missing_access_is_not_an_empty_synthetic_call() -> None:
     with pytest.raises(KeyError, match="42"):
-        plan_storage([plan(call(42))], {}, [])
+        plan_storage([plan(frame(1, call(42)))], {}, {})
 
 
 @pytest.mark.parametrize(
@@ -79,6 +128,7 @@ def test_missing_access_is_not_an_empty_synthetic_call() -> None:
         plan(frame(7, frame(8, call(1))), frame(8, call(2))),  # missing outer guard
         plan(call(2), call(1)),  # late writer
         plan(call(3)),  # same-call write is not earlier
+        plan(call(1), cut, call(3)),  # replacing the object would invalidate the input
         plan(call(2)),  # group holding the reader alone
     ],
 )
@@ -88,131 +138,213 @@ def test_one_uncovered_read_pins_every_entry(schedule: ExecutionPlan) -> None:
         NodeId(2): Access(reads=(a,)),
         NodeId(3): Access(reads=(a,), writes=(a,)),
     }
-    layout = plan_storage([plan(call(1), cut, call(2)), schedule], access, [a])
+    layout = plan_storage([plan(call(1), cut, call(2)), schedule], access, {a: "f64"})
     assert not layout.off_board
-    assert all(not entry.local and not entry.slots for entry in layout.entries)
+    assert all(not entry.slots and not entry.typed_slots for entry in layout.entries)
 
 
-def test_reopened_frame_covers_nested_reader_despite_another_optional_writer() -> None:
-    schedule = plan(frame(7, call(1)), frame(9, call(2)), frame(8, frame(7, call(3))))
+def test_transitive_implication_uses_all_physical_writers_not_the_join() -> None:
+    # Both writers of 3 are enclosed by 0 but have unrelated innermost tests.
+    # Event 4 therefore guarantees 0, not 1 or 2, even outside those frames.
+    schedule = ExecutionPlan(
+        (
+            frame(0, call(1), frame(1, call(2)), frame(2, call(3))),
+            call(4),
+            frame(3, call(5)),
+            frame(4, call(6)),
+        ),
+        {}, {EventId(3): NodeId(4), EventId(4): NodeId(5)}, frozenset(),
+    )
     access = {
         NodeId(1): Access(writes=(a,)),
-        NodeId(2): Access(writes=(a, b)),
-        NodeId(3): Access(reads=(a, b)),
+        NodeId(2): Access(writes=(b,), triggers=(EventId(3),)),
+        NodeId(3): Access(writes=(c,), triggers=(EventId(3),)),
+        NodeId(4): None,
+        NodeId(5): Access(triggers=(EventId(4),)),
+        NodeId(6): Access(reads=(a, b, c)),
     }
-    layout = plan_storage([schedule], access, [a, b])
+    layout = plan_storage([schedule], access, {a: "f64", b: "f64", c: "f64"})
     assert layout.off_board == {a}
-    assert layout.entries[0].slots == {a: 0}
+    slots = layout.entries[0].slots
+    assert slots[NodeId(1), a] == slots[NodeId(6), a]
 
 
-def test_entry_specific_locals_slots_and_absence() -> None:
+def test_independent_trigger_writer_can_fire_without_linked_payload() -> None:
+    # The nominal producer sits under A. B can still fire the physical flag.
+    access = {
+        NodeId(1): Access(writes=(a,), triggers=(EventId(2),)),
+        NodeId(2): Access(triggers=(EventId(2),)),
+        NodeId(3): None,
+        NodeId(4): Access(reads=(a,)),
+    }
+    schedule = ExecutionPlan(
+        (frame(0, call(1)), frame(1, call(2)), frame(0, call(3)), frame(2, call(4))),
+        {}, {EventId(2): NodeId(3)}, frozenset({EventId(0), EventId(1)}),
+    )
+    assert not plan_storage([schedule], access, {a: "f64"}).off_board
+    # A writer in a different entry cannot prove anything here, nor can the marker.
+    absent = plan(frame(0, call(5), call(3)), frame(2, call(4)))
+    access[NodeId(5)] = Access(writes=(a,))
+    only_a = plan(frame(0, call(1)), frame(2, call(4)))
+    assert plan_storage([only_a], access, {a: "f64"}).off_board == {a}
+    assert not plan_storage([only_a, absent], access, {a: "f64"}).off_board
+
+
+def test_write_only_and_construction_only_values_need_no_board_or_scratch() -> None:
+    construction = OutputRef(2, "init")
     access = {
         NodeId(1): Access(writes=(a, b, c)),
         NodeId(2): Access(reads=(a, c)),
         NodeId(3): Access(),
     }
     plans = [plan(call(1), call(2)), plan(call(1), cut, call(2)), plan(call(1)), plan(call(3))]
-    layout = plan_storage(plans, access, [a, b])  # b never read, c pinned by caller
-    assert layout.off_board == {a}
+    layout = plan_storage(plans, access, {a: "f64", b: "f64", construction: "f64"})
+    assert layout.off_board == {a, b, construction}  # c escapes
     local, split, writer, absent = layout.entries
-    assert local.local == {a} and not local.slots
-    assert split.slots == {a: 0} and not split.local
-    assert writer.local == {a} and not writer.slots
-    assert not absent.local and not absent.slots
+    assert not local.slots and not writer.slots and not absent.slots
+    assert set(split.slots) == {(NodeId(1), a), (NodeId(2), a)}
 
 
-def test_closed_intervals_and_lowest_free_slot_per_entry() -> None:
-    access = {
-        NodeId(1): Access(writes=(a,)),
-        NodeId(2): Access(reads=(a,), writes=(b,)),
-        NodeId(3): Access(reads=(b,)),
-        NodeId(4): Access(writes=(c,)),
-        NodeId(5): Access(reads=(c,)),
-    }
-    first = plan(call(1), cut, call(2), cut, call(3), call(4), cut, call(5))
-    second = plan(call(4), call(1), cut, call(2), cut, call(3), call(5))
-    one, two = plan_storage([first, second], access, [c, b, a]).entries
-    assert one.slots == {a: 0, b: 1, c: 0}
-    assert two.slots == {c: 0, a: 1, b: 2}
-
-
-def test_dead_store_after_last_read_extends_lifetime() -> None:
+def test_killing_overwrite_splits_lifetimes_but_optional_writers_share_a_slot() -> None:
     access = {
         NodeId(1): Access(writes=(a,)),
         NodeId(2): Access(reads=(a,)),
         NodeId(3): Access(writes=(b,)),
         NodeId(4): Access(writes=(a,)),
         NodeId(5): Access(reads=(b,)),
+        NodeId(6): Access(writes=(a,)),
+        NodeId(7): Access(writes=(a,)),
+        NodeId(8): Access(reads=(a,)),
     }
-    schedule = plan(call(1), cut, call(2), call(3), cut, call(4), call(5))
-    write_only = plan(call(1), call(3), cut, call(4), call(5))
-    for entry in plan_storage([schedule, write_only], access, [a, b]).entries:
-        assert entry.slots == {a: 0, b: 1}
+    schedule = plan(
+        call(1), cut, call(2), call(3), cut, frame(0, call(4)), call(5),
+        frame(1, call(6)), frame(0, call(7)), frame(1, call(8)),
+    )
+    entry, = plan_storage([schedule], access, {a: "f64", b: "f64"}).entries
+    assert (NodeId(4), a) not in entry.slots  # dead sink, cannot clobber b
+    assert entry.slots[NodeId(1), a] == entry.slots[NodeId(3), b] == entry.slots[NodeId(6), a]
+    assert entry.slots[NodeId(6), a] == entry.slots[NodeId(7), a] == entry.slots[NodeId(8), a]
 
 
-def _executed(items: tuple[ExecutionItem, ...], mask: int) -> Iterator[NodeId]:
-    for item in items:
-        if isinstance(item, NodeItem):
-            yield item.node_id
-        elif isinstance(item, ExecutionFrame) and mask & (1 << item.event_id):
-            yield from _executed(item.items, mask)
+def test_second_definition_can_use_a_different_slot_for_the_same_root() -> None:
+    access = {
+        NodeId(1): Access(writes=(a,)),
+        NodeId(2): Access(reads=(a,)),
+        NodeId(3): Access(writes=(b,)),
+        NodeId(4): Access(writes=(a,)),
+        NodeId(5): Access(reads=(a, b)),
+    }
+    schedule = plan(call(1), cut, call(2), call(3), cut, call(4), cut, call(5))
+    types = {a: "f64", b: "f64"}
+    entry, = plan_storage([schedule], access, types).entries
+    assert entry.slots[NodeId(1), a] == entry.slots[NodeId(3), b]
+    assert entry.slots[NodeId(1), a] != entry.slots[NodeId(4), a]
+    _compare_updates([schedule], access, types)
+
+
+def test_overwrite_guaranteed_only_when_writer_and_reader_both_run() -> None:
+    access = {
+        NodeId(1): Access(writes=(a,)),
+        NodeId(2): Access(writes=(a,)),
+        NodeId(3): Access(writes=(a,)),
+        NodeId(4): Access(reads=(a,)),
+    }
+    schedule = plan(call(1), frame(0, call(2)), frame(0, frame(1, call(3))), frame(1, call(4)))
+    entry, = plan_storage([schedule], access, {a: "f64"}).entries
+    assert (NodeId(2), a) not in entry.slots
+    assert entry.slots[NodeId(1), a] == entry.slots[NodeId(3), a] == entry.slots[NodeId(4), a]
+
+
+def test_mixed_and_type_grouped_slots_keep_same_call_inputs_and_outputs_distinct() -> None:
+    # Big [0,2], double [1,3], double [3,5], Big [4,6]. Mixed coloring alone
+    # would give both slots the footprint of Big. Grouping needs only one Big.
+    d = OutputRef(2, "big")
+    access = {
+        NodeId(0): Access(writes=(a,)),
+        NodeId(1): Access(writes=(b,)),
+        NodeId(2): Access(reads=(a,)),
+        NodeId(3): Access(reads=(b,), writes=(c,)),
+        NodeId(4): Access(writes=(d,)),
+        NodeId(5): Access(reads=(c,)),
+        NodeId(6): Access(reads=(d,)),
+    }
+    overlap = plan(call(0), call(1), cut, call(2), call(3), call(4), cut, call(5), call(6))
+    disjoint = plan(call(0), cut, call(2), call(1), cut, call(3))
+    first, second = plan_storage(
+        [overlap, disjoint], access, {a: "Big", b: "f64", c: "f64", d: "Big"},
+    ).entries
+    assert first.slots.keys() == first.typed_slots.keys()
+    for slots in (first.slots, first.typed_slots):
+        assert slots[NodeId(3), b] != slots[NodeId(3), c]
+    assert first.slots[NodeId(0), a] != first.slots[NodeId(4), d]
+    assert first.typed_slots[NodeId(0), a] == first.typed_slots[NodeId(4), d]
+    assert second.slots[NodeId(0), a] == second.slots[NodeId(1), b]
+    assert second.typed_slots[NodeId(0), a] != second.typed_slots[NodeId(1), b]
+
+
+def _compare_updates(
+    schedules: list[ExecutionPlan], access: Mapping[NodeId, Access], types: dict[OutputRef, str],
+) -> None:
+    layout = plan_storage(schedules, access, types)
+    for typed in (False, True):
+        board = dict.fromkeys(types, -1)
+        persistent = board.copy()
+        for mask in range(8):
+            for group, schedule in enumerate(schedules):
+                entry = layout.entries[group]
+                slots = entry.typed_slots if typed else entry.slots
+                expected: list[int] = []
+                for node in _executed(schedule, mask):
+                    expected.extend(board[v] for v in access[node].reads)
+                    for value in access[node].writes:
+                        board[value] = mask * len(access) + node
+
+                actual = []
+                scratch: dict[int, int] = {}
+                for run in _taken(entry.chunks, mask):
+                    local: dict[OutputRef, int] = {}
+                    for node in run.calls:
+                        for value in access[node].reads:
+                            if value not in layout.off_board:
+                                actual.append(persistent[value])
+                            elif (node, value) in slots:
+                                actual.append(scratch[slots[node, value]])
+                            else:
+                                actual.append(local[value])
+                        for value in access[node].writes:
+                            stamp = mask * len(access) + node
+                            if value not in layout.off_board:
+                                persistent[value] = stamp
+                            elif (node, value) in slots:
+                                scratch[slots[node, value]] = stamp
+                            else:
+                                local[value] = stamp
+                assert actual == expected
 
 
 def test_random_guarded_updates_match_persistent_write_stamps() -> None:
     rng = Random(823)
     values = [OutputRef(i, "out") for i in range(8)]
+    types = {value: "f64" if i % 2 else "point" for i, value in enumerate(values)}
     for _ in range(30):
-        items: list[ExecutionItem] = []
+        schedules = []
         access: dict[NodeId, Access] = {}
-        for i, value in enumerate(values):
-            # Interleave new lifetimes with optional overwrites of earlier values.
-            start = len(access)
-            write = call(start)
-            items.append(frame(rng.randrange(3), write) if rng.randrange(2) else write)
-            access[NodeId(start)] = Access(writes=(value,))
-            previous = values[rng.randrange(i + 1)]
-            if rng.randrange(3):
-                items.append(frame(rng.randrange(3), call(start + 1)))
-                access[NodeId(start + 1)] = Access(writes=(previous,))
-            if rng.randrange(2):
-                items.append(cut)
-            reader = len(access)
-            read = call(reader)
-            items.append(frame(rng.randrange(3), read) if rng.randrange(2) else read)
-            access[NodeId(reader)] = Access(reads=(previous, value))
-
-        schedule = plan(*items)
-        layout = plan_storage([schedule], access, values)
-        entry = layout.entries[0]
-        board = dict.fromkeys(values, -1)
-        persistent = board.copy()
-        for mask in range(8):
-            expected: list[int] = []
-            for node in _executed(schedule.root, mask):
-                expected.extend(board[v] for v in access[node].reads)
-                for value in access[node].writes:
-                    board[value] = mask * len(access) + node
-
-            actual = []
-            scratch: dict[int, int] = {}
-            for run in entry.chunks:
-                if not all(mask & (1 << event) for event in run.guards):
-                    continue
-                local: dict[OutputRef, int] = {}
-                for node in run.calls:
-                    for value in access[node].reads:
-                        if value in entry.local:
-                            actual.append(local[value])
-                        elif value in entry.slots:
-                            actual.append(scratch[entry.slots[value]])
-                        else:
-                            actual.append(persistent[value])
-                    for value in access[node].writes:
-                        stamp = mask * len(access) + node
-                        if value in entry.local:
-                            local[value] = stamp
-                        elif value in entry.slots:
-                            scratch[entry.slots[value]] = stamp
-                        else:
-                            persistent[value] = stamp
-            assert actual == expected
+        for _group in range(2):
+            items: list[ExecutionItem] = []
+            for i, value in enumerate(values):
+                start = len(access)
+                write = call(start)
+                items.append(frame(rng.randrange(3), write) if rng.randrange(2) else write)
+                access[NodeId(start)] = Access(writes=(value,))
+                previous = values[rng.randrange(i + 1)]
+                if rng.randrange(3):
+                    items.append(frame(rng.randrange(3), call(start + 1)))
+                    access[NodeId(start + 1)] = Access(writes=(previous,))
+                if rng.randrange(2):
+                    items.append(cut)
+                reader = len(access)
+                read = call(reader)
+                items.append(frame(rng.randrange(3), read) if rng.randrange(2) else read)
+                access[NodeId(reader)] = Access(reads=(previous, value))
+            schedules.append(plan(*items))
+        _compare_updates(schedules, access, types)
