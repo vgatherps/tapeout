@@ -1,7 +1,8 @@
 """Bindings use plan call IDs, not construction positions or the payload's producer."""
 
+import re
 from dataclasses import replace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -113,7 +114,7 @@ def test_no_id_required_for_an_unguarded_event_output() -> None:
     [
         (replace(_linked(), events={TICK: TICKS}), "missing event binding"),
         (replace(_linked(), events={TICK: TICKS, ALERT: LAST}), "invalid trigger"),
-        (replace(_linked(), events={TICK: PULSE, ALERT: PULSE}), "external event"),
+        (replace(_linked(), events={TICK: PULSE, ALERT: TICKS}), "external event"),
         (replace(_linked(), output_events={"price": LAST}), "invalid output event"),
         (replace(_linked(), output_events={"absent": TICKS}), "invalid output event"),
         (replace(_linked(), aliases={PULSE: Ref(TICKS)}), "event output"),
@@ -241,7 +242,9 @@ def test_in_place_output_and_projected_view_resolve_to_one_buffer_element() -> N
         (replace(STRIDED, count=True), "positive"),
         (replace(STRIDED, source_stride=2**64), "positive"),
         (replace(STRIDED, target=Ref(PRICES, False)), "invalid element index"),
-        (replace(STRIDED, source=Ref(VIEW)), "out of bounds"),
+        (replace(STRIDED, source=Ref(VIEW)), "explicit element indices"),
+        (Copy(Ref(POINT, fields=("x",)), Ref(PRICES, 0), count=2), "explicit element indices"),
+        (Copy(Ref(BOOKS, 0, ("bid", "price")), Ref(VIEW), count=2), "explicit element indices"),
         (Copy(Ref(POINT), Ref(PRICES, 0)), "type mismatch"),
         (Copy(Ref(VIEW), Ref(POINTS, 0, ("y",))), "distinct storage"),
         (Copy(Ref(VIEW), Ref(BOOKS, 0, ("bid", "price"))), "owned buffer"),
@@ -250,6 +253,15 @@ def test_in_place_output_and_projected_view_resolve_to_one_buffer_element() -> N
 def test_copy_checks_physical_locations(copy: Copy, error: str) -> None:
     with pytest.raises(ValueError, match=error):
         check_board(REGISTRY, _copy_board(copy))
+
+
+def test_strided_copy_through_an_indexed_whole_buffer_view() -> None:
+    whole = ViewRef(5)
+    copy = replace(STRIDED, target=Ref(whole, 0))
+    spec = replace(_copy_board(copy), aliases={**_copy_board().aliases, whole: Ref(PRICES)})
+    assert check_board(REGISTRY, spec).access[COPY] == Access(())
+    with pytest.raises(ValueError, match="out of bounds"):
+        check_board(REGISTRY, replace(spec, calls={**spec.calls, COPY: replace(copy, count=3)}))
 
 
 @pytest.mark.parametrize("target", [Ref(BOOKS, 0), Ref(POINTS), Ref(PRICES, 0)])
@@ -430,6 +442,31 @@ def test_group_may_not_add_a_handler_missing_from_propagation() -> None:
         (replace(_linked().propagation, events={ALERT: LOG}), "producer call 13 before"),
         (_sequence(JOIN, JOIN), "duplicate scheduled call 12"),
         (_sequence(NodeId(99)), "missing call binding 99"),
+        (
+            replace(_linked().propagation, root=(
+                NodeItem(COMPUTE), NodeItem(JOIN),
+                ExecutionFrame(ALERT, (ExecutionFrame(TICK, (NodeItem(MARK),)),)),
+            )),
+            "external event 1 nested in 2",
+        ),
+        (
+            replace(_linked().propagation, root=(
+                NodeItem(COMPUTE), NodeItem(JOIN),
+                ExecutionFrame(ALERT, (ExecutionFrame(ALERT, (NodeItem(LOG),)),)),
+            )),
+            "event 2 nested in its own frame",
+        ),
+        (
+            replace(_linked().propagation, external_events=frozenset({TICK, ALERT})),
+            "both external and internal",
+        ),
+        (
+            replace(_linked().propagation, node_types={
+                **_linked().propagation.node_types, MARK: PlainNode(),
+            }),
+            "call 10 changed handler role",
+        ),
+        (replace(_linked().propagation, root=(cast(Any, "junk"),)), "unknown plan item 'junk'"),
     ],
 )
 def test_malformed_group_reports_entry_and_call_or_event(plan: ExecutionPlan, error: str) -> None:
@@ -446,23 +483,66 @@ def test_handler_trigger_is_not_interchangeable_with_another_external() -> None:
         (ExecutionFrame(books, (NodeItem(LOG),)),),
         {LOG: EventHandler(books)}, {}, frozenset({books}),
     )
-    with pytest.raises(ValueError, match="books.*call 13 changed handler trigger"):
+    with pytest.raises(ValueError, match="books.*call 13 changed handler role"):
         check_board(REGISTRY, replace(
             spec, events={**spec.events, books: BOOKS},
             entries={**spec.entries, "books": Entry(plan, ("books",))},
         ))
 
 
-def test_bool_does_not_select_a_real_graph_node() -> None:
+def _ticks(plan: ExecutionPlan) -> BoardSpec:
     spec = _linked()
-    for bad in (
-        replace(spec, calls={**spec.calls, LOG: Method(True, "on_log")}),
-        replace(spec, outputs={"price": Ref(OutputRef(True, "last"))}),
-        replace(spec, events={TICK: TICKS, ALERT: OutputRef(False, "pulse")}),
-        replace(spec, aliases={ViewRef(7): Ref(OutputRef(True, "last"))}),
-    ):
-        with pytest.raises(ValueError, match="invalid graph node ID"):
-            check_board(REGISTRY, bad)
+    return replace(spec, entries={**spec.entries, "ticks": Entry(plan, ("tick",))})
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        replace(_linked(), calls={**_linked().calls, LOG: Method(True, "on_log")}),
+        replace(_linked(), calls={**_linked().calls, NodeId(True): None}),
+        replace(_linked(), outputs={"price": Ref(OutputRef(True, "last"))}),
+        replace(_linked(), events={TICK: TICKS, ALERT: OutputRef(False, "pulse")}),
+        replace(_linked(), events={EventId(True): TICKS, ALERT: PULSE}),
+        replace(_linked(), aliases={ViewRef(7): Ref(OutputRef(True, "last"))}),
+        replace(_copy_board(), buffers={BufferRef(True): Buffer("F64", 1)}),
+        replace(_copy_board(), buffers={BufferRef(-1): Buffer("F64", 1)}),
+        replace(_copy_board(), outputs={"p": Ref(BufferRef(False), 1)}),
+        replace(_copy_board(), aliases={**_copy_board().aliases, ViewRef(True): Ref(PRICES, 0)}),
+        replace(_copy_board(), outputs={"x": Ref(ViewRef(-5))}),
+        replace(_copy_board(), outputs={"x": Ref(ViewRef(2**64))}),
+        replace(_copy_board(), init_copies={1: (NodeId(True),)}),
+        _ticks(_sequence(NodeId(True))),
+        _ticks(replace(_sequence(), root=(NodeItem(NodeId(True)),))),
+        _ticks(replace(_sequence(), root=(ExecutionFrame(EventId(True), ()),))),
+        _ticks(replace(_linked().propagation, events={EventId(True): JOIN})),
+        _ticks(replace(_linked().propagation, node_types={
+            **_linked().propagation.node_types, LOG: EventHandler(EventId(True)),
+        })),
+    ],
+)
+def test_bool_or_out_of_range_id_does_not_select_a_real_binding(spec: BoardSpec) -> None:
+    with pytest.raises(ValueError, match="invalid.*ID|does not name a copy"):
+        check_board(REGISTRY, spec)
+
+
+def test_resolve_rejects_a_bool_node_id() -> None:
+    board = check_board(REGISTRY, _copy_board())
+    with pytest.raises(ValueError, match="invalid ID"):
+        board.resolve(Ref(OutputRef(True, "point")))
+
+
+def test_bound_board_mappings_are_read_only() -> None:
+    board = check_board(REGISTRY, _linked())
+    for mapping in (board.nodes, board.methods, board.access, board.candidates, board.types):
+        with pytest.raises(TypeError):
+            cast(Any, mapping)[PULSE] = "BOGUS"
+
+
+@pytest.mark.parametrize("trigger", [PULSE, TICKS])
+def test_each_event_binds_a_distinct_trigger(trigger: OutputRef | ExternalRef) -> None:
+    spec = _linked()
+    with pytest.raises(ValueError, match=re.escape(f"share trigger {trigger}")):
+        check_board(REGISTRY, replace(spec, events={**spec.events, EventId(99): trigger}))
 
 
 def test_duplicate_physical_method_is_not_a_second_instance() -> None:

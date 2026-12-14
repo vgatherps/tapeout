@@ -7,12 +7,14 @@ import struct
 import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import KW_ONLY, dataclass, field, replace
+from types import MappingProxyType
 from typing import Literal
 
 from tapeout.codegen.registry import MethodSpec, NodeSpec, RegistrySpec, TypeSpec
 from tapeout.emit.storage import Access
 from tapeout.ir.refs import ExternalRef, OutputRef
 from tapeout.sort.types import (
+    CutContinuation,
     EventHandler,
     EventId,
     ExecutionFrame,
@@ -121,9 +123,15 @@ def _project(base: Ref, ref: Ref) -> Ref:
     return Ref(base.base, base.index if ref.index is None else ref.index, base.fields + ref.fields)
 
 
-def _check_output_id(root: _Root) -> None:
-    if isinstance(root, OutputRef) and not _valid_id(root.node_id):
-        raise ValueError(f"invalid graph node ID in {root}")
+def _check_root(root: _Root) -> None:
+    if isinstance(root, OutputRef):
+        i = root.node_id
+    elif isinstance(root, (BufferRef, ViewRef)):
+        i = root.id
+    else:
+        return
+    if not _valid_id(i):
+        raise ValueError(f"invalid ID in {root}")
 
 
 def _flatten(aliases: Mapping[_Alias, Ref]) -> dict[_Alias, Ref]:
@@ -131,8 +139,8 @@ def _flatten(aliases: Mapping[_Alias, Ref]) -> dict[_Alias, Ref]:
     for root in aliases:
         if not isinstance(root, (OutputRef, ViewRef)):
             raise ValueError(f"invalid alias root {root}")
-        _check_output_id(root)
-        _check_output_id(aliases[root].base)
+        _check_root(root)
+        _check_root(aliases[root].base)
         path: dict[_Alias, Ref] = {}
         key: _Root = root
         while isinstance(key, (OutputRef, ViewRef)) and key in aliases and key not in resolved:
@@ -147,7 +155,7 @@ def _flatten(aliases: Mapping[_Alias, Ref]) -> dict[_Alias, Ref]:
     return resolved
 
 
-@dataclass
+@dataclass(frozen=True)
 class _Locations:
     aliases: Mapping[_Alias, Ref]
     fields: Mapping[str, Mapping[str, str]]
@@ -165,12 +173,12 @@ class _Locations:
         self.types[root] = value
 
     def resolve(self, ref: Ref) -> Ref:
+        _check_root(ref.base)
         if isinstance(ref.base, (OutputRef, ViewRef)) and ref.base in self.aliases:
             return _project(self.aliases[ref.base], ref)
         return ref
 
     def location(self, ref: Ref, *, scalar: bool = False) -> tuple[Ref, str]:
-        _check_output_id(ref.base)
         location = self.resolve(ref)
         name = self.types.get(location.base)
         if name is None:
@@ -192,6 +200,8 @@ class _Locations:
         for n in (copy.count, copy.source_stride, copy.target_stride):
             if type(n) is not int or not 0 < n <= sys.maxsize:
                 raise ValueError(f"copy count and strides must be positive integers: {copy}")
+        if copy.count > 1 and (copy.source.index is None or copy.target.index is None):
+            raise ValueError(f"strided copy requires explicit element indices: {copy}")
         src, source_type = self.location(copy.source, scalar=True)
         dst, target_type = self.location(copy.target, scalar=True)
         if not isinstance(dst.base, BufferRef) or dst.index is None:
@@ -204,10 +214,8 @@ class _Locations:
             raise ValueError(f"copy target type {target_type} is not copy assignable: {dst}")
         if copy.count > 1:
             for ref, stride in ((src, copy.source_stride), (dst, copy.target_stride)):
-                if (
-                    ref.index is None
-                    or ref.index + (copy.count - 1) * stride >= self.sizes[ref.base]
-                ):
+                assert ref.index is not None
+                if ref.index + (copy.count - 1) * stride >= self.sizes[ref.base]:
                     raise ValueError(f"copy out of bounds at {ref}")
         if src is copy.source and dst is copy.target:
             return copy
@@ -220,11 +228,8 @@ class BoundBoard:
     methods: Mapping[NodeId, MethodSpec]
     access: Mapping[NodeId, Access | None]
     candidates: Mapping[OutputRef, str]
+    types: Mapping[_Root, str]
     _locations: _Locations
-
-    @property
-    def types(self) -> Mapping[_Root, str]:
-        return self._locations.types
 
     def resolve(self, ref: Ref) -> Ref:
         """Return the physical backing location, including any view projections."""
@@ -244,6 +249,13 @@ def _check_plan(
 ) -> set[NodeId]:
     # An ordering join may be the nominal producer. Every actual writer must run
     # before the first test of the physical flag, even in a different frame.
+    handlers = (r.event for r in plan.node_types.values() if isinstance(r, EventHandler))
+    for i in (*plan.node_types, *plan.events, *plan.events.values(), *plan.external_events,
+              *handlers):
+        if not _valid_id(i):
+            raise ValueError(f"{context} invalid ID {i!r}")
+    if not plan.external_events.isdisjoint(plan.events):
+        raise ValueError(f"{context} events are both external and internal")
     scheduled: set[NodeId] = set()
     invoked: set[Method] = set()
     written: set[EventId] = set()
@@ -256,6 +268,8 @@ def _check_plan(
             stack.pop()
         elif isinstance(item, NodeItem):
             key = item.node_id
+            if not _valid_id(key):
+                raise ValueError(f"{context} invalid call ID {key!r}")
             if key in scheduled:
                 raise ValueError(f"{context} duplicate scheduled call {key}")
             scheduled.add(key)
@@ -269,11 +283,8 @@ def _check_plan(
             if complete is not None:
                 if key not in complete:
                     raise ValueError(f"{context} call {key} absent from propagation")
-                original = spec.propagation.node_types[key]
-                if isinstance(role, EventHandler) and (
-                    not isinstance(original, EventHandler) or role.event != original.event
-                ):
-                    raise ValueError(f"{context} call {key} changed handler trigger")
+                if _handled(role) != _handled(spec.propagation.node_types[key]):
+                    raise ValueError(f"{context} call {key} changed handler role")
             call = spec.calls[key]
             if call is None:
                 continue
@@ -291,10 +302,16 @@ def _check_plan(
                 invoked.add(call)
         elif isinstance(item, ExecutionFrame):
             event = item.event_id
+            if not _valid_id(event):
+                raise ValueError(f"{context} invalid event ID {event!r}")
+            if any(event == enclosing for enclosing, _ in stack):
+                raise ValueError(f"{context} event {event} nested in its own frame")
             trigger = spec.events.get(event)
             if trigger is None:
                 raise ValueError(f"{context} missing event binding {event}")
             if event in plan.external_events:
+                if frame is not None:
+                    raise ValueError(f"{context} external event {event} nested in {frame}")
                 if not isinstance(trigger, ExternalRef) or trigger.name not in clears:
                     raise ValueError(f"{context} must clear external event {event}: {trigger}")
             else:
@@ -312,7 +329,13 @@ def _check_plan(
                     raise ValueError(f"{context} producer {producer} does not write {trigger}")
                 tested.add(event)
             stack.append((event, iter(item.items)))
+        elif not isinstance(item, CutContinuation):
+            raise ValueError(f"{context} unknown plan item {item!r}")
     return scheduled
+
+
+def _handled(role: object) -> EventId | None:
+    return role.event if isinstance(role, EventHandler) else None
 
 
 # Copies at a boundary have negative offsets and precede the instance at offset zero.
@@ -446,7 +469,7 @@ def _bind_storage(
         if type(boundary) is not int or not 0 <= boundary <= len(spec.instances):
             raise ValueError(f"invalid init copy boundary {boundary}")
         for offset, call_id in enumerate(copies, -len(copies)):
-            if not isinstance(spec.calls.get(call_id), Copy):
+            if not _valid_id(call_id) or not isinstance(spec.calls.get(call_id), Copy):
                 raise ValueError(f"init copy {call_id} does not name a copy")
             if call_id in init.order:
                 raise ValueError(f"duplicate init copy {call_id}")
@@ -466,14 +489,10 @@ def _bind_storage(
 
 def _bind_calls(
     spec: BoardSpec, runtime: Mapping[Method, MethodSpec], locations: _Locations,
-    copies: Mapping[NodeId, Copy],
+    copies: Mapping[NodeId, Copy], events: Mapping[_Trigger, EventId],
 ) -> tuple[dict[NodeId, MethodSpec], dict[NodeId, Access | None]]:
     methods: dict[NodeId, MethodSpec] = {}
     access: dict[NodeId, Access | None] = {}
-    events: dict[OutputRef, list[EventId]] = {}
-    for event, trigger in spec.events.items():
-        if isinstance(trigger, OutputRef):
-            events.setdefault(trigger, []).append(event)
     for key, call in spec.calls.items():
         if call is None:
             access[key] = None
@@ -496,8 +515,8 @@ def _bind_calls(
                     root = OutputRef(call.instance, port.name)
                     if root not in spec.aliases:
                         writes.append(root)
-                    if port.kind == "event":
-                        triggers.extend(events.get(root, ()))
+                    if port.kind == "event" and root in events:
+                        triggers.append(events[root])
                 elif port.kind != "param":
                     source = locations.resolve(instance.reads[port.name]).base
                     if isinstance(source, OutputRef):
@@ -562,10 +581,13 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
     for name, i in spec.unique_names.items():
         if not _valid_id(i) or (i not in spec.instances and i not in spec.dead_params):
             raise ValueError(f"unknown node {i} for unique name {name!r}")
+    for i in (*spec.calls, *spec.events):
+        if not _valid_id(i):
+            raise ValueError(f"invalid call or event ID {i!r}")
 
     types = registry.type_map()
     fields = {t.name: {f.name: f.type for f in t.fields} for t in registry.types}
-    locations = _Locations(_flatten(spec.aliases), fields)
+    locations = _Locations(MappingProxyType(_flatten(spec.aliases)), fields)
     triggers: set[_Trigger] = set()
     for name, external in spec.externals.items():
         locations.add(ExternalRef(name), external)
@@ -573,6 +595,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
     for key, buffer in spec.buffers.items():
         if not isinstance(key, BufferRef):
             raise ValueError(f"expected BufferRef for owned buffer {key}")
+        _check_root(key)
         locations.add(key, buffer)
 
     definitions = {node.name: node for node in registry.nodes}
@@ -613,14 +636,20 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
         if isinstance(base, OutputRef):
             candidates.pop(base, None)
     for name, trigger in spec.output_events.items():
-        _check_output_id(trigger)
+        _check_root(trigger)
         if name not in spec.outputs or trigger not in triggers:
             raise ValueError(f"invalid output event {name!r}: {trigger}")
+    events: dict[_Trigger, EventId] = {}
     for event, trigger in spec.events.items():
-        _check_output_id(trigger)
+        _check_root(trigger)
         if trigger not in triggers:
             raise ValueError(f"invalid trigger for event {event}: {trigger}")
-    methods, access = _bind_calls(spec, runtime, locations, init.copies)
-    board = BoundBoard(nodes, methods, access, candidates, locations)
+        if (other := events.setdefault(trigger, event)) != event:
+            raise ValueError(f"events {other} and {event} share trigger {trigger}")
+    methods, access = _bind_calls(spec, runtime, locations, init.copies, events)
+    board = BoundBoard(
+        MappingProxyType(nodes), MappingProxyType(methods), MappingProxyType(access),
+        MappingProxyType(candidates), MappingProxyType(locations.types), locations,
+    )
     _check_schedules(spec, board, runtime)
     return board
