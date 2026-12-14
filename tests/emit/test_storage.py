@@ -201,6 +201,19 @@ def test_sparse_reopened_event_reuses_its_guard() -> None:
     assert layout.entries[0].slots.keys() == {a}
 
 
+def test_independent_sibling_guards_do_not_cover_each_other() -> None:
+    values = [OutputRef(i, "value") for i in range(128)]
+    access: dict[NodeId, Access | None] = {}
+    frames = []
+    for i, value in enumerate(values):
+        access[NodeId(2 * i)] = Access(writes=(value,))
+        access[NodeId(2 * i + 1)] = Access(reads=(value, values[0]))
+        frames.append(frame(i, call(2 * i), cut, call(2 * i + 1)))
+    layout = plan_storage([plan(*frames)], access, dict.fromkeys(values, "f64"))
+    assert layout.off_board == set(values[1:])
+    assert layout.entries[0].slots.keys() == layout.off_board
+
+
 def test_deep_trigger_chain_implies_its_first_writer() -> None:
     depth = 2000
     access = {NodeId(depth): Access(reads=(a,))}

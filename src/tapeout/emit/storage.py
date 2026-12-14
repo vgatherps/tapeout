@@ -112,12 +112,27 @@ def chunks(plan: ExecutionPlan, access: Mapping[NodeId, Access | None]) -> tuple
 type _Position = tuple[int, int]
 
 
+# Keep a lone event as its bit index. Materializing 1 << index for every
+# independent sibling would retain quadratic space even at depth one.
+type _Guards = int | tuple[int]
+
+
+def _bits(guards: _Guards) -> int:
+    return guards if isinstance(guards, int) else 1 << guards[0]
+
+
 @dataclass
 class _Lifetime:
     value: OutputRef
     first: _Position
     last: _Position
-    guards: int
+    guards: _Guards
+
+    def covered_by(self, guards: _Guards) -> bool:
+        if self.guards == guards or not self.guards:
+            return True
+        required = _bits(self.guards)
+        return required & _bits(guards) == required
 
 
 def _lifetimes(
@@ -126,9 +141,9 @@ def _lifetimes(
 ) -> dict[OutputRef, _Lifetime]:
     lives: dict[OutputRef, _Lifetime] = {}
     tested: dict[EventId, int] = {}
-    implied: dict[EventId, int] = {}
-    frames: list[tuple[int | None, int]] = []
-    guards = 0
+    implied: dict[EventId, _Guards] = {}
+    frames: list[tuple[int | None, _Guards]] = []
+    guards: _Guards = 0
     for i, run in enumerate(runs):
         while frames and frames[-1][0] == i:
             _, guards = frames.pop()
@@ -142,14 +157,16 @@ def _lifetimes(
                     raise ValueError(f"Call {call} writes external event {event}")
                 if event in tested:
                     raise ValueError(f"Call {call} writes event {event} after its first test")
-                implied[event] = implied[event] & guards if event in implied else guards
+                previous = implied.setdefault(event, guards)
+                if previous != guards:
+                    implied[event] = _bits(previous) & _bits(guards)
 
             # Read before writing: the call cannot supply its own input.
             for value in action.reads:
                 if value not in eligible:
                     continue
                 life = lives.get(value)
-                if life is None or life.guards & guards != life.guards:
+                if life is None or not life.covered_by(guards):
                     eligible.remove(value)  # May need a previous update's value.
                 else:
                     life.last = i, j
@@ -165,7 +182,8 @@ def _lifetimes(
         if run.event is not None:
             frames.append((run.skip, guards))
             bit = tested.setdefault(run.event, len(tested))
-            guards |= (1 << bit) | implied.get(run.event, 0)
+            outer = _bits(guards) | _bits(implied.get(run.event, 0))
+            guards = outer | (1 << bit) if outer else (bit,)
     return lives
 
 
