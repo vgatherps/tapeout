@@ -16,6 +16,11 @@ UndefinedBehaviorSanitizer.
 CMake fetches [reflect-cpp](https://github.com/munich-data-engineering/reflect-cpp) headers for
 registration. For offline builds set `-DFETCHCONTENT_SOURCE_DIR_REFLECTCPP=/path/to/reflect-cpp`.
 
+`pytest tests/emit` compiles generated boards with `CXX` and `CXXFLAGS`. Set `CXXFLAGS=-I/path/to/include`
+if `nlohmann/json.hpp` isn't on the compiler's default include path. Tests read the checked-in example
+registry by default. To use the freshly built registry, run `build/cpp/tests/dump_test_registry > build/nodes.json`
+and set `TAPEOUT_TEST_REGISTRY=build/nodes.json`.
+
 ## Declaring and registering C++ nodes
 
 Include `<tapeout/node.hpp>` in the public header. Inside a node, list its methods in call-table order:

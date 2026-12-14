@@ -1,11 +1,28 @@
-# Execution and storage
+# Generate a board
 
-[Bind the board](BINDINGS.md) to resolve output projections and check that each gather element has at most one writer. Pass the validated runtime plans, `board.access` and `board.candidates` to [`plan_storage`](storage.py). Only non-escaping outputs overwritten on every call qualify. A conditional `EventOut` can return without firing. Construction has separate temporaries.
+[`emit_board(registry, spec, name="prices")`](board.py) returns a mapping of filenames to C++20 sources and linker export files. Write each board to its own directory. The registry comes from `tapeout.codegen.load_registry`; [binding a board](BINDINGS.md) covers construction order, propagation and runtime groups.
 
-Start each nonempty entry at chunk 0. After its calls, follow `next` unless `event` is present and false, in which case follow `skip`. A missing target returns. Every real writer of a trigger must precede its first test; the flag must remain stable after that.
+Register `tapeout::RuntimeConstantF32` or `tapeout::RuntimeConstantF64` from `<tapeout/constant.hpp>` for a `value` parameter and an `output` initialized at creation. `StructuralConstant` fixes the value at generation instead. It has no parameter or mutable storage.
 
-An output stays on the board if distinct calls write it or any read can run without an earlier write in that entry. The same writer can appear in several entries. A trigger can have several writers; firing guarantees only the conditions common to all of them.
+## Compile and link
 
-For each `off_board` output, look up its `OutputRef` in the entry's read-only slots. A missing key means a chunk local, including dead results. The mixed and type-grouped maps cover the same outputs. Choose the smaller layout using the target compiler's sizes and alignment.
+Use the same compiler, target, include roots and `NDEBUG` setting for the whole bundle and any out-of-line methods. Use `-std=c++20 -fPIC -fvisibility=hidden -fvisibility-inlines-hidden -fno-lto`. Add the Tapeout, node and nlohmann/json include roots with `-I`. Generated sibling headers use quoted includes. Compile `create.cpp` at `-O0` and all other sources at `-O2`, including `init.cpp` so its copies of node methods are optimized too. The chunk files can compile in parallel. `chunks_per_tu` defaults to 16; the compiler must support `musttail`.
 
-[`test_storage.py`](../../../tests/emit/test_storage.py) compares the continuations and both storage choices with a direct interpreter of the original schedules.
+- For a shared library, use `-Wl,-exported_symbols_list,exports.list` on macOS or `-Wl,--version-script=exports.map` on ELF. With GCC 15 or 16 on macOS, also pass `-nodefaultexport` when linking to avoid exporting GCC runtime helpers. When supported, compile with `-fno-gnu-unique` so a library can unload. Look up `tapeout_board_v1` after loading.
+- For an ordinary link, pass `shared=False` and distinct board names. Compile the source from `emit_catalog(names)` once and link it with the boards. Find each descriptor by name in `tapeout_boards`.
+
+With Apple Clang and AddressSanitizer, compile shared objects with `-fsanitize-address-use-odr-indicator`. This lets ASan distinguish identically named descriptors in separate `RTLD_LOCAL` libraries.
+
+Hosts include only [`<tapeout/board.h>`](../../../cpp/include/tapeout/board.h). Create each instance with a JSON array, for example `[{"node_id":9,"value":10}]` or `[]` without parameters. Use the original graph ID or an explicit `unique_name` selector. Supply each live parameter once. Known eliminated parameters are ignored; unknown IDs and structural overrides are errors. See [creation tests](../../../tests/emit/test_abi.py).
+
+Bind handles once. Write the input, call `tapeout_mark`, then run a group. Read outputs and event flags before cleanup. The next mark or group also finishes pending cleanup. If a group fails, its flags are still pending and state changes are not rolled back. Do not run an instance concurrently or retain its handles after destruction. Destroy all instances before unloading.
+
+## Execution and storage
+
+Supply an `ExecutionPlan` with `CutContinuation` markers where the sorter wants to split straight-line work. Only the sorter owns that decision. Tail calls bound the number of active frames, not the stack space needed by one chunk. `chunks_per_tu` changes file grouping only.
+
+[`plan_storage`](storage.py) lowers validated runtime plans to forward continuations. Each nonempty entry starts at chunk 0. After its calls, follow `next` unless `event` is present and false, in which case follow `skip`. A missing target returns. Every writer of a flag must precede its first test.
+
+`Out` may retain a value. `EphemeralOut` must set or invalidate the entire output on every call. Port references cannot escape a call. [Rendering](render.py) keeps exposed values and any potentially unwritten reads on the board. Other outputs use chunk locals or fixed scratch. The target compiler chooses the smaller of mixed and type-grouped layouts per entry. Construction uses separate temporary storage. Use `reuse=False` for comparison.
+
+See [construction](../../../tests/emit/test_construction.py), [group execution](../../../tests/emit/test_execution.py), [storage planning](../../../tests/emit/test_storage.py), [scratch reuse](../../../tests/emit/test_scratch.py), [native lifetimes](../../../tests/emit/test_native.py) and [loading](../../../tests/emit/test_loader.py).
