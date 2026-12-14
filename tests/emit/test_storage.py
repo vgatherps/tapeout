@@ -201,16 +201,20 @@ def test_sparse_reopened_event_reuses_its_guard() -> None:
     assert layout.entries[0].slots.keys() == {a}
 
 
-def test_independent_sibling_guards_do_not_cover_each_other() -> None:
+def test_sibling_guards_imply_the_shared_tick_but_not_each_other() -> None:
     values = [OutputRef(i, "value") for i in range(128)]
-    access: dict[NodeId, Access | None] = {}
-    frames = []
+    tick = OutputRef(0, "tick")
+    access: dict[NodeId, Access | None] = {
+        NodeId(0): Access(writes=(tick,), triggers=tuple(EventId(i) for i in range(len(values))))
+    }
+    frames = [frame(1000, call(0))]
     for i, value in enumerate(values):
-        access[NodeId(2 * i)] = Access(writes=(value,))
-        access[NodeId(2 * i + 1)] = Access(reads=(value, values[0]))
-        frames.append(frame(i, call(2 * i), cut, call(2 * i + 1)))
-    layout = plan_storage([plan(*frames)], access, dict.fromkeys(values, "f64"))
-    assert layout.off_board == set(values[1:])
+        writer = 2 * i + 1
+        access[NodeId(writer)] = Access(writes=(value,))
+        access[NodeId(writer + 1)] = Access(reads=(tick, value, values[0]))
+        frames.append(frame(i, call(writer), cut, call(writer + 1)))
+    layout = plan_storage([plan(*frames)], access, dict.fromkeys([tick, *values], "f64"))
+    assert layout.off_board == {tick, *values[1:]}
     assert layout.entries[0].slots.keys() == layout.off_board
 
 

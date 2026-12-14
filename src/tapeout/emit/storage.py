@@ -112,13 +112,16 @@ def chunks(plan: ExecutionPlan, access: Mapping[NodeId, Access | None]) -> tuple
 type _Position = tuple[int, int]
 
 
-# Keep a lone event as its bit index. Materializing 1 << index for every
-# independent sibling would retain quadratic space even at depth one.
-type _Guards = int | tuple[int]
+# Keep the frame's bit index separate from the enclosing and implied guards.
+# Retaining a full-width mask for every sibling costs quadratic space.
+type _Guards = int | tuple[int, int]
 
 
 def _bits(guards: _Guards) -> int:
-    return guards if isinstance(guards, int) else 1 << guards[0]
+    if isinstance(guards, int):
+        return guards
+    outer, bit = guards
+    return outer | (1 << bit)
 
 
 @dataclass
@@ -182,8 +185,7 @@ def _lifetimes(
         if run.event is not None:
             frames.append((run.skip, guards))
             bit = tested.setdefault(run.event, len(tested))
-            outer = _bits(guards) | _bits(implied.get(run.event, 0))
-            guards = outer | (1 << bit) if outer else (bit,)
+            guards = (_bits(guards) | _bits(implied.get(run.event, 0)), bit)
     return lives
 
 
