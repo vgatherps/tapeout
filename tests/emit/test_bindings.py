@@ -360,8 +360,17 @@ def test_init_can_read_a_copied_buffer_but_not_a_later_instance() -> None:
     # The early copy alone is legal. An initializer depending on it also needs
     # the pointed-to field to have been supplied during construction.
     copy = Copy(Ref(VIEW), seed_input)
+    assert check_board(registry, _copy_board(copy)).type_of(seed_input) == "F64"
     with pytest.raises(ValueError, match="without an initializing writer"):
         check_board(registry, replace(spec, calls={**spec.calls, COPY: copy}))
+
+
+def test_default_group_is_required_and_clears_every_external() -> None:
+    spec = _copy_board()
+    with pytest.raises(ValueError, match="missing default entry"):
+        check_board(REGISTRY, replace(spec, entries={}))
+    with pytest.raises(ValueError, match="default entry must clear"):
+        check_board(REGISTRY, replace(spec, entries={"all": Entry(spec.propagation, ())}))
 
 
 def test_sparse_identical_instances_remain_distinct_and_escape_through_views() -> None:

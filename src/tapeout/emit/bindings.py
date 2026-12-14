@@ -519,7 +519,8 @@ def _check_schedules(
                 raise ValueError(f"propagation missing compute call {key}: {call}")
             computes.discard(call)
     if computes:
-        raise ValueError(f"missing compute binding for {next(iter(computes))}")
+        missing = next(call for call in runtime if call in computes)
+        raise ValueError(f"missing compute binding for {missing}")
     for name, entry in spec.entries.items():
         clears = set(entry.clears)
         if len(clears) != len(entry.clears) or not clears <= spec.externals.keys():
@@ -535,7 +536,9 @@ def _check_constant(i: int, constant: StructuralConstant, types: Mapping[str, Ty
     ):
         raise ValueError(f"invalid structural constant type {constant.type!r} at instance {i}")
     if not isinstance(value, float) or not math.isfinite(value):
-        raise ValueError(f"structural constant at instance {i} must be a finite float")
+        raise ValueError(
+            f"structural constant at instance {i} must be a finite float, got {value!r}"
+        )
     if constant.type == "F32":
         try:
             struct.pack(">f", value)
