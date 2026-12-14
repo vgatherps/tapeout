@@ -54,10 +54,12 @@ def _configuration(render: Render, ns: str) -> dict[str, str]:
             continue
         if schema.cpp_header is not None:
             headers.add(schema.cpp_header)
-        elif schema.type == "string":
+        elif schema.cpp_type == "std::string":
             headers.add("string")
-        elif schema.type in ("i64", "u64"):
+        elif schema.cpp_type in ("std::int64_t", "std::uint64_t"):
             headers.add("cstdint")
+        elif schema.cpp_type not in ("double", "float", "bool"):
+            headers.add(node.cpp_header)  # User-defined scalar alias.
         if not members:
             create.append("    std::unique_ptr<Params> config(new Params{")
         t = cpp_type(schema.cpp_type)

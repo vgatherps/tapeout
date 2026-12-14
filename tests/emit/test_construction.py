@@ -130,15 +130,6 @@ struct Zero {
     void compute(Output out) { out.set(x); }
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Zero, compute)>;
 };
-struct Seed {
-    static Seed init(tapeout::Param<double, "start"> start, Output out) {
-        out.set(*start);
-        return {};
-    }
-    static void compute(Output out) { out.set(42); }
-    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, Seed, init),
-                                             TAPEOUT_METHOD(compute, Seed, compute)>;
-};
 struct Params { double bias; };
 struct Board {
     const double saved;
@@ -156,6 +147,21 @@ struct Board {
         TAPEOUT_OVERLOAD(compute, Board, compute, Selected)>;
 };
 """)
+    (tmp_path / "seed.hpp").write_text("""\
+#pragma once
+#include <tapeout/node.hpp>
+using Start = double;
+struct Seed {
+    using Output = tapeout::Out<double, "value">;
+    static Seed init(tapeout::Param<Start, "start"> start, Output out) {
+        out.set(*start);
+        return {};
+    }
+    static void compute(Output out) { out.set(42); }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, Seed, init),
+                                             TAPEOUT_METHOD(compute, Seed, compute)>;
+};
+""")
     output = {"name": "value", "kind": "scalar", "type": "F64", "access": "write"}
     compute = {"kind": "compute", "name": "compute", "static": False, "ports": [output]}
     registry = load_registry({
@@ -167,8 +173,8 @@ struct Board {
                 "has_state": True, "methods": [compute],
             },
             {
-                "name": "Seed", "cpp_type": "Seed", "cpp_header": "nodes.hpp",
-                "params": {"cpp_type": "double", "type": "f64"},
+                "name": "Seed", "cpp_type": "Seed", "cpp_header": "seed.hpp",
+                "params": {"cpp_type": "Start", "type": "f64"},
                 "methods": [
                     {"kind": "init", "name": "init", "static": True, "ports": [
                         {"name": "start", "kind": "param", "type": "f64", "access": "read"},

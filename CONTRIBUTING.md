@@ -18,8 +18,9 @@ registration. For offline builds set `-DFETCHCONTENT_SOURCE_DIR_REFLECTCPP=/path
 
 After configuring CMake, `pytest tests/emit` compiles generated boards with `CXX` (default `clang++`)
 and `CXXFLAGS`. Add include paths to `CXXFLAGS` for `nlohmann/json.hpp` if needed, and for
-reflect-cpp if you configured outside `build/`. Tests read the checked-in example
-registry by default. To use the freshly built registry, run `build/cpp/tests/dump_test_registry > build/nodes.json`
+reflect-cpp if you used another build directory or `FETCHCONTENT_SOURCE_DIR_REFLECTCPP`.
+Tests use the checked-in example registry by default. To use a fresh dump, run
+`build/cpp/tests/dump_test_registry > build/nodes.json`
 and set `TAPEOUT_TEST_REGISTRY=build/nodes.json`.
 
 ## Declaring and registering C++ nodes
