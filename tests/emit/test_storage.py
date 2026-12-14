@@ -36,23 +36,23 @@ b = OutputRef(0, "b")
 c = OutputRef(1, "a")
 
 
-def _executed(schedule: ExecutionPlan, mask: int) -> Iterator[NodeId]:
+def _executed(schedule: ExecutionPlan, fired: set[EventId]) -> Iterator[NodeId]:
     """Interpret the original tree, including synthetic markers and empty frames."""
     todo = list(reversed(schedule.root))
     while todo:
         item = todo.pop()
         if isinstance(item, NodeItem):
             yield item.node_id
-        elif isinstance(item, ExecutionFrame) and mask & (1 << item.event_id):
+        elif isinstance(item, ExecutionFrame) and item.event_id in fired:
             todo.extend(reversed(item.items))
 
 
-def _taken(runs: tuple[Chunk, ...], mask: int) -> Iterator[Chunk]:
+def _taken(runs: tuple[Chunk, ...], fired: set[EventId]) -> Iterator[Chunk]:
     index: int | None = 0 if runs else None
     while index is not None:
         run = runs[index]
         yield run
-        taken = run.event is None or mask & (1 << run.event)
+        taken = run.event is None or run.event in fired
         target = run.next if taken else run.skip
         assert target is None or target > index
         index = target
@@ -97,8 +97,9 @@ def test_leading_adjacent_and_reopened_tests_match_tree_on_every_mask() -> None:
     access[NodeId(5)] = None
     runs = chunks(schedule, access)
     for mask in range(8):
-        expected = [node for node in _executed(schedule, mask) if access[node] is not None]
-        assert [node for run in _taken(runs, mask) for node in run.calls] == expected
+        fired = {EventId(i) for i in range(3) if mask & (1 << i)}
+        expected = [node for node in _executed(schedule, fired) if access[node] is not None]
+        assert [node for run in _taken(runs, fired) for node in run.calls] == expected
 
 
 def test_deep_frames_are_iterative() -> None:
@@ -110,10 +111,10 @@ def test_deep_frames_are_iterative() -> None:
     layout = plan_storage([schedule], access, {a: "f64"})
     assert not layout.off_board
     runs = layout.entries[0].chunks
-    all_fired = (1 << 2000) - 1
-    for mask in (0, all_fired, all_fired ^ (1 << 1000)):
-        actual = [node for run in _taken(runs, mask) for node in run.calls]
-        assert actual == list(_executed(schedule, mask))
+    all_fired = set(map(EventId, range(2000)))
+    for fired in (set[EventId](), all_fired, all_fired - {EventId(1000)}):
+        actual = [node for run in _taken(runs, fired) for node in run.calls]
+        assert actual == list(_executed(schedule, fired))
 
 
 def test_missing_access_is_not_an_empty_synthetic_call() -> None:
@@ -185,6 +186,7 @@ def test_alternative_trigger_writers_each_overwrite_the_payload() -> None:
         slots = layout.entries[0].slots
         assert (NodeId(0), a) not in slots  # overwritten on every path to a read
         assert len({slots[NodeId(i), a] for i in range(1, 5)}) == 1
+        _compare_updates([entry], access, {a: "f64"})
 
 
 def test_deep_trigger_chain_implies_its_first_writer() -> None:
@@ -285,6 +287,7 @@ def test_overwrite_guaranteed_only_when_writer_and_reader_both_run() -> None:
     entry, = plan_storage([schedule], access, {a: "f64"}).entries
     assert (NodeId(2), a) not in entry.slots
     assert entry.slots[NodeId(1), a] == entry.slots[NodeId(3), a] == entry.slots[NodeId(4), a]
+    _compare_updates([schedule], access, {a: "f64"})
 
 
 def test_mixed_and_type_grouped_slots_keep_same_call_inputs_and_outputs_distinct() -> None:
@@ -312,12 +315,14 @@ def test_mixed_and_type_grouped_slots_keep_same_call_inputs_and_outputs_distinct
     assert first.typed_slots[NodeId(0), a] == first.typed_slots[NodeId(4), d]
     assert second.slots[NodeId(0), a] == second.slots[NodeId(1), b]
     assert second.typed_slots[NodeId(0), a] != second.typed_slots[NodeId(1), b]
+    _compare_updates([overlap, disjoint], access, {a: "Big", b: "f64", c: "f64", d: "Big"})
 
 
 def _compare_updates(
     schedules: list[ExecutionPlan], access: Mapping[NodeId, Access], types: dict[OutputRef, str],
 ) -> None:
     layout = plan_storage(schedules, access, types)
+    internal = {e for action in access.values() for e in action.triggers}
     for typed in (False, True):
         board = dict.fromkeys(types, -1)
         persistent = board.copy()
@@ -326,16 +331,21 @@ def _compare_updates(
                 entry = layout.entries[group]
                 slots = entry.typed_slots if typed else entry.slots
                 expected: list[int] = []
-                for node in _executed(schedule, mask):
+                external = {EventId(i) for i in range(3) if mask & (1 << i)} - internal
+                fired = external.copy()
+                for node in _executed(schedule, fired):
+                    fired.update(access[node].triggers)
                     expected.extend(board[v] for v in access[node].reads)
                     for value in access[node].writes:
                         board[value] = mask * len(access) + node
 
                 actual = []
                 scratch: dict[int, int] = {}
-                for run in _taken(entry.chunks, mask):
+                fired = external.copy()
+                for run in _taken(entry.chunks, fired):
                     local: dict[OutputRef, int] = {}
                     for node in run.calls:
+                        fired.update(access[node].triggers)
                         for value in access[node].reads:
                             if value not in layout.off_board:
                                 actual.append(persistent[value])
@@ -367,7 +377,8 @@ def test_random_guarded_updates_match_persistent_write_stamps() -> None:
                 start = len(access)
                 write = call(start)
                 items.append(frame(rng.randrange(3), write) if rng.randrange(2) else write)
-                access[NodeId(start)] = Access(writes=(value,))
+                trigger = EventId(i + 3)
+                access[NodeId(start)] = Access(writes=(value,), triggers=(trigger,))
                 previous = values[rng.randrange(i + 1)]
                 if rng.randrange(3):
                     items.append(frame(rng.randrange(3), call(start + 1)))
@@ -376,7 +387,13 @@ def test_random_guarded_updates_match_persistent_write_stamps() -> None:
                     items.append(cut)
                 reader = len(access)
                 read = call(reader)
-                items.append(frame(rng.randrange(3), read) if rng.randrange(2) else read)
+                if rng.randrange(2):
+                    read_guard = frame(trigger, read)
+                    if rng.randrange(2):
+                        read_guard = frame(rng.randrange(3), read_guard)
+                    items.append(read_guard)
+                else:
+                    items.append(read)
                 access[NodeId(reader)] = Access(reads=(previous, value))
             schedules.append(plan(*items))
         _compare_updates(schedules, access, types)
