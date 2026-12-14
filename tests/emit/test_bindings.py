@@ -134,6 +134,15 @@ def test_group_needs_its_own_writer_before_the_first_frame_even_with_a_join() ->
         check_board(REGISTRY, replace(spec, entries=entries))
 
 
+def test_sibling_frames_can_reopen_the_same_event() -> None:
+    spec = _linked()
+    plan = spec.propagation
+    root = (ExecutionFrame(TICK, (NodeItem(MARK),)), ExecutionFrame(TICK, (NodeItem(COMPUTE),)))
+    split = replace(plan, root=root + plan.root[1:])
+    board = check_board(REGISTRY, replace(spec, propagation=split))
+    assert board.access[COMPUTE] == Access((), (PULSE,), (ALERT,))
+
+
 def test_writer_after_first_frame_would_change_a_reopened_guard() -> None:
     spec = _linked()
     plan = spec.entries["all"].plan
@@ -242,9 +251,6 @@ def test_in_place_output_and_projected_view_resolve_to_one_buffer_element() -> N
         (replace(STRIDED, count=True), "positive"),
         (replace(STRIDED, source_stride=2**64), "positive"),
         (replace(STRIDED, target=Ref(PRICES, False)), "invalid element index"),
-        (replace(STRIDED, source=Ref(VIEW)), "explicit element indices"),
-        (Copy(Ref(POINT, fields=("x",)), Ref(PRICES, 0), count=2), "explicit element indices"),
-        (Copy(Ref(BOOKS, 0, ("bid", "price")), Ref(VIEW), count=2), "explicit element indices"),
         (Copy(Ref(POINT), Ref(PRICES, 0)), "type mismatch"),
         (Copy(Ref(VIEW), Ref(POINTS, 0, ("y",))), "distinct storage"),
         (Copy(Ref(VIEW), Ref(BOOKS, 0, ("bid", "price"))), "owned buffer"),
@@ -253,6 +259,20 @@ def test_in_place_output_and_projected_view_resolve_to_one_buffer_element() -> N
 def test_copy_checks_physical_locations(copy: Copy, error: str) -> None:
     with pytest.raises(ValueError, match=error):
         check_board(REGISTRY, _copy_board(copy))
+
+
+@pytest.mark.parametrize("copy", [
+    Copy(Ref(POINT, fields=("x",)), Ref(PRICES, 0), count=2),
+    Copy(Ref(VIEW), Ref(PRICES, 0), count=2),
+    Copy(Ref(BOOKS, 0, ("bid", "price")), Ref(VIEW), count=2),
+])
+def test_scalar_alias_cannot_reach_the_next_buffer_element(copy: Copy) -> None:
+    spec = _copy_board(copy)
+    aliases: dict[OutputRef | ViewRef, Ref] = {VIEW: Ref(POINTS, 0, ("x",))}
+    if copy.source.base == POINT:
+        aliases[POINT] = Ref(POINTS, 0)
+    with pytest.raises(ValueError, match="explicit element indices"):
+        check_board(REGISTRY, replace(spec, aliases=aliases, init_copies={}))
 
 
 def test_strided_copy_through_an_indexed_whole_buffer_view() -> None:
@@ -517,6 +537,9 @@ def _ticks(plan: ExecutionPlan) -> BoardSpec:
         _ticks(replace(_linked().propagation, events={EventId(True): JOIN})),
         _ticks(replace(_linked().propagation, node_types={
             **_linked().propagation.node_types, LOG: EventHandler(EventId(True)),
+        })),
+        _ticks(replace(_linked().propagation, node_types={
+            **_linked().propagation.node_types, COMPUTE: PlainNode((EventId(True),)),
         })),
     ],
 )

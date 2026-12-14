@@ -7,6 +7,7 @@ import struct
 import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import KW_ONLY, dataclass, field, replace
+from itertools import chain
 from types import MappingProxyType
 from typing import Literal
 
@@ -249,9 +250,11 @@ def _check_plan(
 ) -> set[NodeId]:
     # An ordering join may be the nominal producer. Every actual writer must run
     # before the first test of the physical flag, even in a different frame.
-    handlers = (r.event for r in plan.node_types.values() if isinstance(r, EventHandler))
-    for i in (*plan.node_types, *plan.events, *plan.events.values(), *plan.external_events,
-              *handlers):
+    roles = plan.node_types.values()
+    handlers = (r.event for r in roles if isinstance(r, EventHandler))
+    triggers = (e for r in roles for e in r.triggered_events)
+    for i in chain(plan.node_types, plan.events, plan.events.values(), plan.external_events,
+                   handlers, triggers):
         if not _valid_id(i):
             raise ValueError(f"{context} invalid ID {i!r}")
     if not plan.external_events.isdisjoint(plan.events):
@@ -260,12 +263,15 @@ def _check_plan(
     invoked: set[Method] = set()
     written: set[EventId] = set()
     tested: set[EventId] = set()
+    active: set[EventId] = set()
     stack: list[tuple[EventId | None, Iterator[ExecutionItem]]] = [(None, iter(plan.root))]
     while stack:
         frame, items = stack[-1]
         item = next(items, None)
         if item is None:
             stack.pop()
+            if frame is not None:
+                active.remove(frame)
         elif isinstance(item, NodeItem):
             key = item.node_id
             if not _valid_id(key):
@@ -304,7 +310,7 @@ def _check_plan(
             event = item.event_id
             if not _valid_id(event):
                 raise ValueError(f"{context} invalid event ID {event!r}")
-            if any(event == enclosing for enclosing, _ in stack):
+            if event in active:
                 raise ValueError(f"{context} event {event} nested in its own frame")
             trigger = spec.events.get(event)
             if trigger is None:
@@ -328,6 +334,7 @@ def _check_plan(
                 if writer is not None and event not in writer.triggers:
                     raise ValueError(f"{context} producer {producer} does not write {trigger}")
                 tested.add(event)
+            active.add(event)
             stack.append((event, iter(item.items)))
         elif not isinstance(item, CutContinuation):
             raise ValueError(f"{context} unknown plan item {item!r}")
@@ -581,7 +588,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
     for name, i in spec.unique_names.items():
         if not _valid_id(i) or (i not in spec.instances and i not in spec.dead_params):
             raise ValueError(f"unknown node {i} for unique name {name!r}")
-    for i in (*spec.calls, *spec.events):
+    for i in chain(spec.calls, spec.events):
         if not _valid_id(i):
             raise ValueError(f"invalid call or event ID {i!r}")
 
