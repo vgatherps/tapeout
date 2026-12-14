@@ -1,7 +1,8 @@
 """Storage decisions for runtime plans sharing a board."""
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, MutableMapping
 from random import Random
+from typing import cast
 
 import pytest
 
@@ -122,6 +123,20 @@ def test_missing_access_is_not_an_empty_synthetic_call() -> None:
         plan_storage([plan(frame(1, call(42)))], {}, {})
 
 
+def test_unknown_item_is_not_a_cut() -> None:
+    with pytest.raises(TypeError, match="Unknown execution item"):
+        chunks(plan(cast(ExecutionItem, object())), {})
+
+
+def test_trigger_preconditions_hold_even_without_candidates() -> None:
+    access = {NodeId(0): Access(triggers=(EventId(7),)), NodeId(1): Access()}
+    external = ExecutionPlan((call(0),), {}, {}, frozenset({EventId(7)}))
+    with pytest.raises(ValueError, match="external event 7"):
+        plan_storage([external], access, {})
+    with pytest.raises(ValueError, match="event 7 after"):
+        plan_storage([plan(frame(7, call(1)), call(0))], access, {})
+
+
 @pytest.mark.parametrize(
     "schedule",
     [
@@ -166,27 +181,24 @@ def test_transitive_implication_uses_all_physical_writers_not_the_join() -> None
     }
     layout = plan_storage([schedule], access, {a: "f64", b: "f64", c: "f64"})
     assert layout.off_board == {a}
-    slots = layout.entries[0].slots
-    assert slots[NodeId(1), a] == slots[NodeId(6), a]
+    assert layout.entries[0].slots.keys() == {a}
 
 
-def test_alternative_trigger_writers_each_overwrite_the_payload() -> None:
-    schedule = plan(call(0), frame(0, call(1)), frame(1, call(2)), frame(2, call(3), call(4)))
+def test_multiple_trigger_writers_do_not_make_a_shared_payload_ephemeral() -> None:
+    schedule = plan(frame(0, call(1)), frame(1, call(2)), frame(2, call(3)))
     writers = Access(writes=(a,), triggers=(EventId(2),))
-    access = {
-        NodeId(0): Access(writes=(a,)),
-        NodeId(1): writers,
-        NodeId(2): writers,
-        NodeId(3): Access(reads=(a, a)),
-        NodeId(4): Access(reads=(a,)),
-    }
-    for entry in (schedule, plan(*schedule.root[1:])):
-        layout = plan_storage([entry], access, {a: "f64"})
-        assert layout.off_board == {a}
-        slots = layout.entries[0].slots
-        assert (NodeId(0), a) not in slots  # overwritten on every path to a read
-        assert len({slots[NodeId(i), a] for i in range(1, 5)}) == 1
-        _compare_updates([entry], access, {a: "f64"})
+    access = {NodeId(1): writers, NodeId(2): writers, NodeId(3): Access(reads=(a, a))}
+    layout = plan_storage([schedule], access, {a: "f64"})
+    assert not layout.off_board
+    _compare_updates([schedule], access, {a: "f64"})
+
+
+def test_sparse_reopened_event_reuses_its_guard() -> None:
+    event = 10**12
+    schedule = plan(frame(event, call(0)), frame(event, call(1)))
+    access = {NodeId(0): Access(writes=(a,)), NodeId(1): Access(reads=(a,))}
+    layout = plan_storage([schedule], access, {a: "f64"})
+    assert layout.entries[0].slots.keys() == {a}
 
 
 def test_deep_trigger_chain_implies_its_first_writer() -> None:
@@ -200,7 +212,7 @@ def test_deep_trigger_chain_implies_its_first_writer() -> None:
     access[NodeId(depth + 1)] = Access(reads=(a,))
     layout = plan_storage([schedule], access, {a: "f64"})
     assert layout.off_board == {a}
-    assert layout.entries[0].slots[NodeId(0), a] == layout.entries[0].slots[NodeId(depth + 1), a]
+    assert layout.entries[0].slots.keys() == {a}
 
 
 def test_independent_trigger_writer_can_fire_without_linked_payload() -> None:
@@ -217,8 +229,7 @@ def test_independent_trigger_writer_can_fire_without_linked_payload() -> None:
     )
     assert not plan_storage([schedule], access, {a: "f64"}).off_board
     # A writer in a different entry cannot prove anything here, nor can the marker.
-    absent = plan(frame(0, call(5), call(3)), frame(2, call(4)))
-    access[NodeId(5)] = Access(writes=(a,))
+    absent = plan(frame(0, call(3)), frame(2, call(4)))
     only_a = plan(frame(0, call(1)), frame(2, call(4)))
     assert plan_storage([only_a], access, {a: "f64"}).off_board == {a}
     assert not plan_storage([only_a, absent], access, {a: "f64"}).off_board
@@ -236,58 +247,34 @@ def test_write_only_and_construction_only_values_need_no_board_or_scratch() -> N
     assert layout.off_board == {a, b, construction}  # c escapes
     local, split, writer, absent = layout.entries
     assert not local.slots and not writer.slots and not absent.slots
-    assert set(split.slots) == {(NodeId(1), a), (NodeId(2), a)}
+    assert split.slots.keys() == {a}
+    assert split.slots is split.typed_slots
 
 
-def test_killing_overwrite_splits_lifetimes_but_optional_writers_share_a_slot() -> None:
+def test_distinct_writers_across_entries_pin_even_dead_results() -> None:
     access = {
-        NodeId(1): Access(writes=(a,)),
+        NodeId(0): Access(writes=(a, b)),
+        NodeId(1): Access(writes=(a, b)),
         NodeId(2): Access(reads=(a,)),
-        NodeId(3): Access(writes=(b,)),
-        NodeId(4): Access(writes=(a,)),
-        NodeId(5): Access(reads=(b,)),
-        NodeId(6): Access(writes=(a,)),
-        NodeId(7): Access(writes=(a,)),
-        NodeId(8): Access(reads=(a,)),
     }
-    schedule = plan(
-        call(1), cut, call(2), call(3), cut, frame(0, call(4)), call(5),
-        frame(1, call(6)), frame(0, call(7)), frame(1, call(8)),
-    )
-    entry, = plan_storage([schedule], access, {a: "f64", b: "f64"}).entries
-    assert (NodeId(4), a) not in entry.slots  # dead sink, cannot clobber b
-    assert entry.slots[NodeId(1), a] == entry.slots[NodeId(3), b] == entry.slots[NodeId(6), a]
-    assert entry.slots[NodeId(6), a] == entry.slots[NodeId(7), a] == entry.slots[NodeId(8), a]
+    plans = [plan(call(0), cut, call(2)), plan(call(1), cut, call(2))]
+    layout = plan_storage(plans, access, {a: "f64", b: "f64"})
+    assert not layout.off_board
+    assert all(not entry.slots for entry in layout.entries)
 
 
-def test_second_definition_can_use_a_different_slot_for_the_same_root() -> None:
+def test_shared_writer_has_one_lifetime_per_entry() -> None:
     access = {
-        NodeId(1): Access(writes=(a,)),
-        NodeId(2): Access(reads=(a,)),
-        NodeId(3): Access(writes=(b,)),
-        NodeId(4): Access(writes=(a,)),
-        NodeId(5): Access(reads=(a, b)),
+        NodeId(0): Access(writes=(a,), triggers=(EventId(3),)),
+        NodeId(1): Access(reads=(a, a)),
+        NodeId(2): Access(writes=(a,)),  # Not scheduled.
     }
-    schedule = plan(call(1), cut, call(2), call(3), cut, call(4), cut, call(5))
-    types = {a: "f64", b: "f64"}
-    entry, = plan_storage([schedule], access, types).entries
-    assert entry.slots[NodeId(1), a] == entry.slots[NodeId(3), b]
-    assert entry.slots[NodeId(1), a] != entry.slots[NodeId(4), a]
-    _compare_updates([schedule], access, types)
-
-
-def test_overwrite_guaranteed_only_when_writer_and_reader_both_run() -> None:
-    access = {
-        NodeId(1): Access(writes=(a,)),
-        NodeId(2): Access(writes=(a,)),
-        NodeId(3): Access(writes=(a,)),
-        NodeId(4): Access(reads=(a,)),
-    }
-    schedule = plan(call(1), frame(0, call(2)), frame(0, frame(1, call(3))), frame(1, call(4)))
-    entry, = plan_storage([schedule], access, {a: "f64"}).entries
-    assert (NodeId(2), a) not in entry.slots
-    assert entry.slots[NodeId(1), a] == entry.slots[NodeId(3), a] == entry.slots[NodeId(4), a]
-    _compare_updates([schedule], access, {a: "f64"})
+    plans = [plan(), plan(call(0), call(1)), plan(frame(0, call(0)), frame(3, call(1)))]
+    layout = plan_storage(plans, access, {a: "f64"})
+    empty, local, split = layout.entries
+    assert not empty.chunks and not empty.slots and not local.slots
+    assert split.slots.keys() == {a}
+    _compare_updates(plans, access, {a: "f64"})
 
 
 def test_mixed_and_type_grouped_slots_keep_same_call_inputs_and_outputs_distinct() -> None:
@@ -308,13 +295,15 @@ def test_mixed_and_type_grouped_slots_keep_same_call_inputs_and_outputs_distinct
     first, second = plan_storage(
         [overlap, disjoint], access, {a: "Big", b: "f64", c: "f64", d: "Big"},
     ).entries
-    assert first.slots.keys() == first.typed_slots.keys()
+    assert first.slots.keys() == first.typed_slots.keys() == {a, b, c, d}
     for slots in (first.slots, first.typed_slots):
-        assert slots[NodeId(3), b] != slots[NodeId(3), c]
-    assert first.slots[NodeId(0), a] != first.slots[NodeId(4), d]
-    assert first.typed_slots[NodeId(0), a] == first.typed_slots[NodeId(4), d]
-    assert second.slots[NodeId(0), a] == second.slots[NodeId(1), b]
-    assert second.typed_slots[NodeId(0), a] != second.typed_slots[NodeId(1), b]
+        assert slots[b] != slots[c]
+        with pytest.raises(TypeError):
+            cast(MutableMapping[OutputRef, int], slots)[a] = 99
+    assert first.slots[a] != first.slots[d]
+    assert first.typed_slots[a] == first.typed_slots[d]
+    assert second.slots[a] == second.slots[b]
+    assert second.typed_slots[a] != second.typed_slots[b]
     _compare_updates([overlap, disjoint], access, {a: "Big", b: "f64", c: "f64", d: "Big"})
 
 
@@ -324,20 +313,28 @@ def _compare_updates(
     layout = plan_storage(schedules, access, types)
     internal = {e for action in access.values() for e in action.triggers}
     for typed in (False, True):
+        rng = Random(727)
         board = dict.fromkeys(types, -1)
         persistent = board.copy()
-        for mask in range(8):
+        for mask in range(16):
             for group, schedule in enumerate(schedules):
+                # Try every input mask with all triggers firing, then allow each
+                # writer to return without firing. Both interpreters see the same choices.
+                emitted = {
+                    node: [e for e in action.triggers if mask < 8 or rng.randrange(2)]
+                    for node, action in access.items()
+                }
+                base = (mask * len(schedules) + group) * len(access)
                 entry = layout.entries[group]
                 slots = entry.typed_slots if typed else entry.slots
                 expected: list[int] = []
                 external = {EventId(i) for i in range(3) if mask & (1 << i)} - internal
                 fired = external.copy()
                 for node in _executed(schedule, fired):
-                    fired.update(access[node].triggers)
+                    fired.update(emitted[node])
                     expected.extend(board[v] for v in access[node].reads)
                     for value in access[node].writes:
-                        board[value] = mask * len(access) + node
+                        board[value] = base + node
 
                 actual = []
                 scratch: dict[int, int] = {}
@@ -345,20 +342,20 @@ def _compare_updates(
                 for run in _taken(entry.chunks, fired):
                     local: dict[OutputRef, int] = {}
                     for node in run.calls:
-                        fired.update(access[node].triggers)
+                        fired.update(emitted[node])
                         for value in access[node].reads:
                             if value not in layout.off_board:
                                 actual.append(persistent[value])
-                            elif (node, value) in slots:
-                                actual.append(scratch[slots[node, value]])
+                            elif value in slots:
+                                actual.append(scratch[slots[value]])
                             else:
                                 actual.append(local[value])
                         for value in access[node].writes:
-                            stamp = mask * len(access) + node
+                            stamp = base + node
                             if value not in layout.off_board:
                                 persistent[value] = stamp
-                            elif (node, value) in slots:
-                                scratch[slots[node, value]] = stamp
+                            elif value in slots:
+                                scratch[slots[value]] = stamp
                             else:
                                 local[value] = stamp
                 assert actual == expected
@@ -370,19 +367,21 @@ def test_random_guarded_updates_match_persistent_write_stamps() -> None:
     types = {value: "f64" if i % 2 else "point" for i, value in enumerate(values)}
     for _ in range(30):
         schedules = []
-        access: dict[NodeId, Access] = {}
+        access = {
+            NodeId(i): Access(writes=(value,), triggers=(EventId(i + 3),))
+            for i, value in enumerate(values)
+        }
         for _group in range(2):
             items: list[ExecutionItem] = []
             for i, value in enumerate(values):
-                start = len(access)
-                write = call(start)
+                write = call(i)
                 items.append(frame(rng.randrange(3), write) if rng.randrange(2) else write)
                 trigger = EventId(i + 3)
-                access[NodeId(start)] = Access(writes=(value,), triggers=(trigger,))
                 previous = values[rng.randrange(i + 1)]
-                if rng.randrange(3):
-                    items.append(frame(rng.randrange(3), call(start + 1)))
-                    access[NodeId(start + 1)] = Access(writes=(previous,))
+                if rng.randrange(3) == 0:
+                    other = NodeId(len(access))
+                    items.append(frame(rng.randrange(3), call(other)))
+                    access[other] = Access(writes=(previous,), triggers=(trigger,))
                 if rng.randrange(2):
                     items.append(cut)
                 reader = len(access)

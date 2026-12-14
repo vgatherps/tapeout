@@ -4,10 +4,11 @@ from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from heapq import heappop, heappush
-from itertools import chain
+from types import MappingProxyType
 
 from tapeout.ir.refs import OutputRef
 from tapeout.sort.types import (
+    CutContinuation,
     EventId,
     ExecutionFrame,
     ExecutionItem,
@@ -34,17 +35,13 @@ class Chunk:
     skip: int | None = None
 
 
-type _Access = Mapping[NodeId, Access | None]
-type _Use = tuple[NodeId, OutputRef]
-
-
 @dataclass(frozen=True)
 class Routes:
-    """Two colorings of the same cross-chunk lifetimes, keyed by call and root."""
+    """Two colorings of the same cross-chunk lifetimes, keyed by output root."""
 
     chunks: tuple[Chunk, ...]
-    slots: Mapping[_Use, int]
-    typed_slots: Mapping[_Use, int]
+    slots: Mapping[OutputRef, int]
+    typed_slots: Mapping[OutputRef, int]
 
 
 @dataclass(frozen=True)
@@ -55,7 +52,7 @@ class Layout:
     entries: tuple[Routes, ...]
 
 
-def chunks(plan: ExecutionPlan, access: _Access) -> tuple[Chunk, ...]:
+def chunks(plan: ExecutionPlan, access: Mapping[NodeId, Access | None]) -> tuple[Chunk, ...]:
     """Lower a validated schedule. Only explicit None bindings are synthetic."""
     blocks: list[tuple[tuple[NodeId, ...], EventId | None]] = []
     skips: dict[int, int] = {}
@@ -65,7 +62,19 @@ def chunks(plan: ExecutionPlan, access: _Access) -> tuple[Chunk, ...]:
     cut = False
     stack: list[Iterator[ExecutionItem]] = [iter(plan.root)]
     while stack:
-        item = next(stack[-1], None)
+        try:
+            item = next(stack[-1])
+        except StopIteration:
+            stack.pop()
+            if pending:
+                pending.pop()  # Empty frame, including any cuts inside it.
+                continue
+            if calls:
+                blocks.append((tuple(calls), None))
+                calls.clear()
+            if opened:
+                skips[opened.pop()] = len(blocks)
+            continue
         if isinstance(item, ExecutionFrame):
             pending.append(item.event_id)
             stack.append(iter(item.items))
@@ -84,18 +93,11 @@ def chunks(plan: ExecutionPlan, access: _Access) -> tuple[Chunk, ...]:
                 calls.clear()
             cut = False
             calls.append(item.node_id)
-        elif item is None:
-            stack.pop()
-            if pending:
-                pending.pop()  # Empty frame, including any cuts inside it.
-                continue
-            if calls:
-                blocks.append((tuple(calls), None))
-                calls.clear()
-            if opened:
-                skips[opened.pop()] = len(blocks)
-        elif not pending:
-            cut = True
+        elif isinstance(item, CutContinuation):
+            if not pending:
+                cut = True
+        else:
+            raise TypeError(f"Unknown execution item: {item!r}")
 
     def target(index: int) -> int | None:
         return index if index < len(blocks) else None
@@ -104,98 +106,6 @@ def chunks(plan: ExecutionPlan, access: _Access) -> tuple[Chunk, ...]:
         Chunk(run, target(i + 1), event, target(skips[i]) if event is not None else None)
         for i, (run, event) in enumerate(blocks)
     )
-
-
-def _guarded(
-    runs: tuple[Chunk, ...], access: _Access,
-) -> Iterator[tuple[NodeId, Access, frozenset[EventId]]]:
-    # PlanGuards' innermost-parent chain cannot express an independent physical
-    # enclosure. Keep all enclosures and intersect closed facts at real writers,
-    # not the nominal (possibly synthetic) producer. All writers precede the test.
-    implied: dict[EventId, frozenset[EventId]] = {}
-    frames: list[tuple[EventId, int | None]] = []
-    for i, run in enumerate(runs):
-        while frames and frames[-1][1] == i:
-            frames.pop()
-        if run.calls:
-            facts: set[EventId] = set()
-            # Each implication set is already transitively closed. In a producer
-            # chain the innermost event usually accounts for every outer test.
-            for event, _ in reversed(frames):
-                if event not in facts:
-                    facts.add(event)
-                    facts.update(implied.get(event, ()))
-            guards = frozenset(facts)
-            for call in run.calls:
-                action = access[call]
-                assert action is not None
-                for event in action.triggers:
-                    implied[event] = implied[event] & guards if event in implied else guards
-                yield call, action, guards
-        if run.event is not None:
-            frames.append((run.event, run.skip))
-
-
-def _root(parents: dict[_Use, _Use], key: _Use) -> _Use:
-    """Find the shared lifetime of definitions reaching a common read."""
-    parents.setdefault(key, key)
-    while parents[key] != key:
-        parents[key] = parents[parents[key]]
-        key = parents[key]
-    return key
-
-
-def _connect(
-    runs: tuple[Chunk, ...], access: _Access, eligible: set[OutputRef],
-) -> dict[_Use, _Use]:
-    parents: dict[_Use, _Use] = {}
-    writers: defaultdict[OutputRef, list[tuple[NodeId, frozenset[EventId]]]] = defaultdict(list)
-    # Firing an event guarantees every output common to its possible producers
-    # has been written since the first of them, even under unrelated guards.
-    first: dict[EventId, dict[OutputRef, NodeId]] = {}
-    previous: dict[OutputRef, tuple[frozenset[EventId], _Use]] = {}
-    for call, action, guards in _guarded(runs, access):
-        for value in action.reads:
-            if value not in eligible:
-                continue
-            if value in action.writes:
-                # Starting a new object in the slot would invalidate this very input.
-                eligible.remove(value)
-                continue
-            prior = previous.get(value)
-            if prior is not None and prior[0] == guards:
-                if prior[1][0] != call:  # Two ports can consume the same root.
-                    parents[call, value] = prior[1]
-                continue
-            read = (call, value)
-            previous[value] = guards, read
-            guaranteed = {first[e][value] for e in guards if e in first and value in first[e]}
-            later: list[frozenset[EventId]] = []
-            for writer, required in reversed(writers[value]):
-                # If both endpoints execute, an intervening definition may be
-                # inevitable even when neither endpoint alone guarantees it.
-                both = required | guards if later else guards
-                if not any(kill <= both for kill in later):
-                    source = _root(parents, (writer, value))
-                    parents[read] = source
-                    read = source
-                    later.append(required)
-                if required <= guards or writer in guaranteed:
-                    break
-            else:
-                eligible.remove(value)  # May need a value from a previous update.
-        for event in action.triggers:
-            if event not in first:
-                first[event] = {v: call for v in action.writes if v in eligible}
-            else:
-                first[event] = {v: k for v, k in first[event].items() if v in action.writes}
-        for value in action.writes:
-            if value in eligible:
-                previous.pop(value, None)
-                if not guards:
-                    writers[value].clear()
-                writers[value].append((call, guards))
-    return parents
 
 
 # Lexicographic order is execution order: chunk index, then call index within it.
@@ -207,15 +117,64 @@ class _Lifetime:
     value: OutputRef
     first: _Position
     last: _Position
-    calls: list[NodeId]
+    guards: int
+
+
+def _lifetimes(
+    runs: tuple[Chunk, ...], access: Mapping[NodeId, Access | None],
+    external_events: frozenset[EventId], eligible: set[OutputRef], writers: dict[OutputRef, NodeId],
+) -> dict[OutputRef, _Lifetime]:
+    lives: dict[OutputRef, _Lifetime] = {}
+    tested: dict[EventId, int] = {}
+    implied: dict[EventId, int] = {}
+    frames: list[tuple[int | None, int]] = []
+    guards = 0
+    for i, run in enumerate(runs):
+        while frames and frames[-1][0] == i:
+            _, guards = frames.pop()
+        for j, call in enumerate(run.calls):
+            action = access[call]
+            assert action is not None
+            # A fired flag proves only the guards common to all physical writers,
+            # not the guards of the nominal (possibly synthetic) producer.
+            for event in action.triggers:
+                if event in external_events:
+                    raise ValueError(f"Call {call} writes external event {event}")
+                if event in tested:
+                    raise ValueError(f"Call {call} writes event {event} after its first test")
+                implied[event] = implied[event] & guards if event in implied else guards
+
+            # Read before writing: the call cannot supply its own input.
+            for value in action.reads:
+                if value not in eligible:
+                    continue
+                life = lives.get(value)
+                if life is None or life.guards & guards != life.guards:
+                    eligible.remove(value)  # May need a previous update's value.
+                else:
+                    life.last = i, j
+            for value in action.writes:
+                if value not in eligible:
+                    continue
+                if writers.setdefault(value, call) != call:
+                    eligible.remove(value)
+                else:
+                    start = i, j
+                    lives[value] = _Lifetime(value, start, start, guards)
+
+        if run.event is not None:
+            frames.append((run.skip, guards))
+            bit = tested.setdefault(run.event, len(tested))
+            guards |= (1 << bit) | implied.get(run.event, 0)
+    return lives
 
 
 def _color(
     crossing: list[_Lifetime], types: Mapping[OutputRef, str] | None,
-) -> dict[_Use, int]:
+) -> Mapping[OutputRef, int]:
     active: list[tuple[_Position, int, str | None]] = []
     free: defaultdict[str | None, list[int]] = defaultdict(list)
-    slots: dict[_Use, int] = {}
+    slots: dict[OutputRef, int] = {}
     count = 0
     for life in crossing:
         # Closed intervals: a last input read and first output write in the same
@@ -230,39 +189,22 @@ def _color(
             slot = count
             count += 1
         heappush(active, (life.last, slot, kind))
-        for call in life.calls:
-            slots[call, life.value] = slot
-    return slots
+        slots[life.value] = slot
+    return MappingProxyType(slots)
 
 
 def _route(
-    runs: tuple[Chunk, ...], access: _Access, parents: dict[_Use, _Use],
+    runs: tuple[Chunk, ...], lives: dict[OutputRef, _Lifetime],
     off_board: frozenset[OutputRef], candidates: Mapping[OutputRef, str],
 ) -> Routes:
-    if not parents or not off_board:
-        empty: dict[_Use, int] = {}
-        return Routes(runs, empty, empty)
-    # First use in schedule order also gives the sweep order for coloring.
-    lives: dict[_Use, _Lifetime] = {}
-    for i, run in enumerate(runs):
-        for j, call in enumerate(run.calls):
-            action = access[call]
-            assert action is not None
-            for value in chain(action.reads, action.writes):
-                key = call, value
-                if value not in off_board or key not in parents:
-                    continue  # Persistent, or a dead write to a local sink.
-                group = _root(parents, key)
-                if group not in lives:
-                    lives[group] = _Lifetime(value, (i, j), (i, j), [call])
-                else:
-                    life = lives[group]
-                    life.last = i, j
-                    life.calls.append(call)
-    crossing = [life for life in lives.values() if life.first[0] != life.last[0]]
+    # Insertion order is writer order, so the coloring sweep needs no sort.
+    crossing = [
+        life for life in lives.values()
+        if life.first[0] != life.last[0] and life.value in off_board
+    ]
     slots = _color(crossing, None)
     kinds: dict[int, str] = {}
-    for (_, value), slot in slots.items():
+    for value, slot in slots.items():
         kind = candidates[value]
         if kinds.setdefault(slot, kind) != kind:
             return Routes(runs, slots, _color(crossing, candidates))
@@ -270,19 +212,21 @@ def _route(
 
 
 def plan_storage(
-    plans: Sequence[ExecutionPlan], access: _Access, candidates: Mapping[OutputRef, str],
+    plans: Sequence[ExecutionPlan], access: Mapping[NodeId, Access | None],
+    candidates: Mapping[OutputRef, str],
 ) -> Layout:
     """Plan validated runtime entries together. An uncovered read pins every entry.
 
-    Candidates exclude escaping values. Construction uses separate temporaries,
-    so a candidate with only construction uses needs no persistent field either.
+    Candidates must overwrite on every call and not escape. Construction uses
+    separate temporaries, so construction-only candidates need no persistent field.
     """
     eligible = set(candidates)
-    entries = [chunks(plan, access) for plan in plans]
-    groups = [_connect(runs, access, eligible) if eligible else {} for runs in entries]
+    writers: dict[OutputRef, NodeId] = {}
+    entries = []
+    for plan in plans:
+        runs = chunks(plan, access)
+        lives = _lifetimes(runs, access, plan.external_events, eligible, writers)
+        entries.append((runs, lives))
     off_board = frozenset(eligible)
-    routes = tuple(
-        _route(runs, access, parents, off_board, candidates)
-        for runs, parents in zip(entries, groups, strict=True)
-    )
+    routes = tuple(_route(runs, lives, off_board, candidates) for runs, lives in entries)
     return Layout(off_board, routes)
