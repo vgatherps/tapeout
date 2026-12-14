@@ -21,7 +21,6 @@ from tapeout.ir.refs import ExternalRef, OutputRef
 from tapeout.sort.types import NodeId
 
 type Root = ExternalRef | OutputRef | BufferRef | ViewRef
-type Slots = Mapping[tuple[NodeId, OutputRef], int]
 
 
 def cpp_type(name: str) -> str:
@@ -43,9 +42,9 @@ def _maximum(op: str, types: list[str]) -> str:
     return "std::max({" + ", ".join(f"{op}({t})" for t in types) + "})"
 
 
-def _cells(slots: Slots, cpp: Mapping[Root, str]) -> list[list[str]]:
+def _cells(slots: Mapping[OutputRef, int], cpp: Mapping[Root, str]) -> list[list[str]]:
     cells: list[set[str]] = [set() for _ in range(max(slots.values()) + 1)]
-    for (_, root), index in slots.items():
+    for root, index in slots.items():
         cells[index].add(cpp[root])
     return [sorted(cell) for cell in cells]
 
@@ -158,29 +157,27 @@ class Render:
 
     def locals(self, chunk: Chunk, entry: int) -> list[str]:
         slots = self.layout.entries[entry].slots
-        locals_: dict[OutputRef, str] = {}
+        locals_: list[str] = []
         for call in chunk.calls:
             access = self.bound.access[call]
             assert access is not None
             for root in access.writes:
-                if root in self._temps and (call, root) not in slots:
-                    locals_[root] = f"{self.cpp[root]} {self._temps[root]};"
-        return list(locals_.values())
+                if root in self._temps and root not in slots:
+                    locals_.append(f"{self.cpp[root]} {self._temps[root]};")
+        return locals_
 
-    def _root(self, root: Root, entry: int | None, call: NodeId | None, write: bool) -> str:
+    def _root(self, root: Root, entry: int | None, write: bool) -> str:
         if not isinstance(root, OutputRef) or root not in self._temps:
             return self._values[root]
         name = self._temps[root]
         if entry is None:
             return f"init.{name}"
-        assert call is not None
         route = self.layout.entries[entry]
-        key = (call, root)
-        if key not in route.slots:
+        if root not in route.slots:
             return name
-        offset = f"offsetof(Mixed{entry}, s{route.slots[key]})"
+        offset = f"offsetof(Mixed{entry}, s{route.slots[root]})"
         if entry in self._typed:
-            typed = f"offsetof(Typed{entry}, s{route.typed_slots[key]})"
+            typed = f"offsetof(Typed{entry}, s{route.typed_slots[root]})"
             offset = f"(typed{entry} ? {typed} : {offset})"
         address = f"b->scratch + {offset}"
         t = self.cpp[root]
@@ -193,21 +190,18 @@ class Render:
         self,
         ref: Ref,
         entry: int | None = None,
-        call: NodeId | None = None,
         *,
         write: bool = False,
         step: int = 0,
     ) -> str:
         ref = self.bound.resolve(ref)
-        expr = self._root(ref.base, entry, call, write)
+        expr = self._root(ref.base, entry, write)
         if ref.index is not None:
             offset = f" + i * {step}" if step else ""
             expr += f"[{ref.index}{offset}]"
         return expr + "".join(f".{name}" for name in ref.fields)
 
-    def _call(
-        self, i: int, method: MethodSpec, entry: int | None, call: NodeId | None
-    ) -> str:
+    def _call(self, i: int, method: MethodSpec, entry: int | None) -> str:
         instance = self.spec.instances[i]
         assert isinstance(instance, Instance)
         node = self.bound.nodes[i]
@@ -219,7 +213,7 @@ class Render:
             elif port.access == "write":
                 root = OutputRef(i, port.name)
                 t = self.cpp[root]
-                value = self.value(Ref(root), entry, call, write=True)
+                value = self.value(Ref(root), entry, write=True)
                 if port.kind == "event":
                     wrapper = "EventOut"
                     value += f", {self.flag(root)}"
@@ -228,7 +222,7 @@ class Render:
             else:
                 wrapper = "EventIn" if port.kind == "event_payload" else "In"
                 t = cpp_type(self.types[port.type].cpp_type)
-                value = self.value(instance.reads[port.name], entry, call)
+                value = self.value(instance.reads[port.name], entry)
             args.append(f'tapeout::{wrapper}<{t}, "{port.name}">{{{value}}}')
         index = node.methods.index(method)
         pointer = f"{cpp_type(node.cpp_type)}::tapeout_methods::pointer<{index}>"
@@ -238,7 +232,7 @@ class Render:
     def initialize(self, i: int) -> str | None:
         for method in self.bound.nodes[i].methods:
             if method.kind == "init":
-                return self._call(i, method, None, None)
+                return self._call(i, method, None)
         return None
 
     def invoke(self, call: NodeId, entry: int | None) -> str:
@@ -249,11 +243,9 @@ class Render:
             method = self.bound.methods[call]
             if entry is None and method.kind == "event":
                 return ""
-            return self._call(op.instance, method, entry, call) + ";"
+            return self._call(op.instance, method, entry) + ";"
         loop = op.count > 1
-        source = self.value(op.source, entry, call, step=op.source_stride if loop else 0)
-        target = self.value(
-            op.target, entry, call, write=True, step=op.target_stride if loop else 0
-        )
+        source = self.value(op.source, entry, step=op.source_stride if loop else 0)
+        target = self.value(op.target, entry, write=True, step=op.target_stride if loop else 0)
         prefix = f"for (std::size_t i = 0; i < {op.count}; ++i) " if loop else ""
         return f"{prefix}{target} = std::as_const({source});"

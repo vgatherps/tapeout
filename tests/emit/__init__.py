@@ -38,7 +38,7 @@ def plan(graph: ExecutionGraph, *items: ExecutionItem) -> ExecutionPlan:
 
 def _compiler() -> list[str]:
     compiler = [
-        *shlex.split(os.environ.get("CXX", "c++")),
+        *shlex.split(os.environ.get("CXX", "clang++")),
         *shlex.split(os.environ.get("CXXFLAGS", "")),
         "-std=c++20", "-fno-lto",
     ]
@@ -53,6 +53,7 @@ def dump_registry(tmp_path: Path, source: str) -> Path:
     exe = tmp_path / "dump"
     subprocess.run([
         *_compiler(), f"-I{_CPP / 'include'}", f"-I{_CPP / 'tests'}",
+        "-isystem", str(_CPP.parent / "build/_deps/reflectcpp-src/include"),
         unit, _CPP / "src/registry.cpp", "-o", exe,
     ], check=True)
     registry = tmp_path / "registry.json"

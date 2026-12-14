@@ -16,8 +16,9 @@ UndefinedBehaviorSanitizer.
 CMake fetches [reflect-cpp](https://github.com/munich-data-engineering/reflect-cpp) headers for
 registration. For offline builds set `-DFETCHCONTENT_SOURCE_DIR_REFLECTCPP=/path/to/reflect-cpp`.
 
-`pytest tests/emit` compiles generated boards with `CXX` and `CXXFLAGS`. Set `CXXFLAGS=-I/path/to/include`
-if `nlohmann/json.hpp` isn't on the compiler's default include path. Tests read the checked-in example
+After configuring CMake, `pytest tests/emit` compiles generated boards with `CXX` (default `clang++`)
+and `CXXFLAGS`. Add include paths to `CXXFLAGS` for `nlohmann/json.hpp` if needed, and for
+reflect-cpp if you configured outside `build/`. Tests read the checked-in example
 registry by default. To use the freshly built registry, run `build/cpp/tests/dump_test_registry > build/nodes.json`
 and set `TAPEOUT_TEST_REGISTRY=build/nodes.json`.
 
