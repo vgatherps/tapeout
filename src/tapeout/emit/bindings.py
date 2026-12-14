@@ -121,11 +121,18 @@ def _project(base: Ref, ref: Ref) -> Ref:
     return Ref(base.base, base.index if ref.index is None else ref.index, base.fields + ref.fields)
 
 
+def _check_output_id(root: _Root) -> None:
+    if isinstance(root, OutputRef) and not _valid_id(root.node_id):
+        raise ValueError(f"invalid graph node ID in {root}")
+
+
 def _flatten(aliases: Mapping[_Alias, Ref]) -> dict[_Alias, Ref]:
     resolved: dict[_Alias, Ref] = {}
     for root in aliases:
         if not isinstance(root, (OutputRef, ViewRef)):
             raise ValueError(f"invalid alias root {root}")
+        _check_output_id(root)
+        _check_output_id(aliases[root].base)
         path: dict[_Alias, Ref] = {}
         key: _Root = root
         while isinstance(key, (OutputRef, ViewRef)) and key in aliases and key not in resolved:
@@ -163,6 +170,7 @@ class _Locations:
         return ref
 
     def location(self, ref: Ref, *, scalar: bool = False) -> tuple[Ref, str]:
+        _check_output_id(ref.base)
         location = self.resolve(ref)
         name = self.types.get(location.base)
         if name is None:
@@ -473,6 +481,8 @@ def _bind_calls(
             source = copies[key].source.base
             access[key] = Access((source,) if isinstance(source, OutputRef) else ())
         else:
+            if not _valid_id(call.instance):
+                raise ValueError(f"invalid graph node ID in runtime method {call}")
             if call not in runtime:
                 raise ValueError(f"unknown runtime method for call {key}: {call}")
             method = methods[key] = runtime[call]
@@ -600,9 +610,11 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
         if isinstance(base, OutputRef):
             candidates.pop(base, None)
     for name, trigger in spec.output_events.items():
+        _check_output_id(trigger)
         if name not in spec.outputs or trigger not in triggers:
             raise ValueError(f"invalid output event {name!r}: {trigger}")
     for event, trigger in spec.events.items():
+        _check_output_id(trigger)
         if trigger not in triggers:
             raise ValueError(f"invalid trigger for event {event}: {trigger}")
     methods, access = _bind_calls(spec, runtime, locations, init.copies)

@@ -444,6 +444,18 @@ def test_handler_trigger_is_not_interchangeable_with_another_external() -> None:
         ))
 
 
+def test_bool_does_not_select_a_real_graph_node() -> None:
+    spec = _linked()
+    for bad in (
+        replace(spec, calls={**spec.calls, LOG: Method(True, "on_log")}),
+        replace(spec, outputs={"price": Ref(OutputRef(True, "last"))}),
+        replace(spec, events={TICK: TICKS, ALERT: OutputRef(False, "pulse")}),
+        replace(spec, aliases={ViewRef(7): Ref(OutputRef(True, "last"))}),
+    ):
+        with pytest.raises(ValueError, match="invalid graph node ID"):
+            check_board(REGISTRY, bad)
+
+
 def test_duplicate_physical_method_is_not_a_second_instance() -> None:
     spec = _copy_board()
     with pytest.raises(ValueError, match="call 10 duplicates method"):
