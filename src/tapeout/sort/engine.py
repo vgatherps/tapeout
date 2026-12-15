@@ -55,20 +55,8 @@ class SortStats:
     peak_tracked_event_entries: int = 0
 
 
-def validate_graph(graph: ExecutionGraph) -> None:
-    """Validate structural graph invariants before sorting.
-
-    Enforces all pre-sort checks:
-    1. Every node in `graph.nodes` has an entry in `graph.node_types` (and vice versa),
-       and every dependency references an existing node in `graph.nodes`.
-    2. Every `EventHandler`'s event exists in `graph.events` or `graph.external_events`.
-    3. Every triggered event on any node exists in `graph.events` or `graph.external_events`.
-    4. Every registered internal event's producer exists in `graph.nodes`, actually
-       triggers that event, and is not also registered as an external event.
-    5. Every `ExecutionHints.weight` is a non-negative `int` (excluding `bool`).
-    6. All keys in `graph.node_outputs` and `graph.edge_consumers` exist in `graph.nodes`.
-    """
-    # 1. Node dependencies and node_types coverage.
+def _validate_nodes_and_deps(graph: ExecutionGraph) -> None:
+    """Verify node/node_types parity and that every dependency target exists."""
     for node_id, deps in graph.nodes.items():
         if node_id not in graph.node_types:
             raise SortError(f"Node {node_id} is missing from node_types")
@@ -80,26 +68,23 @@ def validate_graph(graph: ExecutionGraph) -> None:
         if node_id not in graph.nodes:
             raise SortError(f"Node {node_id} in node_types is missing from nodes")
 
-    # 2 & 3. Handler events and triggered events exist; record producer->event matches.
+
+def _validate_events(graph: ExecutionGraph) -> None:
+    """Verify handler events, triggered events, and internal-event producers."""
     all_events: set[EventId] = set(graph.events.keys()) | graph.external_events
     matched_events: set[EventId] = set()
     for node_id, node_type in graph.node_types.items():
         if isinstance(node_type, EventHandler) and node_type.event not in all_events:
-            raise SortError(
-                f"Node {node_id} requires non-existent event {node_type.event}"
-            )
+            raise SortError(f"Node {node_id} requires non-existent event {node_type.event}")
         for event_id in node_type.triggered_events:
             if event_id not in all_events:
                 raise SortError(f"Node {node_id} triggers unknown event {event_id}")
             if graph.events.get(event_id) == node_id:
                 matched_events.add(event_id)
 
-    # 4. Internal event producers exist, trigger their event, and aren't external.
     for event_id, producer_node in graph.events.items():
         if producer_node not in graph.nodes:
-            raise SortError(
-                f"Event {event_id} produced by non-existent node {producer_node}"
-            )
+            raise SortError(f"Event {event_id} produced by non-existent node {producer_node}")
         if event_id not in matched_events:
             raise SortError(
                 f"Event {event_id} has producer {producer_node} "
@@ -111,7 +96,9 @@ def validate_graph(graph: ExecutionGraph) -> None:
                 f"produced by {producer_node}"
             )
 
-    # 5. ExecutionHints weights must be non-negative integers (not bool/float/str).
+
+def _validate_hints_and_edges(graph: ExecutionGraph) -> None:
+    """Verify execution-hint weights and node_outputs/edge_consumers node references."""
     for node_id, hints in graph.execution_hints.items():
         if (
             isinstance(hints.weight, bool)
@@ -123,13 +110,19 @@ def validate_graph(graph: ExecutionGraph) -> None:
                 "(must be a non-negative int)"
             )
 
-    # 6. Data-edge metadata keys must belong to graph.nodes.
     for node_id in graph.node_outputs:
         if node_id not in graph.nodes:
             raise SortError(f"Node {node_id} in node_outputs is missing from nodes")
     for node_id in graph.edge_consumers:
         if node_id not in graph.nodes:
             raise SortError(f"Node {node_id} in edge_consumers is missing from nodes")
+
+
+def validate_graph(graph: ExecutionGraph) -> None:
+    """Validate structural graph invariants before sorting."""
+    _validate_nodes_and_deps(graph)
+    _validate_events(graph)
+    _validate_hints_and_edges(graph)
 
 
 class _IndexedGraph:

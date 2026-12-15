@@ -2,55 +2,23 @@
 
 from __future__ import annotations
 
-import heapq
-
-
-class _UniqueMinHeap:
-    """Min-heap with O(1) membership deduplication for dense integer IDs."""
-
-    def __init__(self) -> None:
-        self._heap: list[int] = []
-        self._present: set[int] = set()
-
-    def push(self, item: int) -> None:
-        if item not in self._present:
-            self._present.add(item)
-            heapq.heappush(self._heap, item)
-
-    def pop(self) -> int:
-        item = heapq.heappop(self._heap)
-        self._present.remove(item)
-        return item
-
-    def peek(self) -> int:
-        return self._heap[0]
-
-    def clear(self) -> None:
-        self._heap.clear()
-        self._present.clear()
-
-    def __bool__(self) -> bool:
-        return bool(self._heap)
-
-    def __len__(self) -> int:
-        return len(self._heap)
-
-    def __contains__(self, item: int) -> bool:
-        return item in self._present
+from sortedcontainers import SortedDict, SortedSet
 
 
 class _OpenFrameQueryState:
     """Single active-frame cache of compatible closed producer paths.
 
     At most one `_OpenFrameQueryState` is retained globally in `_FramePathIndex`.
-    Because a frame's open-event set is invariant across every return from child
-    subframes, `match_memo` remains valid while that frame stays cached and bounds
-    trie parent walks for that frame to O(touched trie nodes).
+    Because a frame's open-event set is invariant across returns from child
+    subframes, `match_memo` stays valid while cached and bounds trie walks for
+    that frame to O(touched trie nodes).
     """
 
+    __slots__ = ("compat_events", "compat_min_by_path", "match_memo", "log_cursor")
+
     def __init__(self, cur_path_id: int, open_depth: int, log_cursor: int) -> None:
-        self.compat_heap: list[tuple[int, int]] = []
-        self.pushed_min: dict[int, int] = {}
+        self.compat_events: SortedSet[tuple[int, int]] = SortedSet()
+        self.compat_min_by_path: dict[int, int] = {}
         self.match_memo: dict[int, int] = {0: 0, cur_path_id: open_depth}
         self.log_cursor: int = log_cursor
 
@@ -59,16 +27,16 @@ class _FramePathIndex:
     """Tracks frame instances, canonical event paths, and enterable event queues.
 
     Rule 3 permits opening an internal event `E` inside an open frame `F` iff `E`'s
-    producer ran in a frame whose event set is a superset of `F`'s open events.
+    producer ran in a frame whose event set is a superset of `F`'s open events:
 
-    Producer frames fall into two regimes:
-    - **Producer frame still open**: `E` can only be entered from that exact producer
-      frame (never deeper), so `E` is indexed directly in `open_frame_ready[p_frame]`.
-    - **Producer frame already closed**: `E` is indexed by its producer's canonical
-      path ID in `active_closed_events_by_path`. At most one `_OpenFrameQueryState`
-      is cached globally (with a memoized trie walk `match_memo` and a monotonic
-      cursor into `closed_push_log`), keeping total retained heap entries strictly
-      bounded by O(active events) rather than growing across suspended stack frames.
+    - **Producer frame still open**: `E` can only open directly inside that frame,
+      so it lives in `_open_frame_ready[p_frame]`.
+    - **Producer frame already closed**: `E` can open at root or inside any open
+      frame whose event set is a subset of the producer's canonical path, so it is
+      indexed under `_active_closed_events_by_path[p_path_id]`.
+
+    All event sets use `sortedcontainers.SortedSet` for O(log n) eager removal on
+    `pull_handlers`, eliminating stale-entry sweeps.
     """
 
     def __init__(
@@ -80,8 +48,7 @@ class _FramePathIndex:
         self._external_flag = external_flag
         self._producer_idx = producer_idx
 
-        # Per-frame instance state (index 0 is root, path_id 0 is root).
-        # Physical ancestry and depth live solely in the interned path trie below.
+        # Per-frame instance state (frame 0 and path 0 are root).
         self._frame_is_open: list[bool] = [True]
         self._frame_path_id: list[int] = [0]
 
@@ -91,34 +58,36 @@ class _FramePathIndex:
         self._path_event: list[int] = [-1]
         self._path_depth: list[int] = [0]
 
-        # Open event membership on the active frame stack and O(1) closed-presence flags.
+        # Active open-frame stack membership and closed-event presence flags.
         self._open_event_flags: list[bool] = [False] * num_events
         self._open_depth: int = 0
         self._event_ever_closed: list[bool] = [False] * num_events
         self._open_frame_has_closed_child: list[bool] = [False]
 
-        # Ready handlers and enterable event queues.
+        # Ready handlers and active event indexes.
         self.ready_handlers_by_event: list[list[int]] = [[] for _ in range(num_events)]
         self._event_in_active_index: list[bool] = [False] * num_events
-        self._ready_external = _UniqueMinHeap()
-        self._root_ready_internal = _UniqueMinHeap()
-        self._held_plain_events = _UniqueMinHeap()
-        self._open_frame_ready: dict[int, _UniqueMinHeap] = {}
+        self._ready_external: SortedSet[int] = SortedSet()
+        self._root_ready_internal: SortedSet[int] = SortedSet()
+        self._held_plain_events: SortedSet[int] = SortedSet()
+        self._open_frame_ready: dict[int, SortedSet[int]] = {}
+        self._active_open_frame_of_event: list[int] = [-1] * num_events
 
-        # Active-only closed-producer paths (spent paths deactivate in O(1)).
-        self._active_closed_events_by_path: dict[int, _UniqueMinHeap] = {}
+        # Active-only closed-producer paths (spent paths deactivate in O(log n)).
+        self._active_closed_events_by_path: dict[int, SortedSet[int]] = {}
         self._active_closed_path_of_event: list[int] = [-1] * num_events
-        self._path_active_count: dict[int, int] = {}
-        self._active_closed_paths_by_depth: dict[int, set[int]] = {}
+        self._active_closed_paths_by_depth: SortedDict[int, set[int]] = SortedDict()
         self._closed_push_log: list[int] = []
 
-        # Single globally cached compatibility query state (never retained per stack frame).
+        # Single globally cached compatibility query state for the active frame.
         self._cached_query_frame: int = -1
         self._cached_query: _OpenFrameQueryState | None = None
 
         # Instrumentation counters for scaling tests.
         self.eligibility_checks: int = 0
         self.frame_parent_visits: int = 0
+
+    # ===== Event registration & handler pulling =====
 
     def add_ready_handler(
         self,
@@ -132,14 +101,14 @@ class _FramePathIndex:
         if self._external_flag[ev_idx]:
             if not self._event_in_active_index[ev_idx]:
                 self._event_in_active_index[ev_idx] = True
-                self._ready_external.push(ev_idx)
+                self._ready_external.add(ev_idx)
         else:
             self.activate_internal_event(ev_idx, call_frame, triggered)
 
     def mark_held_plain_event(self, ev_idx: int) -> None:
         """Record that non-root event `ev_idx` has held plain calls waiting for a frame."""
         if ev_idx >= 0:
-            self._held_plain_events.push(ev_idx)
+            self._held_plain_events.add(ev_idx)
 
     def activate_internal_event(
         self,
@@ -152,71 +121,87 @@ class _FramePathIndex:
             return
         prod_idx = self._producer_idx[ev_idx]
         p_frame = call_frame[prod_idx]
-        if p_frame == -1 or not triggered[ev_idx]:
-            return
-        if not self.ready_handlers_by_event[ev_idx]:
+        if p_frame == -1 or not triggered[ev_idx] or not self.ready_handlers_by_event[ev_idx]:
             return
 
         self._event_in_active_index[ev_idx] = True
         if p_frame == 0:
-            self._root_ready_internal.push(ev_idx)
+            self._root_ready_internal.add(ev_idx)
             return
 
         if self._frame_is_open[p_frame]:
-            heap = self._open_frame_ready.get(p_frame)
-            if heap is None:
-                heap = _UniqueMinHeap()
-                self._open_frame_ready[p_frame] = heap
-            heap.push(ev_idx)
+            self._open_frame_ready.setdefault(p_frame, SortedSet()).add(ev_idx)
+            self._active_open_frame_of_event[ev_idx] = p_frame
             return
 
         # Producer's frame already closed: enterable from root or any compatible frame.
-        self._root_ready_internal.push(ev_idx)
+        self._root_ready_internal.add(ev_idx)
         p_path_id = self._frame_path_id[p_frame]
         self._active_closed_path_of_event[ev_idx] = p_path_id
 
-        prev_count = self._path_active_count.get(p_path_id, 0)
-        self._path_active_count[p_path_id] = prev_count + 1
-        if prev_count == 0:
+        path_events = self._active_closed_events_by_path.get(p_path_id)
+        if path_events is None:
+            path_events = SortedSet((ev_idx,))
+            self._active_closed_events_by_path[p_path_id] = path_events
             depth = self._path_depth[p_path_id]
             self._active_closed_paths_by_depth.setdefault(depth, set()).add(p_path_id)
-
-        path_heap = self._active_closed_events_by_path.get(p_path_id)
-        if path_heap is None:
-            path_heap = _UniqueMinHeap()
-            self._active_closed_events_by_path[p_path_id] = path_heap
-            path_heap.push(ev_idx)
             self._closed_push_log.append(p_path_id)
         else:
-            self._clean_closed_path_top(path_heap)
-            prev_min = path_heap.peek() if path_heap else -1
-            path_heap.push(ev_idx)
-            if prev_min == -1 or ev_idx < prev_min:
+            prev_min = path_events[0]
+            path_events.add(ev_idx)
+            if ev_idx < prev_min:
                 self._closed_push_log.append(p_path_id)
 
     def pull_handlers(self, ev_idx: int) -> list[int]:
-        """Take all queued ready handlers for `ev_idx` and deactivate `ev_idx`."""
+        """Take all queued ready handlers for `ev_idx` and eagerly deactivate `ev_idx`."""
         handlers = self.ready_handlers_by_event[ev_idx]
         if not handlers:
             return []
         self.ready_handlers_by_event[ev_idx] = []
         self._event_in_active_index[ev_idx] = False
 
-        p_path_id = self._active_closed_path_of_event[ev_idx]
-        if p_path_id != -1:
-            self._active_closed_path_of_event[ev_idx] = -1
-            new_count = self._path_active_count[p_path_id] - 1
-            if new_count == 0:
-                del self._path_active_count[p_path_id]
-                depth = self._path_depth[p_path_id]
-                bucket = self._active_closed_paths_by_depth[depth]
-                bucket.discard(p_path_id)
-                if not bucket:
-                    del self._active_closed_paths_by_depth[depth]
-                self._active_closed_events_by_path.pop(p_path_id, None)
-            else:
-                self._path_active_count[p_path_id] = new_count
+        if self._external_flag[ev_idx]:
+            self._ready_external.discard(ev_idx)
+            return handlers
+
+        self._root_ready_internal.discard(ev_idx)
+        self._deactivate_open_frame_event(ev_idx)
+        self._deactivate_closed_path_event(ev_idx)
         return handlers
+
+    def _deactivate_open_frame_event(self, ev_idx: int) -> None:
+        p_frame = self._active_open_frame_of_event[ev_idx]
+        if p_frame == -1:
+            return
+        self._active_open_frame_of_event[ev_idx] = -1
+        open_set = self._open_frame_ready.get(p_frame)
+        if open_set is not None:
+            open_set.discard(ev_idx)
+            if not open_set:
+                del self._open_frame_ready[p_frame]
+
+    def _deactivate_closed_path_event(self, ev_idx: int) -> None:
+        p_path_id = self._active_closed_path_of_event[ev_idx]
+        if p_path_id == -1:
+            return
+        self._active_closed_path_of_event[ev_idx] = -1
+        path_events = self._active_closed_events_by_path.get(p_path_id)
+        if path_events is None:
+            return
+
+        path_events.discard(ev_idx)
+        if not path_events:
+            del self._active_closed_events_by_path[p_path_id]
+            depth = self._path_depth[p_path_id]
+            bucket = self._active_closed_paths_by_depth[depth]
+            bucket.discard(p_path_id)
+            if not bucket:
+                del self._active_closed_paths_by_depth[depth]
+            self._sync_cached_path(p_path_id, None)
+        else:
+            self._sync_cached_path(p_path_id, path_events[0])
+
+    # ===== Frame lifecycle =====
 
     def enter_frame(self, parent_frame_idx: int, ev_idx: int) -> int:
         """Open a new frame instance for `ev_idx` under `parent_frame_idx`."""
@@ -240,9 +225,12 @@ class _FramePathIndex:
         return new_frame_idx
 
     def exit_frame(self, frame_idx: int, ev_idx: int) -> None:
-        """Close `frame_idx`, discarding its open-frame heap and cached query if owned."""
+        """Close `frame_idx`, discarding its open-frame index and cached query if owned."""
         self._frame_is_open[frame_idx] = False
-        self._open_frame_ready.pop(frame_idx, None)
+        dropped = self._open_frame_ready.pop(frame_idx, None)
+        if dropped:
+            for queued_ev in dropped:
+                self._active_open_frame_of_event[queued_ev] = -1
         if self._cached_query_frame == frame_idx:
             self._cached_query_frame = -1
             self._cached_query = None
@@ -255,6 +243,8 @@ class _FramePathIndex:
             if self._open_depth == 0:
                 self._closed_push_log.clear()
 
+    # ===== Event selection & diagnostics =====
+
     def find_next_event(
         self,
         current_frame_idx: int,
@@ -266,55 +256,59 @@ class _FramePathIndex:
         return self._find_next_nested_event(current_frame_idx)
 
     def retained_internal_heap_entries(self) -> int:
-        """Return total entries currently retained across all internal event heaps."""
+        """Return total entries currently retained across all internal event sets."""
         cached_entries = (
-            len(self._cached_query.compat_heap) if self._cached_query is not None else 0
+            len(self._cached_query.compat_events) if self._cached_query is not None else 0
         )
         return (
             len(self._root_ready_internal)
-            + sum(len(h) for h in self._open_frame_ready.values())
-            + sum(len(h) for h in self._active_closed_events_by_path.values())
+            + sum(len(s) for s in self._open_frame_ready.values())
+            + sum(len(s) for s in self._active_closed_events_by_path.values())
             + cached_entries
         )
 
     def count_event_heap_entries(self, ev_idx: int) -> int:
-        """Return how many internal heap entries currently reference `ev_idx`."""
+        """Return how many internal event sets currently reference `ev_idx`."""
         count = 1 if ev_idx in self._root_ready_internal else 0
-        count += sum(1 for h in self._open_frame_ready.values() if ev_idx in h)
-        count += sum(1 for h in self._active_closed_events_by_path.values() if ev_idx in h)
+        count += sum(1 for s in self._open_frame_ready.values() if ev_idx in s)
+        count += sum(1 for s in self._active_closed_events_by_path.values() if ev_idx in s)
         if self._cached_query is not None:
-            count += sum(1 for e, _ in self._cached_query.compat_heap if e == ev_idx)
+            count += sum(1 for e, _ in self._cached_query.compat_events if e == ev_idx)
         return count
 
-    # ===== Internal lookup helpers =====
-
-    def _is_active_event(self, ev_idx: int) -> bool:
-        return self._event_in_active_index[ev_idx] and bool(self.ready_handlers_by_event[ev_idx])
-
-    def _clean_closed_path_top(self, path_heap: _UniqueMinHeap) -> None:
-        while path_heap and not self._is_active_event(path_heap.peek()):
-            path_heap.pop()
+    # ===== Root & nested lookup helpers =====
 
     def _find_next_root_event(self, held_plain_calls: dict[int, list[int]]) -> int:
         # 1. External events first (only enterable at root).
-        while self._ready_external:
-            ev_idx = self._ready_external.pop()
-            if self._is_active_event(ev_idx):
-                return ev_idx
+        if self._ready_external:
+            return self._ready_external.pop(0)
 
-        # 2. Internal events (every active internal event is enterable at root).
-        while self._root_ready_internal:
-            ev_idx = self._root_ready_internal.pop()
-            if self._is_active_event(ev_idx):
-                return ev_idx
+        # 2. Active internal events (every active internal event is enterable at root).
+        if self._root_ready_internal:
+            return self._root_ready_internal.pop(0)
 
         # 3. Held plain calls needing a frame opened at root.
         while self._held_plain_events:
-            ev_idx = self._held_plain_events.pop()
+            ev_idx = self._held_plain_events.pop(0)
             if held_plain_calls.get(ev_idx):
                 return ev_idx
-
         return -1
+
+    def _sync_cached_path(self, p_path_id: int, new_min: int | None) -> None:
+        state = self._cached_query
+        if state is None:
+            return
+        old_min = state.compat_min_by_path.get(p_path_id)
+        if old_min is None:
+            return
+        if old_min == new_min:
+            return
+        state.compat_events.discard((old_min, p_path_id))
+        if new_min is None:
+            del state.compat_min_by_path[p_path_id]
+        else:
+            state.compat_events.add((new_min, p_path_id))
+            state.compat_min_by_path[p_path_id] = new_min
 
     def _is_path_compatible(
         self,
@@ -333,6 +327,7 @@ class _FramePathIndex:
         if self._path_depth[p_path_id] < open_depth:
             return False
 
+        # Walk up the canonical path trie until hitting a memoized ancestor.
         trail: list[int] = []
         curr = p_path_id
         path_parent = self._path_parent
@@ -357,19 +352,19 @@ class _FramePathIndex:
         cur_path_id: int,
         open_depth: int,
     ) -> None:
-        path_heap = self._active_closed_events_by_path.get(p_path_id)
-        if path_heap is None:
-            return
-        self._clean_closed_path_top(path_heap)
-        if not path_heap:
+        path_events = self._active_closed_events_by_path.get(p_path_id)
+        if not path_events:
             return
         if not self._is_path_compatible(p_path_id, cur_path_id, open_depth, state.match_memo):
             return
-        min_ev = path_heap.peek()
-        prev_pushed = state.pushed_min.get(p_path_id)
-        if prev_pushed is None or min_ev < prev_pushed:
-            state.pushed_min[p_path_id] = min_ev
-            heapq.heappush(state.compat_heap, (min_ev, p_path_id))
+        new_min = path_events[0]
+        old_min = state.compat_min_by_path.get(p_path_id)
+        if old_min == new_min:
+            return
+        if old_min is not None:
+            state.compat_events.discard((old_min, p_path_id))
+        state.compat_events.add((new_min, p_path_id))
+        state.compat_min_by_path[p_path_id] = new_min
 
     def _get_or_update_query_state(
         self,
@@ -392,106 +387,53 @@ class _FramePathIndex:
                 state.log_cursor = len(log)
             return state
 
-        state = _OpenFrameQueryState(
-            cur_path_id=cur_path_id,
-            open_depth=open_depth,
-            log_cursor=len(self._closed_push_log),
-        )
-        for depth, path_set in self._active_closed_paths_by_depth.items():
-            if depth < open_depth:
-                continue
+        # Fresh scan over only closed paths deep enough to contain all open events.
+        state = _OpenFrameQueryState(cur_path_id, open_depth, len(self._closed_push_log))
+        for depth in self._active_closed_paths_by_depth.irange(minimum=open_depth):
+            path_set = self._active_closed_paths_by_depth[depth]
             if depth == 1:
-                # With depth == 1 >= open_depth >= 1, only cur_path_id can match.
                 if cur_path_id in path_set:
                     self._offer_path_to_query_state(state, cur_path_id, cur_path_id, open_depth)
                 continue
             for p_path_id in path_set:
                 self._offer_path_to_query_state(state, p_path_id, cur_path_id, open_depth)
 
-        if not state.compat_heap:
+        if not state.compat_events:
             return None
-
         self._cached_query_frame = current_frame_idx
         self._cached_query = state
         return state
 
-    def _peek_compatible_closed_event(
-        self,
-        state: _OpenFrameQueryState,
-    ) -> tuple[int, int] | None:
-        compat_heap = state.compat_heap
-        pushed_min = state.pushed_min
-        open_flags = self._open_event_flags
-
-        while compat_heap:
-            ev_idx, p_path_id = compat_heap[0]
-            path_heap = self._active_closed_events_by_path.get(p_path_id)
-            if path_heap is None:
-                heapq.heappop(compat_heap)
-                if pushed_min.get(p_path_id) == ev_idx:
-                    del pushed_min[p_path_id]
-                continue
-
-            self._clean_closed_path_top(path_heap)
-            if not path_heap:
-                heapq.heappop(compat_heap)
-                if pushed_min.get(p_path_id) == ev_idx:
-                    del pushed_min[p_path_id]
-                continue
-
-            cur_min = path_heap.peek()
-            if cur_min == ev_idx and not open_flags[ev_idx]:
-                return (ev_idx, p_path_id)
-
-            # Stale heap entry: drop it and re-seed with the path's current minimum.
-            heapq.heappop(compat_heap)
-            if pushed_min.get(p_path_id) == ev_idx:
-                del pushed_min[p_path_id]
-            if cur_min != ev_idx:
-                prev_pushed = pushed_min.get(p_path_id)
-                if prev_pushed is None or cur_min < prev_pushed:
-                    pushed_min[p_path_id] = cur_min
-                    heapq.heappush(compat_heap, (cur_min, p_path_id))
-        return None
-
     def _find_next_nested_event(self, current_frame_idx: int) -> int:
         open_flags = self._open_event_flags
 
-        open_heap = self._open_frame_ready.get(current_frame_idx)
+        # Candidate 1: events produced directly inside this still-open frame.
+        open_set = self._open_frame_ready.get(current_frame_idx)
         cand_open = -1
-        if open_heap is not None:
-            while open_heap:
-                ev_idx = open_heap.peek()
-                if self._is_active_event(ev_idx) and not open_flags[ev_idx]:
+        if open_set:
+            for ev_idx in open_set:
+                if not open_flags[ev_idx]:
                     cand_open = ev_idx
                     break
-                open_heap.pop()
 
+        # Candidate 2: events from compatible closed producer paths.
         state = self._get_or_update_query_state(current_frame_idx)
-        compat_cand = self._peek_compatible_closed_event(state) if state is not None else None
-        cand_compat = compat_cand[0] if compat_cand is not None else -1
+        cand_compat = -1
+        if state is not None:
+            for ev_idx, p_path_id in state.compat_events:
+                if cand_compat != -1 and ev_idx >= cand_compat:
+                    break
+                if not open_flags[ev_idx]:
+                    cand_compat = ev_idx
+                    break
+                for other_ev in self._active_closed_events_by_path[p_path_id]:
+                    if not open_flags[other_ev]:
+                        if cand_compat == -1 or other_ev < cand_compat:
+                            cand_compat = other_ev
+                        break
 
-        if cand_open == -1 and cand_compat == -1:
-            return -1
-        if cand_compat == -1 or (cand_open != -1 and cand_open <= cand_compat):
-            assert open_heap is not None
-            open_heap.pop()
+        if cand_open == -1:
+            return cand_compat
+        if cand_compat == -1 or cand_open <= cand_compat:
             return cand_open
-
-        assert state is not None and compat_cand is not None
-        ev_idx, p_path_id = compat_cand
-        heapq.heappop(state.compat_heap)
-        if state.pushed_min.get(p_path_id) == ev_idx:
-            del state.pushed_min[p_path_id]
-        path_heap = self._active_closed_events_by_path.get(p_path_id)
-        if path_heap is not None:
-            if path_heap and path_heap.peek() == ev_idx:
-                path_heap.pop()
-            self._clean_closed_path_top(path_heap)
-            if path_heap:
-                nxt_min = path_heap.peek()
-                prev_pushed = state.pushed_min.get(p_path_id)
-                if prev_pushed is None or nxt_min < prev_pushed:
-                    state.pushed_min[p_path_id] = nxt_min
-                    heapq.heappush(state.compat_heap, (nxt_min, p_path_id))
-        return ev_idx
+        return cand_compat
