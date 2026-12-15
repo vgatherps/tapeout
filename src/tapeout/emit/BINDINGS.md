@@ -8,6 +8,8 @@ Pass [`check_board`](bindings.py) a registry and a `BoardSpec` with typed IDs an
 
 `calls` maps schedule IDs to `Method`, `Copy` or an explicit synthetic `None`. After construction, `propagation` runs every compute and copy in order, ignoring guards and skipping handlers. Runtime `entries` contain reachable calls. Each entry clears the externals it tests, and the first clears all externals. `events` binds triggers independently of the payloads handlers read.
 
+A real producer must write the flag its frame tests. A synthetic join can stand in for a producer only if the plan schedules a writer before that frame. Native calls support scalar and event ports, not tensors, aggregate ports or cleanup methods.
+
 A runtime constant uses an ordinary parameterized initializer. A `StructuralConstant("F32", 0.5)` or `StructuralConstant("F64", 0.5)` has one immutable `output` and no parameter or scheduled method. `dead_params` records eliminated parameter owners. `unique_names` maps aliases to original IDs.
 
 `BoundBoard` exposes read-only mappings. Its `access` and `candidates` feed the [storage planner](storage.py). See the [binding tests](../../../tests/emit/test_bindings.py) for sparse IDs, linked events, strided copies and construction dependencies.

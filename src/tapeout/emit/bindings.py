@@ -3,7 +3,6 @@
 import math
 import struct
 import sys
-from collections import deque
 from collections.abc import Mapping
 from dataclasses import KW_ONLY, dataclass, field
 from itertools import chain
@@ -128,7 +127,7 @@ class BoundBoard:
         return name
 
 
-def _schedule(spec: BoardSpec) -> dict[NodeId, EventId | None]:
+def _check_schedule(spec: BoardSpec, board: BoundBoard) -> None:
     """Check only physical bindings. The sorter owns plan structure and ordering."""
     if not spec.entries:
         raise ValueError("missing default entry")
@@ -140,9 +139,10 @@ def _schedule(spec: BoardSpec) -> dict[NodeId, EventId | None]:
         clears = set(entry.clears)
         if len(clears) != len(entry.clears) or not clears <= spec.externals.keys():
             raise ValueError(f"invalid external clears for entry {name!r}: {entry.clears}")
-        pending = deque(entry.plan.root)
+        written: set[EventId] = set()
+        pending = list(reversed(entry.plan.root))
         while pending:
-            item = pending.popleft()
+            item = pending.pop()
             if isinstance(item, ExecutionFrame):
                 event = item.event_id
                 trigger = spec.events.get(event)
@@ -152,20 +152,36 @@ def _schedule(spec: BoardSpec) -> dict[NodeId, EventId | None]:
                     raise ValueError(f"{name} external event mismatch for {event}")
                 if isinstance(trigger, ExternalRef) and trigger.name not in clears:
                     raise ValueError(f"{name} must clear external event {event}: {trigger}")
-                pending.extend(item.items)
+                if isinstance(trigger, OutputRef):
+                    producer = board.access[entry.plan.events[event]]
+                    if producer is not None and event not in producer.triggers:
+                        raise ValueError(f"{name} producer of event {event} does not write flag")
+                    if event not in written:
+                        raise ValueError(f"{name} missing writer before event {event}: {trigger}")
+                pending.extend(reversed(item.items))
             elif isinstance(item, NodeItem):
                 key = item.node_id
                 if key not in spec.calls:
                     raise ValueError(f"{name} missing call binding {key}")
+                if (action := board.access[key]) is not None:
+                    written.update(action.triggers)
                 role = entry.plan.node_types[key]
                 handler = role.event if isinstance(role, EventHandler) else None
                 if entry is propagation:
                     complete[key] = handler
+                    method = board.methods.get(key)
+                    is_handler = method is not None and method.kind == "event"
+                    if action is not None and is_handler != (handler is not None):
+                        raise ValueError(f"call {key} has wrong handler role")
                 elif key not in complete:
                     raise ValueError(f"{name} call {key} absent from propagation")
                 elif handler != complete[key]:
                     raise ValueError(f"{name} call {key} changed handler role")
-    return complete
+    for key, call in spec.calls.items():
+        if key in complete or call is None:
+            continue
+        if isinstance(call, Copy) or board.methods[key].kind == "compute":
+            raise ValueError(f"propagation missing call {key}: {call}")
 
 
 def _cell(ref: Ref, offset: int = 0) -> Ref:
@@ -294,32 +310,22 @@ def _bind_calls(
     spec: BoardSpec, board: BoundBoard, events: Mapping[Endpoint, EventId],
     methods: dict[NodeId, MethodSpec], access: dict[NodeId, Access | None],
 ) -> None:
-    complete = _schedule(spec)
     runtime = {
         Method(i, m.name): m for i, node in board.nodes.items()
-        for m in node.methods if m.kind != "init"
+        for m in node.methods if m.kind in ("compute", "event")
     }
-    invoked: set[Method] = set()
     for key, call in spec.calls.items():
         if call is None:
             access[key] = None
             continue
-        if isinstance(call, Method) and call not in runtime:
-            raise ValueError(f"unknown runtime method for call {key}: {call}")
-        handler = isinstance(call, Method) and runtime[call].kind == "event"
-        if key not in complete:
-            if isinstance(call, Copy) or runtime[call].kind == "compute":
-                raise ValueError(f"propagation missing call {key}: {call}")
-        elif handler != (complete[key] is not None):
-            raise ValueError(f"call {key} has wrong handler role")
         if isinstance(call, Copy):
             source = board.resolve(call.source).base
             access[key] = Access((source,) if isinstance(source, OutputRef) else ())
             continue
-        if call in invoked:
-            raise ValueError(f"call {key} duplicates method {call}")
-        invoked.add(call)
-        methods[key] = runtime[call]
+        method = runtime.pop(call, None)
+        if method is None:
+            raise ValueError(f"call {key} has unknown or duplicate runtime method {call}")
+        methods[key] = method
         instance = spec.instances[call.instance]
         assert isinstance(instance, Instance)
         reads: list[OutputRef] = []
@@ -335,8 +341,8 @@ def _bind_calls(
                     reads.append(source)
         fired = tuple(events[w] for w in writes if w in events)
         access[key] = Access(tuple(reads), tuple(writes), fired)
-    for ref, method in runtime.items():
-        if method.kind == "compute" and ref not in invoked:
+    for ref, remaining in runtime.items():
+        if remaining.kind == "compute":
             raise ValueError(f"missing compute binding for {ref}")
 
 
@@ -352,9 +358,11 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
     types = registry.type_map()
     names: dict[_Root, str] = {}
     sizes: dict[_Root, int] = {}
-    externals = {ExternalRef(name): value for name, value in spec.externals.items()}
-    triggers: set[Endpoint] = set(externals)
-    for root, value in chain(externals.items(), spec.buffers.items()):
+    triggers: set[Endpoint] = set()
+    externals = ((ExternalRef(name), value) for name, value in spec.externals.items())
+    for root, value in chain[tuple[_Root, str | Buffer]](externals, spec.buffers.items()):
+        if isinstance(root, ExternalRef):
+            triggers.add(root)
         if isinstance(value, Buffer):
             if type(value.size) is not int or not 0 < value.size <= sys.maxsize:
                 raise ValueError(f"invalid buffer size for {root}")
@@ -381,7 +389,11 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
             raise ValueError(f"unknown node definition {instance.definition!r} at instance {i}")
         nodes[i] = definitions[instance.definition]
         for method in nodes[i].methods:
+            if method.kind == "cleanup":
+                raise ValueError(f"native boards do not support cleanup methods on {nodes[i].name}")
             for port in method.ports:
+                if port.is_aggregate or port.is_tensor:
+                    raise ValueError(f"unsupported native port {port.name!r}: {port.kind}")
                 if port.access != "write":
                     continue
                 output = OutputRef(i, port.name)
@@ -401,8 +413,8 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
 
     board = BoundBoard(
         MappingProxyType(nodes), MappingProxyType(methods), MappingProxyType(access),
-        MappingProxyType(candidates), MappingProxyType(names), MappingProxyType(dict(spec.in_place)),
-        MappingProxyType(sizes),
+        MappingProxyType(candidates), MappingProxyType(names),
+        MappingProxyType(dict(spec.in_place)), MappingProxyType(sizes),
         MappingProxyType({(t.name, f.name): f.type for t in registry.types for f in t.fields}),
     )
     for exported in spec.outputs.values():
@@ -411,4 +423,5 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
             candidates.pop(exported.base, None)
     _check_construction(spec, board, types)
     _bind_calls(spec, board, events, methods, access)
+    _check_schedule(spec, board)
     return board

@@ -138,6 +138,41 @@ def test_group_cannot_leave_its_guard_set() -> None:
         check_board(REGISTRY, replace(spec, entries={**spec.entries, "ticks": group}))
 
 
+def test_entry_with_synthetic_producer_still_needs_a_writer() -> None:
+    spec = _linked()
+    ticks = spec.entries["ticks"]
+    plan = replace(
+        ticks.plan, root=(NodeItem(JOIN), ExecutionFrame(ALERT, (NodeItem(LOG),))),
+        node_types={JOIN: PlainNode((ALERT,)), LOG: EventHandler(ALERT)},
+    )
+    with pytest.raises(ValueError, match="ticks missing writer"):
+        check_board(REGISTRY, replace(
+            spec, entries={**spec.entries, "ticks": replace(ticks, plan=plan)},
+        ))
+
+
+def test_real_producer_cannot_test_another_instances_flag() -> None:
+    spec = _linked()
+    other = NodeId(20)
+    plan = ExecutionPlan(
+        (NodeItem(COMPUTE), NodeItem(other), ExecutionFrame(ALERT, (NodeItem(LOG),))),
+        {COMPUTE: PlainNode((ALERT,)), other: PlainNode(), LOG: EventHandler(ALERT)},
+        {ALERT: COMPUTE}, frozenset(),
+    )
+    spec = replace(
+        spec, instances={
+            **spec.instances, 2: Instance("Pulse", {"input": Ref(BOOKS, 0, ("bid", "price"))}),
+        },
+        calls={
+            COMPUTE: Method(0, "compute"), other: Method(2, "compute"), LOG: Method(1, "on_log"),
+        },
+        events={ALERT: OutputRef(2, "pulse")}, propagation=plan,
+        entries={"all": Entry(plan, ("tick", "books"))},
+    )
+    with pytest.raises(ValueError, match="producer of event 2 does not write"):
+        check_board(REGISTRY, spec)
+
+
 def test_missing_synthetic_is_not_an_implicit_noop() -> None:
     spec = _linked()
     calls = dict(spec.calls)
@@ -155,7 +190,7 @@ def test_only_runtime_methods_can_be_scheduled(method: Method) -> None:
 
 def test_compute_cannot_replace_a_handler() -> None:
     spec = _linked()
-    calls = {**spec.calls, COMPUTE: None, LOG: Method(0, "compute")}
+    calls = {**spec.calls, COMPUTE: None, MARK: Method(0, "compute")}
     with pytest.raises(ValueError, match="handler role"):
         check_board(REGISTRY, replace(spec, calls=calls))
 
@@ -432,7 +467,7 @@ def test_sparse_identical_instances_remain_distinct_when_only_one_escapes() -> N
 
 
 @pytest.mark.parametrize("missing", [COMPUTE, COPY])
-def test_propagation_requires_scheduled_calls_not_metadata(missing: NodeId) -> None:
+def test_propagation_covers_every_compute_and_copy(missing: NodeId) -> None:
     spec = _copy_board()
     plan = replace(spec.propagation, root=(NodeItem(COPY if missing == COMPUTE else COMPUTE),))
     with pytest.raises(ValueError, match=rf"propagation missing .*{missing}"):
@@ -507,11 +542,35 @@ def test_each_event_binds_a_distinct_trigger(trigger: OutputRef | ExternalRef) -
 
 def test_duplicate_physical_method_is_not_a_second_instance() -> None:
     spec = _copy_board()
-    with pytest.raises(ValueError, match="call 10 duplicates method"):
+    with pytest.raises(ValueError, match="call 10 .*duplicate runtime method"):
         check_board(REGISTRY, replace(
             spec, calls={**spec.calls, MARK: Method(0, "compute")},
             propagation=_sequence(COMPUTE, MARK, COPY),
         ))
+
+
+@pytest.mark.parametrize("kind", ["cleanup", "tensor", "aggregate_scalar"])
+def test_neutral_registry_features_without_a_native_call_form_are_rejected(kind: str) -> None:
+    method: dict[str, Any] = {"name": "end", "kind": "cleanup"}
+    if kind != "cleanup":
+        port = {"name": "input", "access": "read", "type": "F64", "kind": kind}
+        method = {"name": "compute", "kind": "compute", "ports": [port]}
+    registry = load_registry_schema({
+        "schema_version": 2,
+        "types": [{"name": "F64", "cpp_type": "double", "kind": "builtin"}],
+        "nodes": [{"name": "Reader", "cpp_type": "Reader", "methods": [
+            {"name": "init", "kind": "init"}, method,
+        ]}],
+    })
+    plan = _sequence() if kind == "cleanup" else _sequence(COMPUTE)
+    spec = BoardSpec(
+        instances={0: Instance("Reader", {} if kind == "cleanup" else {"input": Ref(BOOKS)})},
+        externals={"books": "F64"}, buffers={}, events={}, outputs={}, propagation=plan,
+        calls={} if kind == "cleanup" else {COMPUTE: Method(0, "compute")},
+        entries={"all": Entry(plan, ("books",))},
+    )
+    with pytest.raises(ValueError, match=kind):
+        check_board(registry, spec)
 
 
 def test_projected_copy_checks_assignability_of_the_selected_type() -> None:
