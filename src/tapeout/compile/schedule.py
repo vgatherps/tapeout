@@ -1,0 +1,528 @@
+"""Lower ``PreparedGraph`` + ``GatherAllocationPlan`` into validated ``ExecutionPlan``s."""
+
+from __future__ import annotations
+
+import heapq
+from collections import defaultdict
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+
+from tapeout.emit.bindings import Entry
+from tapeout.gather import GatherAllocationPlan, GatherCopy, plan_graph_gathers
+from tapeout.ir.nodes import (
+    FieldAccess,
+    GraphNode,
+    NodeCall,
+    TensorGather,
+    TensorIndex,
+    TensorReshape,
+    TensorSlice,
+    TensorTranspose,
+)
+from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link, OutputRef, data_of
+from tapeout.prep._ir_walk import iter_link_endpoints, iter_node_links
+from tapeout.prep.access_table import CallId, CallKind, MethodAccess
+from tapeout.prep.call_graph import PreparedGraph
+from tapeout.prep.validator import ValidatedGraph
+from tapeout.sort import (
+    CutConfig,
+    EdgeId,
+    EventHandler,
+    EventId,
+    ExecutionGraph,
+    ExecutionHints,
+    ExecutionPlan,
+    NodeId,
+    PlainNode,
+    ReachabilityIndex,
+    SchedulerFactory,
+    forward_closure,
+    restrict_to,
+    topological_sort,
+)
+
+_SYNTHETIC_KINDS: frozenset[CallKind] = frozenset(
+    {
+        CallKind.SYNTHETIC_EVENT_JOIN,
+        CallKind.SYNTHETIC_EXTERNAL_HANDLER,
+        CallKind.SYNTHETIC_EVENT_HANDLER,
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduledCopy:
+    """One gather scalar copy lowered into the execution schedule."""
+
+    call_id: NodeId
+    copy: GatherCopy
+    source_node_id: int | None
+    source_initialized_at_init: bool
+
+
+@dataclass(frozen=True, slots=True)
+class LoweredSchedule:
+    """Validated schedules, construction order, and call/event bindings for a pruned graph."""
+
+    prepared: PreparedGraph
+    gather_plan: GatherAllocationPlan
+    graph: ExecutionGraph
+    events: Mapping[EventId, Endpoint]
+    event_ids: Mapping[Endpoint, EventId]
+    call_bindings: Mapping[NodeId, CallId | ScheduledCopy | None]
+    instance_order: tuple[int, ...]
+    init_copies: Mapping[int, tuple[NodeId, ...]]
+    propagation: ExecutionPlan
+    entries: Mapping[str, Entry]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "events", MappingProxyType(dict(self.events)))
+        object.__setattr__(self, "event_ids", MappingProxyType(dict(self.event_ids)))
+        object.__setattr__(self, "call_bindings", MappingProxyType(dict(self.call_bindings)))
+        object.__setattr__(self, "init_copies", MappingProxyType(dict(self.init_copies)))
+        object.__setattr__(self, "entries", MappingProxyType(dict(self.entries)))
+
+
+def immovable_for_emit(
+    validated: ValidatedGraph,
+    *,
+    extra_immovable: Iterable[Link] = (),
+) -> frozenset[Endpoint]:
+    """Return endpoints that cannot be nested ``in_place`` inside a gather buffer for ``emit``.
+
+    ``tapeout.emit`` only allows registered non-event method outputs in ``BoardSpec.in_place``.
+    Externals, event write ports, and caller-supplied pins (such as structural constants) are
+    marked immovable here; ``FieldAccess`` and ``TensorIndex`` views are marked automatically by
+    ``tapeout.gather.extract_gather_inputs``.
+    """
+    snapshot = validated.snapshot
+    immovable: set[Endpoint] = {ExternalRef(ext.name) for ext in snapshot.externals}
+    immovable.update(data_of(link) for link in extra_immovable)
+    for nid, node in snapshot.nodes.items():
+        if not isinstance(node, NodeCall):
+            continue
+        node_def = validated.registry.nodes[node.definition]
+        for method in node_def.methods:
+            for port in method.ports:
+                if port.access == "write" and port.is_event:
+                    immovable.add(OutputRef(nid, port.name))
+    return frozenset(immovable)
+
+
+def _trace_upstream_node_calls(
+    nodes: Mapping[int, GraphNode],
+    start_links: Iterable[Link],
+) -> set[int]:
+    """Find all live ``NodeCall`` IDs reachable backward through transparent view/gather nodes."""
+    upstream: set[int] = set()
+    visited_transparent: set[int] = set()
+    stack: list[Link] = list(start_links)
+    while stack:
+        link = stack.pop()
+        for ep in iter_link_endpoints(link):
+            if not isinstance(ep, OutputRef):
+                continue
+            target = nodes[ep.node_id]
+            if isinstance(target, NodeCall):
+                upstream.add(ep.node_id)
+            elif ep.node_id not in visited_transparent:
+                visited_transparent.add(ep.node_id)
+                stack.extend(iter_node_links(target))
+    return upstream
+
+
+def _compute_instance_order(validated: ValidatedGraph) -> tuple[int, ...]:
+    """Topologically order live ``NodeCall`` IDs for construction (ascending ID tie-break)."""
+    nodes = validated.snapshot.nodes
+    live_calls = [nid for nid, node in nodes.items() if isinstance(node, NodeCall)]
+    in_degree: dict[int, int] = {nid: 0 for nid in live_calls}
+    dependents: dict[int, list[int]] = {nid: [] for nid in live_calls}
+
+    for nid in live_calls:
+        node = nodes[nid]
+        assert isinstance(node, NodeCall)
+        deps = _trace_upstream_node_calls(nodes, iter_node_links(node))
+        deps.discard(nid)
+        in_degree[nid] = len(deps)
+        for dep in deps:
+            dependents[dep].append(nid)
+
+    ready = [nid for nid, deg in in_degree.items() if deg == 0]
+    heapq.heapify(ready)
+    order: list[int] = []
+    while ready:
+        nid = heapq.heappop(ready)
+        order.append(nid)
+        for dep in dependents[nid]:
+            in_degree[dep] -= 1
+            if in_degree[dep] == 0:
+                heapq.heappush(ready, dep)
+
+    if len(order) != len(live_calls):
+        raise ValueError("cycle detected while computing construction order for NodeCalls")
+    return tuple(order)
+
+
+def _resolve_scalar_endpoint(
+    nodes: Mapping[int, GraphNode],
+    ep: Endpoint,
+) -> tuple[Endpoint, tuple[Endpoint, ...]]:
+    """Resolve a scalar ``Endpoint`` through ``FieldAccess`` / ``TensorIndex`` to its root."""
+    triggers: list[Endpoint] = []
+    cur: Endpoint = ep
+    while isinstance(cur, OutputRef):
+        node = nodes[cur.node_id]
+        if isinstance(node, FieldAccess):
+            if isinstance(node.source, EventRef):
+                triggers.append(node.source.trigger)
+            cur = data_of(node.source)
+        elif isinstance(node, TensorIndex):
+            if isinstance(node.source.ref, EventRef):
+                triggers.append(node.source.ref.trigger)
+            src_ep = data_of(node.source.ref)
+            if isinstance(src_ep, OutputRef) and isinstance(nodes[src_ep.node_id], TensorGather):
+                gather = nodes[src_ep.node_id]
+                assert isinstance(gather, TensorGather)
+                flat = (
+                    node.indices[0]
+                    if len(node.indices) == 1
+                    else node.indices[0] + node.indices[1] * gather.shape[0]
+                )
+                sel = gather.sources[flat]
+                if isinstance(sel, EventRef):
+                    triggers.append(sel.trigger)
+                cur = data_of(sel)
+            else:
+                cur = src_ep
+        else:
+            break
+    return cur, tuple(dict.fromkeys(triggers))
+
+
+def _iter_method_read_links(node: NodeCall, method_reads: frozenset[str]) -> Iterable[Link]:
+    for pname, link in node.inputs:
+        if pname in method_reads:
+            yield link
+    for pname, spec in node.tensor_inputs:
+        if pname in method_reads:
+            yield spec.ref
+    for pname, link in node.events:
+        if pname in method_reads:
+            yield link
+
+
+def _collect_consumed_gather_buffers(
+    nodes: Mapping[int, GraphNode],
+    node: NodeCall,
+    method_reads: frozenset[str],
+) -> frozenset[int]:
+    """Return all ``TensorGather`` node IDs consumed (directly or via views) by ``node``."""
+    gathers: set[int] = set()
+    visited: set[int] = set()
+    stack: list[Link] = list(_iter_method_read_links(node, method_reads))
+    while stack:
+        ep = data_of(stack.pop())
+        if not isinstance(ep, OutputRef) or ep.node_id in visited:
+            continue
+        target = nodes[ep.node_id]
+        if isinstance(target, NodeCall):
+            continue
+        visited.add(ep.node_id)
+        if isinstance(target, TensorGather):
+            gathers.add(ep.node_id)
+        elif isinstance(
+            target, (FieldAccess, TensorIndex, TensorSlice, TensorReshape, TensorTranspose)
+        ):
+            stack.extend(iter_node_links(target))
+    return frozenset(gathers)
+
+
+def _is_init_written(validated: ValidatedGraph, ref: OutputRef) -> bool:
+    node = validated.snapshot.nodes[ref.node_id]
+    if not isinstance(node, NodeCall):
+        return False
+    node_def = validated.registry.nodes[node.definition]
+    init_m = node_def.init_method()
+    if init_m is None:
+        return False
+    return any(p.access == "write" and p.name == ref.port for p in init_m.ports)
+
+
+def _register_events(
+    prepared: PreparedGraph,
+    graph: ExecutionGraph,
+) -> tuple[dict[EventId, Endpoint], dict[Endpoint, EventId]]:
+    """Assign deterministic ``EventId``s to external events first, then internal events."""
+    events: dict[EventId, Endpoint] = {}
+    event_ids: dict[Endpoint, EventId] = {}
+
+    for ext in prepared.validated.snapshot.externals:
+        ext_ref = ExternalRef(ext.name)
+        if ext_ref in prepared.external_events:
+            ev_id = EventId(len(events))
+            events[ev_id] = ext_ref
+            event_ids[ext_ref] = ev_id
+            graph.add_external_event(ev_id)
+
+    for ev_ref in sorted(prepared.event_producers, key=lambda r: (r.node_id, r.port)):
+        ev_id = EventId(len(events))
+        events[ev_id] = ev_ref
+        event_ids[ev_ref] = ev_id
+        graph.add_event(ev_id, NodeId(prepared.event_producers[ev_ref]))
+
+    return events, event_ids
+
+
+def _hints_for_call(prepared: PreparedGraph, call: MethodAccess) -> ExecutionHints:
+    if call.kind in _SYNTHETIC_KINDS:
+        return ExecutionHints.synthetic()
+    if call.graph_node_id is not None:
+        node = prepared.validated.snapshot.nodes[call.graph_node_id]
+        if (
+            isinstance(node, NodeCall)
+            and not prepared.validated.registry.nodes[node.definition].has_state
+        ):
+            return ExecutionHints.inline()
+    return ExecutionHints()
+
+
+def lower_schedule(
+    prepared: PreparedGraph,
+    gather_plan: GatherAllocationPlan | None = None,
+    *,
+    extra_immovable: Iterable[Link] = (),
+    scheduler: SchedulerFactory | None = None,
+    cut_config: CutConfig | None = None,
+) -> LoweredSchedule:
+    """Lower ``prepared`` (+ gather plan) into construction order and sorted ``ExecutionPlan``s."""
+    validated = prepared.validated
+    snapshot = validated.snapshot
+    if gather_plan is None:
+        gather_plan = plan_graph_gathers(
+            snapshot,
+            extra_immovable=immovable_for_emit(validated, extra_immovable=extra_immovable),
+        )
+
+    graph = ExecutionGraph()
+    events, event_ids = _register_events(prepared, graph)
+    call_bindings: dict[NodeId, CallId | ScheduledCopy | None] = {}
+    next_nid = len(prepared.access_table)
+
+    ext_handlers: dict[ExternalRef, NodeId] = {
+        ext_ref: NodeId(cid) for ext_ref, cid in prepared.external_handler_calls.items()
+    }
+    ev_handlers: dict[OutputRef, NodeId] = {
+        ev_ref: NodeId(cid) for ev_ref, cid in prepared.event_handler_calls.items()
+    }
+
+    def ensure_external_handler(ext_ref: ExternalRef) -> NodeId:
+        nonlocal next_nid
+        existing = ext_handlers.get(ext_ref)
+        if existing is not None:
+            return existing
+        if ext_ref not in event_ids:
+            ev_id = EventId(len(events))
+            events[ev_id] = ext_ref
+            event_ids[ext_ref] = ev_id
+            graph.add_external_event(ev_id)
+        nid = NodeId(next_nid)
+        next_nid += 1
+        graph.add_node(nid, ())
+        graph.set_node_type(nid, EventHandler(event=event_ids[ext_ref]))
+        graph.set_hints(nid, ExecutionHints.synthetic())
+        call_bindings[nid] = None
+        ext_handlers[ext_ref] = nid
+        return nid
+
+    def ensure_event_handler(ev_ref: OutputRef) -> NodeId:
+        nonlocal next_nid
+        existing = ev_handlers.get(ev_ref)
+        if existing is not None:
+            return existing
+        prod_cid = prepared.event_producers[ev_ref]
+        nid = NodeId(next_nid)
+        next_nid += 1
+        graph.add_node(nid, (NodeId(prod_cid),))
+        graph.set_node_type(nid, EventHandler(event=event_ids[ev_ref]))
+        graph.set_hints(nid, ExecutionHints.synthetic())
+        call_bindings[nid] = None
+        ev_handlers[ev_ref] = nid
+        return nid
+
+    # 1. Inject GatherCopy nodes with data + CopySourceGroup trigger dependencies.
+    group_links: dict[tuple[int, Endpoint], tuple[Link, ...]] = {
+        (grp.dest_buffer_id, grp.source): grp.original_links
+        for grp in gather_plan.copy_source_groups
+    }
+    runtime_writers: dict[OutputRef, list[NodeId]] = defaultdict(list)
+    for call in prepared.access_table.runtime_calls():
+        if call.kind not in _SYNTHETIC_KINDS:
+            for wref in call.writes:
+                runtime_writers[wref].append(NodeId(call.call_id))
+
+    copies_by_buffer: dict[int, list[NodeId]] = defaultdict(list)
+    scheduled_copies: list[ScheduledCopy] = []
+    copy_source_reads: dict[NodeId, OutputRef] = {}
+
+    for copy in gather_plan.copy_operations:
+        cid = NodeId(next_nid)
+        next_nid += 1
+        root_ep, view_triggers = _resolve_scalar_endpoint(snapshot.nodes, copy.source)
+
+        deps: set[NodeId] = set()
+        src_node_id: int | None = None
+        init_ready = False
+        if isinstance(root_ep, ExternalRef):
+            deps.add(ensure_external_handler(root_ep))
+            init_ready = True
+        else:
+            src_node_id = root_ep.node_id
+            deps.update(runtime_writers.get(root_ep, ()))
+            copy_source_reads[cid] = root_ep
+            init_ready = _is_init_written(validated, root_ep)
+
+        all_triggers: list[Endpoint] = list(view_triggers)
+        for orig_link in group_links.get((copy.dest_buffer_id, copy.source), ()):
+            if isinstance(orig_link, EventRef):
+                all_triggers.append(orig_link.trigger)
+        for trig in dict.fromkeys(all_triggers):
+            if isinstance(trig, ExternalRef):
+                deps.add(ensure_external_handler(trig))
+            else:
+                deps.add(ensure_event_handler(trig))
+
+        graph.add_node(cid, sorted(deps))
+        graph.set_node_type(cid, PlainNode())
+        graph.set_hints(cid, ExecutionHints.inline())
+        sc = ScheduledCopy(
+            call_id=cid,
+            copy=copy,
+            source_node_id=src_node_id,
+            source_initialized_at_init=init_ready,
+        )
+        call_bindings[cid] = sc
+        scheduled_copies.append(sc)
+        copies_by_buffer[copy.dest_buffer_id].append(cid)
+
+    # 2. Precompute per-method lookup for gather copy dependencies (only if copies exist).
+    methods_by_node: dict[int, dict[str, frozenset[str]]] = {}
+    if copies_by_buffer:
+        for nid, node in snapshot.nodes.items():
+            if not isinstance(node, NodeCall):
+                continue
+            node_def = validated.registry.nodes[node.definition]
+            methods_by_node[nid] = {
+                m.name: frozenset(
+                    p.name for p in m.ports if p.access == "read" and not p.is_param
+                )
+                for m in node_def.methods
+            }
+
+    # 3. Populate runtime MethodAccess nodes and single-writer live-variable edges.
+    single_writer_edges: dict[OutputRef, EdgeId] = {}
+    for ref, writers in sorted(runtime_writers.items(), key=lambda kv: (kv[0].node_id, kv[0].port)):
+        if len(writers) == 1:
+            eid = EdgeId(len(single_writer_edges))
+            single_writer_edges[ref] = eid
+            graph.add_output_edge(writers[0], eid)
+
+    for call in prepared.access_table.runtime_calls():
+        nid = NodeId(call.call_id)
+        deps_set = {NodeId(d) for d in prepared.call_deps[call.call_id]}
+        if (
+            copies_by_buffer
+            and call.kind not in _SYNTHETIC_KINDS
+            and call.graph_node_id is not None
+        ):
+            ir_node = snapshot.nodes[call.graph_node_id]
+            assert isinstance(ir_node, NodeCall)
+            method_reads = methods_by_node[call.graph_node_id].get(call.method_name, frozenset())
+            for buf_id in sorted(
+                _collect_consumed_gather_buffers(snapshot.nodes, ir_node, method_reads)
+            ):
+                deps_set.update(copies_by_buffer.get(buf_id, ()))
+
+        triggered = tuple(
+            event_ids[ev_ref]
+            for ev_ref in call.event_writes
+            if ev_ref in event_ids and prepared.event_producers.get(ev_ref) == call.call_id
+        )
+        graph.add_node(nid, sorted(deps_set))
+        if call.kind in (
+            CallKind.EVENT_HANDLER,
+            CallKind.SYNTHETIC_EXTERNAL_HANDLER,
+            CallKind.SYNTHETIC_EVENT_HANDLER,
+        ):
+            assert call.trigger_event is not None
+            graph.set_node_type(
+                nid, EventHandler(event=event_ids[call.trigger_event], triggered_events=triggered)
+            )
+        else:
+            graph.set_node_type(nid, PlainNode(triggered_events=triggered))
+        graph.set_hints(nid, _hints_for_call(prepared, call))
+        call_bindings[nid] = None if call.kind in _SYNTHETIC_KINDS else call.call_id
+
+        if call.kind not in _SYNTHETIC_KINDS:
+            for ep in call.upstream_reads:
+                if isinstance(ep, OutputRef) and ep in single_writer_edges:
+                    graph.add_consumed_edge(nid, single_writer_edges[ep])
+
+    for cid, src_ref in copy_source_reads.items():
+        if src_ref in single_writer_edges:
+            graph.add_consumed_edge(cid, single_writer_edges[src_ref])
+
+    # 4. Compute construction order and init_copies boundaries.
+    instance_order = _compute_instance_order(validated)
+    instance_pos = {nid: idx for idx, nid in enumerate(instance_order)}
+    init_copies_map: dict[int, list[NodeId]] = defaultdict(list)
+    for sc in scheduled_copies:
+        if not sc.source_initialized_at_init:
+            continue
+        boundary = 0 if sc.source_node_id is None else instance_pos[sc.source_node_id] + 1
+        init_copies_map[boundary].append(sc.call_id)
+    init_copies = {b: tuple(cids) for b, cids in sorted(init_copies_map.items())}
+
+    # 5. Sort full propagation / "all" plan and each declared trigger-group plan.
+    def _run_sort(target: ExecutionGraph) -> ExecutionPlan:
+        sched = scheduler() if scheduler is not None else None
+        if cut_config is not None:
+            return topological_sort(target, scheduler=sched, cut_config=cut_config)
+        return topological_sort(target, scheduler=sched)
+
+    all_externals = tuple(ext.name for ext in snapshot.externals)
+    full_plan = _run_sort(graph)
+    entries: dict[str, Entry] = {"all": Entry(full_plan, all_externals)}
+
+    if snapshot.trigger_groups:
+        reach = ReachabilityIndex.from_graph(graph)
+        for group_name, ext_names in snapshot.trigger_groups:
+            seed_evs = [
+                event_ids[ExternalRef(name)]
+                for name in ext_names
+                if ExternalRef(name) in event_ids
+            ]
+            keep = forward_closure(graph, seed_events=seed_evs, index=reach)
+            sub_graph = restrict_to(graph, keep)
+            entries[group_name] = Entry(_run_sort(sub_graph), ext_names)
+
+    return LoweredSchedule(
+        prepared=prepared,
+        gather_plan=gather_plan,
+        graph=graph,
+        events=events,
+        event_ids=event_ids,
+        call_bindings=call_bindings,
+        instance_order=instance_order,
+        init_copies=init_copies,
+        propagation=full_plan,
+        entries=entries,
+    )
+
+
+__all__ = [
+    "LoweredSchedule",
+    "ScheduledCopy",
+    "immovable_for_emit",
+    "lower_schedule",
+]
