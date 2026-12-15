@@ -107,6 +107,10 @@ public:
                 throw std::invalid_argument("duplicate parameter for node " + std::to_string(id));
         }
     }
+    Parameters(const Parameters&) = delete;
+    Parameters& operator=(const Parameters&) = delete;
+    Parameters(Parameters&&) = delete;
+    Parameters& operator=(Parameters&&) = delete;
 
     Parameter take(Id id, std::size_t fields = 0) {
         auto it = values_.find(id);

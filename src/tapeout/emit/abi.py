@@ -1,6 +1,7 @@
 """Emit the shared C contract for both dynamically and ordinarily linked boards."""
 
 from collections.abc import Sequence
+from itertools import batched
 
 from tapeout.emit.bindings import Buffer, BufferRef, Ref
 from tapeout.emit.render import Render, cpp_type
@@ -33,21 +34,9 @@ def emit_catalog(names: Sequence[str]) -> str:
 def _configuration(render: Render, ns: str) -> dict[str, str]:
     headers: set[str] = set()
     members: list[str] = []
+    keys: list[int] = []
+    loaders: list[list[str]] = []
     spec = render.spec
-    create = [
-        '#include "params.hpp"',
-        "#include <tapeout/detail/params.hpp>",
-        "#include <memory>",
-        f"namespace {ns} {{",
-        "Board* create_board(const char* json, std::size_t size) {",
-    ]
-    if spec.unique_names:
-        create.append("    static constexpr tapeout::detail::Parameters::Name names[] = {")
-        for name, key in sorted(spec.unique_names.items()):
-            create.append(f"        {{{_literal(name)}, {key}ULL}},")
-        create.append("    };")
-    names = "names" if spec.unique_names else "{}"
-    create.append(f"    tapeout::detail::Parameters input(json, size, {names});")
     for key, node in render.bound.nodes.items():
         schema = node.params
         if schema is None:
@@ -60,41 +49,91 @@ def _configuration(render: Render, ns: str) -> dict[str, str]:
             headers.add("cstdint")
         elif schema.cpp_type not in ("double", "float", "bool"):
             headers.add(node.cpp_header)  # User-defined scalar alias.
-        if not members:
-            create.append("    std::unique_ptr<Params> config(new Params{")
         t = cpp_type(schema.cpp_type)
-        members.append(f"    {t} p{key};")
+        keys.append(key)
+        members.append(f"    union {{ {t} p{key}; }};")
         if not schema.is_struct:
-            create.append(f'        input.take({key}ULL).scalar<{t}, "{schema.type}">(),')
+            loaders.append([
+                f"    ::new (std::addressof(config.p{key})) {t}("
+                f'input.take({key}ULL).scalar<{t}, "{schema.type}">());',
+                "    ++config.constructed;",
+            ])
             continue
-        create.extend(
-            [
-                "        [&] {",
-                f"            auto p = input.take({key}ULL, {len(schema.fields)});",
-                f"            return {t}{{",
-            ]
-        )
+        block = [
+            "    {",
+            f"        auto p = input.take({key}ULL, {len(schema.fields)});",
+            f"        ::new (std::addressof(config.p{key})) {t}{{",
+        ]
         for field in schema.fields:
             name = field.name
-            create.append(
-                f'                .{name} = p.field("{name}")'
+            block.append(
+                f'            .{name} = p.field("{name}")'
                 f'.scalar<decltype({t}::{name}), "{field.type}">(),'
             )
-        create.extend(["            };", "        }(),"])
+        block.extend(["        };", "        ++config.constructed;", "    }"])
+        loaders.append(block)
     params = [
         "#pragma once",
         '#include "board_layout.hpp"',
         *(f"#include <{h}>" for h in sorted(headers)),
         f"namespace {ns} {{",
         "struct Params {",
+        *(["    std::size_t constructed = 0;"] if members else []),
         *members,
+        *(
+            [
+                "    Params();",
+                "    ~Params();",
+                "    Params(const Params&) = delete;",
+                "    Params& operator=(const Params&) = delete;",
+            ]
+            if members
+            else []
+        ),
         "};",
         "void initialize(Board* b, const Params& params);",
         "}",
         "",
     ]
+    create = [
+        '#include "params.hpp"',
+        "#include <tapeout/detail/chunk.hpp>",
+        "#include <tapeout/detail/params.hpp>",
+        "#include <memory>",
+        *(["#include <new>"] if members else []),
+        f"namespace {ns} {{",
+    ]
+    batch_calls: list[str] = []
     if members:
-        create.append("    });")
+        create.extend([
+            "TAPEOUT_INIT Params::Params() {}",
+            "TAPEOUT_INIT Params::~Params() {",
+            *(
+                f"    if (constructed >= {n}) std::destroy_at(std::addressof(p{key}));"
+                for n, key in zip(range(len(keys), 0, -1), reversed(keys), strict=True)
+            ),
+            "}",
+        ])
+        for i, batch in enumerate(batched(loaders, 128)):
+            create.append(
+                f"TAPEOUT_INIT static void load_params_{i}"
+                "(Params& config, tapeout::detail::Parameters& input) {"
+            )
+            for block in batch:
+                create.extend(block)
+            create.append("}")
+            batch_calls.append(f"    load_params_{i}(*config, input);")
+    create.append("TAPEOUT_INIT Board* create_board(const char* json, std::size_t size) {")
+    if spec.unique_names:
+        create.append("    static constexpr tapeout::detail::Parameters::Name names[] = {")
+        for name, key in sorted(spec.unique_names.items()):
+            create.append(f"        {{{_literal(name)}, {key}ULL}},")
+        create.append("    };")
+    names = "names" if spec.unique_names else "{}"
+    create.append(f"    tapeout::detail::Parameters input(json, size, {names});")
+    if members:
+        create.append("    auto config = std::make_unique<Params>();")
+        create.extend(batch_calls)
     if spec.dead_params:
         ids = ", ".join(f"{key}ULL" for key in sorted(spec.dead_params))
         create.append(f"    static constexpr std::uint64_t dead[] = {{{ids}}};")

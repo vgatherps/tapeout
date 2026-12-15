@@ -47,13 +47,22 @@ def _compiler() -> list[str]:
     return compiler
 
 
+def _reflectcpp_include() -> Path:
+    if raw := os.environ.get("TAPEOUT_REFLECTCPP_INCLUDE"):
+        return Path(raw)
+    if raw := os.environ.get("FETCHCONTENT_SOURCE_DIR_REFLECTCPP"):
+        return Path(raw) / "include"
+    build = Path(os.environ.get("TAPEOUT_BUILD_DIR", _CPP.parent / "build"))
+    return build / "_deps/reflectcpp-src/include"
+
+
 def dump_registry(tmp_path: Path, source: str) -> Path:
     unit = tmp_path / "dump.cpp"
     unit.write_text(source, encoding="utf-8")
     exe = tmp_path / "dump"
     subprocess.run([
         *_compiler(), f"-I{_CPP / 'include'}", f"-I{_CPP / 'tests'}",
-        "-isystem", str(_CPP.parent / "build/_deps/reflectcpp-src/include"),
+        "-isystem", str(_reflectcpp_include()),
         unit, _CPP / "src/registry.cpp", "-o", exe,
     ], check=True)
     registry = tmp_path / "registry.json"

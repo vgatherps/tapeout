@@ -74,15 +74,23 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
         dead_params=frozenset({65}),
     )
     bundle = emit_board(load_registry(registry), spec, shared=False)
+    assert "TAPEOUT_INIT Board* create_board(" in bundle["create.cpp"]
+    assert "TAPEOUT_INIT static void load_params_0(" in bundle["create.cpp"]
     bundle["configured.cpp"] = node
     compile_cpp(
         tmp_path,
         r"""
         #include <tapeout/board.h>
+        #include <tapeout/detail/params.hpp>
         #include <configured.hpp>
         #include <cassert>
         #include <cmath>
         #include <string>
+        #include <type_traits>
+        static_assert(!std::is_copy_constructible_v<tapeout::detail::Parameters>);
+        static_assert(!std::is_copy_assignable_v<tapeout::detail::Parameters>);
+        static_assert(!std::is_move_constructible_v<tapeout::detail::Parameters>);
+        static_assert(!std::is_move_assignable_v<tapeout::detail::Parameters>);
         int main() {
             const auto& d = *tapeout_boards[0];
             tapeout_error error{};

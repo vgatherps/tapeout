@@ -17,8 +17,9 @@ CMake fetches [reflect-cpp](https://github.com/munich-data-engineering/reflect-c
 registration. For offline builds set `-DFETCHCONTENT_SOURCE_DIR_REFLECTCPP=/path/to/reflect-cpp`.
 
 After configuring CMake, `pytest tests/emit` compiles generated boards with `CXX` (default `clang++`)
-and `CXXFLAGS`. Add include paths to `CXXFLAGS` for `nlohmann/json.hpp` if needed, and for
-reflect-cpp if you used another build directory or `FETCHCONTENT_SOURCE_DIR_REFLECTCPP`.
+and `CXXFLAGS`. Add include paths to `CXXFLAGS` for `nlohmann/json.hpp` if needed; set
+`TAPEOUT_REFLECTCPP_INCLUDE`, `FETCHCONTENT_SOURCE_DIR_REFLECTCPP`, or `TAPEOUT_BUILD_DIR` if
+reflect-cpp headers are not under `build/_deps/reflectcpp-src/include`.
 Tests use the checked-in example registry by default. To use a fresh dump, run
 `build/cpp/tests/dump_test_registry > build/nodes.json`
 and set `TAPEOUT_TEST_REGISTRY=build/nodes.json`.
