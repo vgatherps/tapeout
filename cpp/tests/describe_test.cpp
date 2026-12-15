@@ -17,7 +17,7 @@
 namespace describe_fixture {
 
 struct CountNode {
-    static CountNode init(tapeout::Param<std::int64_t, "initial">, tapeout::Out<Count, "total">);
+    static CountNode init(tapeout::Param<std::int64_t, "initial">, tapeout::Out<Count, "total">) { return {}; }
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, CountNode, init)>;
 };
 
@@ -80,7 +80,7 @@ struct tapeout::ValueSpec<describe_fixture::Samples> {
 namespace describe_fixture {
 
 struct ReportRange {
-    static void compute(tapeout::Out<Range, "range">);
+    static void compute(tapeout::Out<Range, "range">) {}
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ReportRange, compute)>;
 };
 

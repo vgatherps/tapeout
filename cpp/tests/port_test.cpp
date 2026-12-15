@@ -401,7 +401,7 @@ TEST_CASE("Param built from a one-bit bit-field keeps the value it was built wit
     const tapeout::Param<bool, "enabled"> param{flags.enabled};
     flags.enabled = false;
     CHECK(*param);
-    CHECK_FALSE(flags.enabled);
+    CHECK(!flags.enabled);
 }
 
 TEST_CASE("Param works with a param struct that overloads operator&") {
