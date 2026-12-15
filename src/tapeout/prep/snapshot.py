@@ -1,4 +1,4 @@
-"""Immutable GraphSnapshot capture and strict graph.json v2 deserializer."""
+"""Immutable GraphSnapshot capture and Pydantic v2 strict graph.json v2 deserializer."""
 
 from __future__ import annotations
 
@@ -6,9 +6,10 @@ import math
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any
+from typing import Annotated, Any, Literal
 
 import numpy as np
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from tapeout.ir.graph import Graph
 from tapeout.ir.nodes import (
@@ -28,17 +29,17 @@ from tapeout.ir.nodes import (
     TensorSpec,
     TensorTranspose,
 )
-from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link, OutputRef
+from tapeout.ir.refs import EventRef, ExternalRef, OutputRef
 from tapeout.prep.errors import GraphLoadError
-from tapeout.registry._json import (
-    loads_strict_json,
-    require_int,
-    require_list,
-    require_mapping,
-    require_str,
-)
+from tapeout.registry._json import loads_strict_json
 
 SUPPORTED_GRAPH_SCHEMA_VERSION = 2
+
+_WIRE_STRICT = ConfigDict(strict=True, extra="forbid")
+type _NonEmptyStr = Annotated[str, Field(min_length=1)]
+
+
+# ===== Public Immutable Snapshot Types =====
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +86,9 @@ class GraphSnapshot:
         object.__setattr__(self, "externals_by_name", MappingProxyType(by_name))
 
 
+# ===== Live Graph Snapshot Capture & Value Freezing =====
+
+
 def _validate_nttp_value(value: Any, *, context: str) -> None:
     """Reject non-finite floats in ``nttp_args`` so wire round-trips remain unambiguous."""
     if isinstance(value, (float, np.floating)):
@@ -126,87 +130,8 @@ def snapshot_from_graph(graph: Graph) -> GraphSnapshot:
     )
 
 
-def _parse_shape(raw: Any, *, context: str) -> tuple[int, ...]:
-    items = require_list(raw, context=context, error_cls=GraphLoadError)
-    return tuple(
-        require_int(d, context=f"{context}[{i}]", error_cls=GraphLoadError)
-        for i, d in enumerate(items)
-    )
-
-
-def _parse_endpoint(raw: Any, *, context: str) -> Endpoint:
-    obj = require_mapping(raw, context=f"{context} endpoint", error_cls=GraphLoadError)
-    keys = set(obj.keys())
-    if keys == {"ext"}:
-        return ExternalRef(
-            require_str(obj["ext"], context=f"{context}.ext", error_cls=GraphLoadError)
-        )
-    if keys == {"node", "port"}:
-        node_id = require_int(obj["node"], context=f"{context}.node", error_cls=GraphLoadError)
-        port = require_str(obj["port"], context=f"{context}.port", error_cls=GraphLoadError)
-        return OutputRef(node_id=node_id, port=port)
-    raise GraphLoadError(f"{context} has invalid endpoint object keys {sorted(keys)!r}")
-
-
-def _parse_event_ref(raw: Any, *, context: str) -> EventRef:
-    obj = require_mapping(raw, context=context, error_cls=GraphLoadError)
-    if set(obj.keys()) != {"event"}:
-        raise GraphLoadError(f"{context} must be an event link object {{\"event\": ...}}")
-    ev = require_mapping(obj["event"], context=f"{context}.event", error_cls=GraphLoadError)
-    if set(ev.keys()) != {"trigger", "data"}:
-        raise GraphLoadError(f"{context}.event must have exactly 'trigger' and 'data' keys")
-    return EventRef(
-        trigger=_parse_endpoint(ev["trigger"], context=f"{context}.event.trigger"),
-        data=_parse_endpoint(ev["data"], context=f"{context}.event.data"),
-    )
-
-
-def _parse_link(raw: Any, *, context: str) -> Link:
-    obj = require_mapping(raw, context=f"{context} link", error_cls=GraphLoadError)
-    if "event" in obj:
-        return _parse_event_ref(obj, context=context)
-    return _parse_endpoint(obj, context=context)
-
-
-def _parse_tensor_spec(raw: Any, *, context: str) -> TensorSpec:
-    obj = require_mapping(raw, context=context, error_cls=GraphLoadError)
-    if set(obj.keys()) != {"ref", "shape"}:
-        raise GraphLoadError(f"{context} must be an object with 'ref' and 'shape'")
-    return TensorSpec(
-        ref=_parse_link(obj["ref"], context=f"{context}.ref"),
-        shape=_parse_shape(obj["shape"], context=f"{context}.shape"),
-    )
-
-
-def _parse_event_tensor_spec(raw: Any, *, context: str) -> EventTensorSpec:
-    obj = require_mapping(raw, context=context, error_cls=GraphLoadError)
-    if set(obj.keys()) != {"ref", "shape"}:
-        raise GraphLoadError(f"{context} must be an object with 'ref' and 'shape'")
-    return EventTensorSpec(
-        ref=_parse_event_ref(obj["ref"], context=f"{context}.ref"),
-        shape=_parse_shape(obj["shape"], context=f"{context}.shape"),
-    )
-
-
-def _parse_dim(raw: Any, *, context: str) -> DimSpec:
-    obj = require_mapping(raw, context=context, error_cls=GraphLoadError)
-    keys = set(obj.keys())
-    if keys == {"index"}:
-        return DimIndex(
-            index=require_int(obj["index"], context=f"{context}.index", error_cls=GraphLoadError)
-        )
-    if keys in ({"start", "stop"}, {"start", "stop", "step"}):
-        return DimRange(
-            start=require_int(obj["start"], context=f"{context}.start", error_cls=GraphLoadError),
-            stop=require_int(obj["stop"], context=f"{context}.stop", error_cls=GraphLoadError),
-            step=require_int(
-                obj.get("step", 1), context=f"{context}.step", error_cls=GraphLoadError
-            ),
-        )
-    raise GraphLoadError(f"{context} has invalid DimSpec keys {sorted(keys)!r}")
-
-
-def _freeze_nttp_value(raw: Any, *, context: str) -> Hashable:
+def _freeze_value(raw: Any, *, allow_mapping: bool, context: str) -> Hashable:
+    """Convert JSON/NumPy param or NTTP values into immutable, hashable Python values."""
     if raw is None or isinstance(raw, (bool, str)):
         return raw
     if isinstance(raw, np.bool_):
@@ -218,369 +143,370 @@ def _freeze_nttp_value(raw: Any, *, context: str) -> Hashable:
         if not math.isfinite(fval):
             raise GraphLoadError(f"{context} must not contain non-finite float {raw!r}")
         return fval
-    if isinstance(raw, (list, tuple)):
-        return tuple(
-            _freeze_nttp_value(item, context=f"{context}[{i}]") for i, item in enumerate(raw)
-        )
-    raise GraphLoadError(
-        f"{context} contains unsupported non-hashable value of type {type(raw).__name__}"
-    )
-
-
-def _freeze_wire_param(raw: Any, *, context: str) -> Hashable:
-    """Convert a wire-decoded JSON parameter payload into an immutable, hashable value."""
-    if raw is None or isinstance(raw, (bool, str)):
-        return raw
-    if isinstance(raw, np.bool_):
-        return bool(raw)
-    if isinstance(raw, (int, np.integer)):
-        return int(raw)
-    if isinstance(raw, (float, np.floating)):
-        fval = float(raw)
-        if not math.isfinite(fval):
-            raise GraphLoadError(f"{context} must not contain raw non-finite float {raw!r}")
-        return fval
-    if isinstance(raw, Mapping):
+    if allow_mapping and isinstance(raw, Mapping):
         pairs: list[tuple[str, Hashable]] = []
         for k, v in raw.items():
-            key = require_str(k, context=f"{context} key", error_cls=GraphLoadError)
-            pairs.append((key, _freeze_wire_param(v, context=f"{context}.{key}")))
+            if not isinstance(k, str) or not k:
+                raise GraphLoadError(f"{context} key must be a non-empty string, got {k!r}")
+            pairs.append((k, _freeze_value(v, allow_mapping=True, context=f"{context}.{k}")))
         return DecodedParamStruct(tuple(pairs))
     if isinstance(raw, (list, tuple)):
         return tuple(
-            _freeze_wire_param(item, context=f"{context}[{i}]") for i, item in enumerate(raw)
+            _freeze_value(item, allow_mapping=allow_mapping, context=f"{context}[{i}]")
+            for i, item in enumerate(raw)
         )
-    raise GraphLoadError(
-        f"{context} contains unsupported parameter value of type {type(raw).__name__}"
-    )
+    raise GraphLoadError(f"{context} contains unsupported value of type {type(raw).__name__}")
 
 
-def _parse_port_mapping(raw: Any, *, context: str) -> Mapping[str, Any]:
-    if raw is None:
-        return {}
-    obj = require_mapping(raw, context=context, error_cls=GraphLoadError)
-    for k in obj:
-        require_str(k, context=f"{context} key", error_cls=GraphLoadError)
-    return obj
+# ===== Declarative Pydantic v2 Wire Models (graph.json v2) =====
 
 
-def _parse_node_call(obj: Mapping[str, Any], *, ctx: str) -> NodeCall:
-    definition = require_str(
-        obj.get("definition"), context=f"{ctx}.definition", error_cls=GraphLoadError
-    )
-    inputs = tuple(
-        (k, _parse_link(v, context=f"{ctx}.inputs[{k!r}]"))
-        for k, v in _parse_port_mapping(obj.get("inputs"), context=f"{ctx}.inputs").items()
-    )
-    tensor_inputs = tuple(
-        (k, _parse_tensor_spec(v, context=f"{ctx}.tensor_inputs[{k!r}]"))
-        for k, v in _parse_port_mapping(
-            obj.get("tensor_inputs"), context=f"{ctx}.tensor_inputs"
-        ).items()
-    )
-    agg_inputs = tuple(
-        (
-            k,
-            tuple(
-                _parse_link(item, context=f"{ctx}.aggregate_inputs[{k!r}][{i}]")
-                for i, item in enumerate(
-                    require_list(
-                        v, context=f"{ctx}.aggregate_inputs[{k!r}]", error_cls=GraphLoadError
-                    )
-                )
+class _WireExternalRef(BaseModel):
+    model_config = _WIRE_STRICT
+    ext: _NonEmptyStr
+
+    def to_ir(self) -> ExternalRef:
+        return ExternalRef(self.ext)
+
+
+class _WireOutputRef(BaseModel):
+    model_config = _WIRE_STRICT
+    node: int
+    port: _NonEmptyStr
+
+    def to_ir(self) -> OutputRef:
+        return OutputRef(node_id=self.node, port=self.port)
+
+
+type _WireEndpoint = _WireExternalRef | _WireOutputRef
+
+
+class _WireEventBody(BaseModel):
+    model_config = _WIRE_STRICT
+    trigger: _WireEndpoint
+    data: _WireEndpoint
+
+
+class _WireEventRef(BaseModel):
+    model_config = _WIRE_STRICT
+    event: _WireEventBody
+
+    def to_ir(self) -> EventRef:
+        return EventRef(trigger=self.event.trigger.to_ir(), data=self.event.data.to_ir())
+
+
+type _WireLink = _WireEventRef | _WireExternalRef | _WireOutputRef
+
+
+class _WireTensorSpec(BaseModel):
+    model_config = _WIRE_STRICT
+    ref: _WireLink
+    shape: list[int]
+
+    def to_ir(self) -> TensorSpec:
+        return TensorSpec(ref=self.ref.to_ir(), shape=tuple(self.shape))
+
+
+class _WireEventTensorSpec(BaseModel):
+    model_config = _WIRE_STRICT
+    ref: _WireEventRef
+    shape: list[int]
+
+    def to_ir(self) -> EventTensorSpec:
+        return EventTensorSpec(ref=self.ref.to_ir(), shape=tuple(self.shape))
+
+
+class _WireDimIndex(BaseModel):
+    model_config = _WIRE_STRICT
+    index: int
+
+    def to_ir(self) -> DimSpec:
+        return DimIndex(index=self.index)
+
+
+class _WireDimRange(BaseModel):
+    model_config = _WIRE_STRICT
+    start: int
+    stop: int
+    step: int = 1
+
+    def to_ir(self) -> DimSpec:
+        return DimRange(start=self.start, stop=self.stop, step=self.step)
+
+
+type _WireDim = _WireDimIndex | _WireDimRange
+
+
+class _WireNodeBase(BaseModel):
+    model_config = ConfigDict(strict=True, extra="ignore")
+    tags: list[_NonEmptyStr] = Field(default_factory=list)
+    unique_names: list[_NonEmptyStr] = Field(default_factory=list)
+
+
+class _WireNodeCall(_WireNodeBase):
+    kind: Literal["NodeCall"]
+    definition: _NonEmptyStr
+    inputs: dict[_NonEmptyStr, _WireLink] = Field(default_factory=dict)
+    tensor_inputs: dict[_NonEmptyStr, _WireTensorSpec] = Field(default_factory=dict)
+    aggregate_inputs: dict[_NonEmptyStr, list[_WireLink]] = Field(default_factory=dict)
+    aggregate_tensor_inputs: dict[_NonEmptyStr, list[_WireTensorSpec]] = Field(default_factory=dict)
+    events: dict[_NonEmptyStr, _WireEventRef] = Field(default_factory=dict)
+    tensor_events: dict[_NonEmptyStr, _WireEventTensorSpec] = Field(default_factory=dict)
+    nttp_args: dict[_NonEmptyStr, Any] = Field(default_factory=dict)
+    params: Any = None
+    map_variant: _NonEmptyStr | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_null_params(cls, data: Any) -> Any:
+        if isinstance(data, Mapping) and "params" in data and data["params"] is None:
+            raise ValueError(
+                "params must not be null (omit 'params' when a node has no parameters)"
+            )
+        return data
+
+    def to_ir(self, ctx: str) -> NodeCall:
+        params = (
+            _freeze_value(self.params, allow_mapping=True, context=f"{ctx}.params")
+            if self.params is not None
+            else None
+        )
+        return NodeCall(
+            definition=self.definition,
+            inputs=tuple((k, v.to_ir()) for k, v in self.inputs.items()),
+            tensor_inputs=tuple((k, v.to_ir()) for k, v in self.tensor_inputs.items()),
+            aggregate_inputs=tuple(
+                (k, tuple(item.to_ir() for item in vs)) for k, vs in self.aggregate_inputs.items()
             ),
-        )
-        for k, v in _parse_port_mapping(
-            obj.get("aggregate_inputs"), context=f"{ctx}.aggregate_inputs"
-        ).items()
-    )
-    agg_tensor_inputs = tuple(
-        (
-            k,
-            tuple(
-                _parse_tensor_spec(item, context=f"{ctx}.aggregate_tensor_inputs[{k!r}][{i}]")
-                for i, item in enumerate(
-                    require_list(
-                        v,
-                        context=f"{ctx}.aggregate_tensor_inputs[{k!r}]",
-                        error_cls=GraphLoadError,
-                    )
-                )
+            aggregate_tensor_inputs=tuple(
+                (k, tuple(item.to_ir() for item in vs))
+                for k, vs in self.aggregate_tensor_inputs.items()
             ),
+            events=tuple((k, v.to_ir()) for k, v in self.events.items()),
+            tensor_events=tuple((k, v.to_ir()) for k, v in self.tensor_events.items()),
+            nttp_args=tuple(
+                (k, _freeze_value(v, allow_mapping=False, context=f"{ctx}.nttp_args[{k!r}]"))
+                for k, v in self.nttp_args.items()
+            ),
+            params=params,
+            map_variant=self.map_variant,
         )
-        for k, v in _parse_port_mapping(
-            obj.get("aggregate_tensor_inputs"), context=f"{ctx}.aggregate_tensor_inputs"
-        ).items()
-    )
-    events = tuple(
-        (k, _parse_event_ref(v, context=f"{ctx}.events[{k!r}]"))
-        for k, v in _parse_port_mapping(obj.get("events"), context=f"{ctx}.events").items()
-    )
-    tensor_events = tuple(
-        (k, _parse_event_tensor_spec(v, context=f"{ctx}.tensor_events[{k!r}]"))
-        for k, v in _parse_port_mapping(
-            obj.get("tensor_events"), context=f"{ctx}.tensor_events"
-        ).items()
-    )
-    nttp_args = tuple(
-        (k, _freeze_nttp_value(v, context=f"{ctx}.nttp_args[{k!r}]"))
-        for k, v in _parse_port_mapping(obj.get("nttp_args"), context=f"{ctx}.nttp_args").items()
-    )
-
-    params: Hashable | None = None
-    if "params" in obj:
-        raw_params = obj["params"]
-        if raw_params is None:
-            raise GraphLoadError(
-                f"{ctx}.params must not be null (omit 'params' when a node has no parameters)"
-            )
-        params = _freeze_wire_param(raw_params, context=f"{ctx}.params")
-
-    raw_map_variant = obj.get("map_variant")
-    map_variant = (
-        require_str(raw_map_variant, context=f"{ctx}.map_variant", error_cls=GraphLoadError)
-        if raw_map_variant is not None
-        else None
-    )
-
-    return NodeCall(
-        definition=definition,
-        inputs=inputs,
-        tensor_inputs=tensor_inputs,
-        aggregate_inputs=agg_inputs,
-        aggregate_tensor_inputs=agg_tensor_inputs,
-        events=events,
-        tensor_events=tensor_events,
-        nttp_args=nttp_args,
-        params=params,
-        map_variant=map_variant,
-    )
 
 
-def _parse_node(raw: Any, *, node_idx: int) -> tuple[GraphNode, frozenset[str], tuple[str, ...]]:
-    ctx = f"nodes[{node_idx}]"
-    obj = require_mapping(raw, context=ctx, error_cls=GraphLoadError)
+class _WireFieldAccess(_WireNodeBase):
+    kind: Literal["FieldAccess"]
+    source: _WireLink
+    field_name: _NonEmptyStr = Field(alias="field")
+    field_type: _NonEmptyStr
 
-    raw_tags = require_list(obj.get("tags", []), context=f"{ctx}.tags", error_cls=GraphLoadError)
-    tags = frozenset(
-        require_str(t, context=f"{ctx}.tags[{i}]", error_cls=GraphLoadError)
-        for i, t in enumerate(raw_tags)
-    )
-    raw_unique = require_list(
-        obj.get("unique_names", []), context=f"{ctx}.unique_names", error_cls=GraphLoadError
-    )
-    unique_names = tuple(
-        sorted(
-            require_str(u, context=f"{ctx}.unique_names[{i}]", error_cls=GraphLoadError)
-            for i, u in enumerate(raw_unique)
+    def to_ir(self, ctx: str) -> FieldAccess:
+        del ctx
+        return FieldAccess(
+            source=self.source.to_ir(), field_name=self.field_name, field_type=self.field_type
         )
-    )
-    kind = require_str(obj.get("kind"), context=f"{ctx}.kind", error_cls=GraphLoadError)
 
-    node: GraphNode
-    try:
-        if kind == "NodeCall":
-            node = _parse_node_call(obj, ctx=ctx)
-        elif kind == "FieldAccess":
-            node = FieldAccess(
-                source=_parse_link(obj.get("source"), context=f"{ctx}.source"),
-                field_name=require_str(
-                    obj.get("field"), context=f"{ctx}.field", error_cls=GraphLoadError
-                ),
-                field_type=require_str(
-                    obj.get("field_type"), context=f"{ctx}.field_type", error_cls=GraphLoadError
-                ),
-            )
-        elif kind == "TensorIndex":
-            raw_indices = require_list(
-                obj.get("indices"), context=f"{ctx}.indices", error_cls=GraphLoadError
-            )
-            node = TensorIndex(
-                source=_parse_tensor_spec(obj.get("source"), context=f"{ctx}.source"),
-                indices=tuple(
-                    require_int(idx, context=f"{ctx}.indices[{i}]", error_cls=GraphLoadError)
-                    for i, idx in enumerate(raw_indices)
-                ),
-                element_type=require_str(
-                    obj.get("element_type"),
-                    context=f"{ctx}.element_type",
-                    error_cls=GraphLoadError,
-                ),
-            )
-        elif kind == "TensorSlice":
-            raw_dims = require_list(
-                obj.get("dims"), context=f"{ctx}.dims", error_cls=GraphLoadError
-            )
-            node = TensorSlice(
-                source=_parse_tensor_spec(obj.get("source"), context=f"{ctx}.source"),
-                dims=tuple(
-                    _parse_dim(d, context=f"{ctx}.dims[{i}]") for i, d in enumerate(raw_dims)
-                ),
-                output_shape=_parse_shape(obj.get("output_shape"), context=f"{ctx}.output_shape"),
-                element_type=require_str(
-                    obj.get("element_type"),
-                    context=f"{ctx}.element_type",
-                    error_cls=GraphLoadError,
-                ),
-            )
-        elif kind == "TensorGather":
-            raw_sources = require_list(
-                obj.get("sources"), context=f"{ctx}.sources", error_cls=GraphLoadError
-            )
-            node = TensorGather(
-                sources=tuple(
-                    _parse_link(s, context=f"{ctx}.sources[{i}]")
-                    for i, s in enumerate(raw_sources)
-                ),
-                shape=_parse_shape(obj.get("shape"), context=f"{ctx}.shape"),
-                element_type=require_str(
-                    obj.get("element_type"),
-                    context=f"{ctx}.element_type",
-                    error_cls=GraphLoadError,
-                ),
-            )
-        elif kind == "TensorReshape":
-            node = TensorReshape(
-                source=_parse_tensor_spec(obj.get("source"), context=f"{ctx}.source"),
-                shape=_parse_shape(obj.get("shape"), context=f"{ctx}.shape"),
-                element_type=require_str(
-                    obj.get("element_type"),
-                    context=f"{ctx}.element_type",
-                    error_cls=GraphLoadError,
-                ),
-            )
-        elif kind == "TensorTranspose":
-            raw_axes = _parse_shape(obj.get("axes"), context=f"{ctx}.axes")
-            if len(raw_axes) != 2:
-                raise GraphLoadError(f"{ctx}.axes must have length 2, got {raw_axes!r}")
-            raw_out_shape = _parse_shape(obj.get("output_shape"), context=f"{ctx}.output_shape")
-            if len(raw_out_shape) != 2:
-                raise GraphLoadError(
-                    f"{ctx}.output_shape must have length 2, got {raw_out_shape!r}"
-                )
-            node = TensorTranspose(
-                source=_parse_tensor_spec(obj.get("source"), context=f"{ctx}.source"),
-                axes=(raw_axes[0], raw_axes[1]),
-                output_shape=(raw_out_shape[0], raw_out_shape[1]),
-                element_type=require_str(
-                    obj.get("element_type"),
-                    context=f"{ctx}.element_type",
-                    error_cls=GraphLoadError,
-                ),
-            )
-        else:
-            raise GraphLoadError(f"{ctx} has unsupported node kind {kind!r}")
-    except GraphLoadError:
-        raise
-    except (ValueError, TypeError, IndexError) as exc:
-        raise GraphLoadError(f"{ctx}: {exc}") from exc
 
-    return node, tags, unique_names
+class _WireTensorIndex(_WireNodeBase):
+    kind: Literal["TensorIndex"]
+    source: _WireTensorSpec
+    indices: list[int]
+    element_type: _NonEmptyStr
+
+    def to_ir(self, ctx: str) -> TensorIndex:
+        del ctx
+        return TensorIndex(
+            source=self.source.to_ir(), indices=tuple(self.indices), element_type=self.element_type
+        )
+
+
+class _WireTensorSlice(_WireNodeBase):
+    kind: Literal["TensorSlice"]
+    source: _WireTensorSpec
+    dims: list[_WireDim]
+    output_shape: list[int]
+    element_type: _NonEmptyStr
+
+    def to_ir(self, ctx: str) -> TensorSlice:
+        del ctx
+        return TensorSlice(
+            source=self.source.to_ir(),
+            dims=tuple(d.to_ir() for d in self.dims),
+            output_shape=tuple(self.output_shape),
+            element_type=self.element_type,
+        )
+
+
+class _WireTensorGather(_WireNodeBase):
+    kind: Literal["TensorGather"]
+    sources: list[_WireLink]
+    shape: list[int]
+    element_type: _NonEmptyStr
+
+    def to_ir(self, ctx: str) -> TensorGather:
+        del ctx
+        return TensorGather(
+            sources=tuple(s.to_ir() for s in self.sources),
+            shape=tuple(self.shape),
+            element_type=self.element_type,
+        )
+
+
+class _WireTensorReshape(_WireNodeBase):
+    kind: Literal["TensorReshape"]
+    source: _WireTensorSpec
+    shape: list[int]
+    element_type: _NonEmptyStr
+
+    def to_ir(self, ctx: str) -> TensorReshape:
+        del ctx
+        return TensorReshape(
+            source=self.source.to_ir(), shape=tuple(self.shape), element_type=self.element_type
+        )
+
+
+class _WireTensorTranspose(_WireNodeBase):
+    kind: Literal["TensorTranspose"]
+    source: _WireTensorSpec
+    axes: tuple[int, int]
+    output_shape: tuple[int, int]
+    element_type: _NonEmptyStr
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_pairs(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            out = dict(data)
+            for key in ("axes", "output_shape"):
+                if isinstance(out.get(key), list):
+                    out[key] = tuple(out[key])
+            return out
+        return data
+
+    def to_ir(self, ctx: str) -> TensorTranspose:
+        del ctx
+        return TensorTranspose(
+            source=self.source.to_ir(),
+            axes=self.axes,
+            output_shape=self.output_shape,
+            element_type=self.element_type,
+        )
+
+
+type _WireNode = Annotated[
+    _WireNodeCall
+    | _WireFieldAccess
+    | _WireTensorIndex
+    | _WireTensorSlice
+    | _WireTensorGather
+    | _WireTensorReshape
+    | _WireTensorTranspose,
+    Field(discriminator="kind"),
+]
+
+
+class _WireScalarExternal(BaseModel):
+    model_config = _WIRE_STRICT
+    name: _NonEmptyStr
+    kind: Literal["scalar"]
+    type: _NonEmptyStr
+
+    def to_ir(self) -> ExternalDecl:
+        return ExternalDecl(name=self.name, type_name=self.type, shape=None)
+
+
+class _WireTensorExternal(BaseModel):
+    model_config = _WIRE_STRICT
+    name: _NonEmptyStr
+    kind: Literal["tensor"]
+    type: _NonEmptyStr
+    shape: list[int]
+
+    def to_ir(self) -> ExternalDecl:
+        return ExternalDecl(name=self.name, type_name=self.type, shape=tuple(self.shape))
+
+
+type _WireExternal = Annotated[
+    _WireScalarExternal | _WireTensorExternal, Field(discriminator="kind")
+]
+
+
+class _WireOutput(BaseModel):
+    model_config = ConfigDict(strict=True, extra="ignore")
+    name: _NonEmptyStr
+    ref: _WireLink
+    type: _NonEmptyStr
+    shape: list[int] | None = None
+
+    def to_ir(self) -> OutputDecl:
+        return OutputDecl(
+            name=self.name,
+            ref=self.ref.to_ir(),
+            type_name=self.type,
+            shape=tuple(self.shape) if self.shape is not None else None,
+        )
+
+
+class _WireTriggerGroup(BaseModel):
+    model_config = ConfigDict(strict=True, extra="ignore")
+    name: _NonEmptyStr
+    externals: list[_NonEmptyStr]
+
+
+class _WireGraph(BaseModel):
+    model_config = ConfigDict(strict=True, extra="ignore")
+    schema_version: Literal[2]
+    externals: list[_WireExternal]
+    nodes: list[_WireNode]
+    outputs: list[_WireOutput]
+    trigger_groups: list[_WireTriggerGroup] = Field(default_factory=list)
+
+
+# ===== Public Deserialization Entrypoints =====
 
 
 def load_graph_dict(data: Mapping[str, Any]) -> GraphSnapshot:
     """Deserialize a ``graph.json`` v2 dictionary into an immutable ``GraphSnapshot``."""
-    obj = require_mapping(data, context="graph payload", error_cls=GraphLoadError)
-    schema_version = obj.get("schema_version")
-    if (
-        isinstance(schema_version, bool)
-        or not isinstance(schema_version, int)
-        or schema_version != SUPPORTED_GRAPH_SCHEMA_VERSION
-    ):
-        raise GraphLoadError(
-            f"unsupported graph schema_version {schema_version!r} "
-            f"(expected {SUPPORTED_GRAPH_SCHEMA_VERSION})"
-        )
+    # 1. Validate the entire wire schema strictly via Pydantic v2.
+    if not isinstance(data, Mapping):
+        raise GraphLoadError(f"graph payload must be an object, got {type(data).__name__}")
+    try:
+        wire = _WireGraph.model_validate(data)
+    except ValidationError as exc:
+        raise GraphLoadError(f"invalid graph.json v2 payload: {exc}") from exc
 
-    raw_externals = require_list(
-        obj.get("externals"), context="graph 'externals'", error_cls=GraphLoadError
-    )
-    externals: list[ExternalDecl] = []
-    for i, raw_ext in enumerate(raw_externals):
-        ctx = f"externals[{i}]"
-        eobj = require_mapping(raw_ext, context=ctx, error_cls=GraphLoadError)
-        name = require_str(eobj.get("name"), context=f"{ctx}.name", error_cls=GraphLoadError)
-        ext_kind = require_str(eobj.get("kind"), context=f"{ctx}.kind", error_cls=GraphLoadError)
-        type_name = require_str(eobj.get("type"), context=f"{ctx}.type", error_cls=GraphLoadError)
-        raw_shape = eobj.get("shape")
-        if ext_kind == "scalar":
-            if raw_shape is not None:
-                raise GraphLoadError(f"{ctx}: scalar external {name!r} must not declare 'shape'")
-            shape: tuple[int, ...] | None = None
-        elif ext_kind == "tensor":
-            shape = _parse_shape(raw_shape, context=f"{ctx}.shape")
-        else:
-            raise GraphLoadError(f"{ctx}: invalid external kind {ext_kind!r}")
-        try:
-            externals.append(ExternalDecl(name=name, type_name=type_name, shape=shape))
-        except (ValueError, TypeError, IndexError) as exc:
-            raise GraphLoadError(f"{ctx}: {exc}") from exc
+    # 2. Convert validated wire models into immutable IR nodes, outputs, and trigger groups.
+    try:
+        externals = tuple(ext.to_ir() for ext in wire.externals)
+        nodes: list[GraphNode] = []
+        tags: list[frozenset[str]] = []
+        unique_names: list[tuple[str, ...]] = []
+        for idx, raw_node in enumerate(wire.nodes):
+            nodes.append(raw_node.to_ir(f"nodes[{idx}]"))
+            tags.append(frozenset(raw_node.tags))
+            unique_names.append(tuple(sorted(raw_node.unique_names)))
 
-    raw_nodes = require_list(obj.get("nodes"), context="graph 'nodes'", error_cls=GraphLoadError)
-    nodes: list[GraphNode] = []
-    tags: list[frozenset[str]] = []
-    unique_names: list[tuple[str, ...]] = []
-    for idx, raw_node in enumerate(raw_nodes):
-        node, node_tags, node_uniques = _parse_node(raw_node, node_idx=idx)
-        nodes.append(node)
-        tags.append(node_tags)
-        unique_names.append(node_uniques)
+        outputs: list[OutputDecl] = []
+        seen_outputs: set[str] = set()
+        for out in wire.outputs:
+            if out.name in seen_outputs:
+                raise GraphLoadError(f"duplicate output {out.name!r}")
+            seen_outputs.add(out.name)
+            outputs.append(out.to_ir())
 
-    raw_outputs = require_list(
-        obj.get("outputs"), context="graph 'outputs'", error_cls=GraphLoadError
-    )
-    outputs: list[OutputDecl] = []
-    seen_outputs: set[str] = set()
-    for i, raw_out in enumerate(raw_outputs):
-        ctx = f"outputs[{i}]"
-        oobj = require_mapping(raw_out, context=ctx, error_cls=GraphLoadError)
-        out_name = require_str(oobj.get("name"), context=f"{ctx}.name", error_cls=GraphLoadError)
-        if out_name in seen_outputs:
-            raise GraphLoadError(f"duplicate output {out_name!r}")
-        seen_outputs.add(out_name)
-        raw_out_shape = oobj.get("shape")
-        outputs.append(
-            OutputDecl(
-                name=out_name,
-                ref=_parse_link(oobj.get("ref"), context=f"{ctx}.ref"),
-                type_name=require_str(
-                    oobj.get("type"), context=f"{ctx}.type", error_cls=GraphLoadError
-                ),
-                shape=_parse_shape(raw_out_shape, context=f"{ctx}.shape")
-                if raw_out_shape is not None
-                else None,
-            )
-        )
-
-    raw_groups = require_list(
-        obj.get("trigger_groups", []),
-        context="graph 'trigger_groups'",
-        error_cls=GraphLoadError,
-    )
-    trigger_groups: list[tuple[str, tuple[str, ...]]] = []
-    seen_groups: set[str] = set()
-    for i, raw_group in enumerate(raw_groups):
-        ctx = f"trigger_groups[{i}]"
-        gobj = require_mapping(raw_group, context=ctx, error_cls=GraphLoadError)
-        group_name = require_str(gobj.get("name"), context=f"{ctx}.name", error_cls=GraphLoadError)
-        if group_name in seen_groups:
-            raise GraphLoadError(f"duplicate trigger group {group_name!r}")
-        seen_groups.add(group_name)
-        raw_exts = require_list(
-            gobj.get("externals"), context=f"{ctx}.externals", error_cls=GraphLoadError
-        )
-        trigger_groups.append(
-            (
-                group_name,
-                tuple(
-                    require_str(e, context=f"{ctx}.externals[{j}]", error_cls=GraphLoadError)
-                    for j, e in enumerate(raw_exts)
-                ),
-            )
-        )
+        trigger_groups: list[tuple[str, tuple[str, ...]]] = []
+        seen_groups: set[str] = set()
+        for group in wire.trigger_groups:
+            if group.name in seen_groups:
+                raise GraphLoadError(f"duplicate trigger group {group.name!r}")
+            seen_groups.add(group.name)
+            trigger_groups.append((group.name, tuple(group.externals)))
+    except GraphLoadError:
+        raise
+    except (ValueError, TypeError, IndexError) as exc:
+        raise GraphLoadError(str(exc)) from exc
 
     return GraphSnapshot(
-        externals=tuple(externals),
+        externals=externals,
         nodes=tuple(nodes),
         tags=tuple(tags),
         unique_names=tuple(unique_names),

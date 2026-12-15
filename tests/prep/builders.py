@@ -63,7 +63,7 @@ def type_spec(
         name=name,
         cpp_type=cpp_type or name,
         kind=kind,
-        fields=tuple(TypeFieldSpec(fn, ft) for fn, ft in fields),
+        fields=tuple(TypeFieldSpec(name=fn, type=ft) for fn, ft in fields),
         has_cleanup=has_cleanup,
     )
 
