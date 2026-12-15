@@ -20,7 +20,7 @@ The single entry point `prepare_graph(graph, registry)` runs all four stages in 
                                                      eliminate_dead_nodes()
                                                               │
                                                               ▼
-                                                       CompactedGraph
+                                                       ValidatedGraph
                                                               │
                                                               ▼
                                               build_access_table_and_call_graph()
@@ -35,18 +35,18 @@ The single entry point `prepare_graph(graph, registry)` runs all four stages in 
   `GraphValidationError`, plus re-exported `tapeout.registry.RegistryError`).
 - **`registry.py`**: Thin immutable planner lookup index (`NodeRegistry`, `NodeDef`,
   `TypeDef`) built directly over `tapeout.registry.RegistrySpec`.
-- **`snapshot.py`**: Immutable `GraphSnapshot` capture from live `Graph` objects and strict
-  RFC-8259 `graph.json` v2 deserialization.
-- **`_ir_walk.py`**: Single source of truth for 6-bucket `NodeCall` port maps, IR link
-  iteration, and canonical active-method selection (`active_methods`,
-  `readable_output_methods`, `runtime_event_methods`, `active_read_ports`).
-- **`validator.py`**: Pre-DCE concrete graph validation (DAG acyclicity, types, concrete
-  tensor shapes & `PTRDIFF_MAX` lower-bound byte checks, `EventRef` event-port invariants,
-  storage checks for all emitted writes including `cleanup`, presence-only `params`
-  checking, and chained `FieldAccess` flattening).
-- **`dce.py`**: Visibility-root dead code elimination over active-method wires and dense
-  node-ID compaction (`dataclasses.replace` preserves `params`, `nttp_args`, and
-  `map_variant`).
+- **`snapshot.py`**: Immutable `GraphSnapshot` (`nodes: Mapping[int, GraphNode]`) captured
+  from live `Graph` objects or strict RFC-8259 `graph.json` v2 payloads.
+- **`_ir_walk.py`**: Single source of truth for 6-bucket `NodeCall` port maps and IR link
+  iteration.
+- **`validator.py`**: Concrete graph validation (DAG acyclicity, types, concrete tensor
+  shapes & `PTRDIFF_MAX` lower-bound byte checks, `EventRef` event-port invariants, full
+  required-port wiring, storage checks for all writes including `cleanup`, presence-only
+  `params` checking, and chained `FieldAccess` flattening). Works on both pre- and post-DCE
+  `GraphSnapshot`s.
+- **`dce.py`**: Visibility-root dead code elimination: drops nodes unreachable from
+  `outputs`, `always_live` nodes, and `extra_roots` without modifying surviving nodes or
+  altering node IDs, returning a `ValidatedGraph` with `snapshot.dead_params` populated.
 - **`access_table.py`**: Dense per-method `AccessTable` and `MethodAccess` using canonical
   `tapeout.ir.refs.Endpoint` directly.
 - **`call_graph.py`**: O(V + E) transparent view/gather resolution (shared `_DepNode` DAGs
@@ -63,8 +63,8 @@ storage buffer read by the method.
 Consider `VecSum(gather(x, x))`:
 - `VecSum.compute`'s `MethodAccess.upstream_reads` is `(ExternalRef("x"),)` because
   scheduling only needs `x` to be ready before `VecSum` runs.
-- Downstream gather/copy planning must resolve against `compacted.snapshot.nodes`'s
-  compacted IR input links **before** flattening so it sees the `TensorGather` node and
+- Downstream gather/copy planning must resolve against `validated.snapshot.nodes`'s
+  IR input links **before** flattening so it sees the `TensorGather` node and
   emits the copy into slot 1 before `VecSum` executes.
 
 ## Synthetic Calls & Ordering Rules

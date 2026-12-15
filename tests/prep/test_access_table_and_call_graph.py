@@ -110,7 +110,7 @@ def test_real_generated_pipeline_and_no_legacy_edge_aliases(tmp_path: Path) -> N
     assert live_prep.trigger_group_seeds == {"ticks": (ExternalRef("tick"),)}
 
 
-def test_vecsum_gather_duplicate_x_upstream_reads_vs_compacted_ir() -> None:
+def test_vecsum_gather_duplicate_x_upstream_reads_vs_pruned_ir() -> None:
     """MethodAccess.upstream_reads is deduplicated scheduling deps, NOT raw gather storage."""
     reg = make_registry(
         node_def(
@@ -139,35 +139,48 @@ def test_vecsum_gather_duplicate_x_upstream_reads_vs_compacted_ir() -> None:
     prepared = prepare_graph(g, reg)
     vs_calls = [c for c in prepared.access_table if c.kind == CallKind.COMPUTE]
     assert len(vs_calls) == 1
+    assert vs_calls[0].graph_node_id == vs_id
     # Scheduling dependency set deduplicates (x, x) -> (x,)
     assert vs_calls[0].upstream_reads == (ExternalRef("x"),)
-    # Compacted IR retains the TensorGather with both slots for downstream gather/copy planning
-    compacted_nodes = prepared.compacted.snapshot.nodes
-    compacted_vs = compacted_nodes[vs_calls[0].graph_node_id]  # type: ignore[index]
-    assert isinstance(compacted_vs, NodeCall)
-    v_ref = dict(compacted_vs.tensor_inputs)["v"].ref
-    assert isinstance(v_ref, OutputRef)
-    gather_node = compacted_nodes[v_ref.node_id]
+    # Post-DCE snapshot retains the TensorGather with both slots at its original ID
+    pruned_nodes = prepared.validated.snapshot.nodes
+    pruned_vs = pruned_nodes[vs_id]
+    assert isinstance(pruned_vs, NodeCall)
+    v_ref = dict(pruned_vs.tensor_inputs)["v"].ref
+    assert v_ref == OutputRef(gath_id, "value")
+    gather_node = pruned_nodes[gath_id]
     assert isinstance(gather_node, TensorGather)
     assert gather_node.sources == (ExternalRef("x"), ExternalRef("x"))
 
 
 def test_self_triggered_counter_needs_no_synthetic_marker_and_ordinary_reader_restores_it() -> None:
-    reg = load_registry(BASIC_REGISTRY_PATH)
+    single_handler_reg = make_registry(
+        node_def(
+            "TickCounter",
+            method("init", "init", port("value", "write", "scalar", "F64")),
+            method(
+                "event",
+                "on_increment",
+                port("trigger", "read", "event_payload", "Unit"),
+                port("value", "write", "scalar", "F64"),
+                is_static=False,
+            ),
+            has_state=True,
+        ),
+    )
 
-    # Counter triggered ONLY by tick: tick stays in external_events, NO synthetic marker!
+    # TickCounter triggered ONLY by tick: tick stays in external_events, NO synthetic marker!
     g_only = Graph()
     g_only.declare_scalar_external("tick", "Unit")
     cnt_id = g_only.add_node(
         NodeCall(
-            definition="Counter",
+            definition="TickCounter",
             events=(("trigger", EventRef(ExternalRef("tick"), ExternalRef("tick"))),),
-            params=0.0,
         )
     )
     g_only.add_output_ref("v", OutputRef(cnt_id, "value"), type_name="F64")
 
-    prep_only = prepare_graph(g_only, reg)
+    prep_only = prepare_graph(g_only, single_handler_reg)
     assert ExternalRef("tick") in prep_only.external_events
     assert ExternalRef("tick") not in prep_only.external_handler_calls
     assert not any(
@@ -274,13 +287,13 @@ def test_external_data_readiness_and_internal_event_trigger_preservation() -> No
     )
     g3.add_output_ref("out", OutputRef(add3, "output"), type_name="F64")
     p3 = prepare_graph(g3, reg)
-    pulse_ev = OutputRef(p3.compacted.old_to_new[p3_id], "pulse")
+    pulse_ev = OutputRef(p3_id, "pulse")
     assert pulse_ev in p3.event_handler_calls
     syn_ev = p3.event_handler_calls[pulse_ev]
     add3_cid = next(
         c.call_id
         for c in p3.access_table
-        if c.graph_node_id == p3.compacted.old_to_new[add3] and c.kind == CallKind.COMPUTE
+        if c.graph_node_id == add3 and c.kind == CallKind.COMPUTE
     )
     assert syn_ev in p3.call_deps[add3_cid]
     assert add3_cid in _reachable_from_externals(p3, {ExternalRef("x")})
@@ -293,12 +306,15 @@ def test_two_counter_delayed_reset_declaration_order_and_multi_writer_event_join
     # EventRef(reset, upstream.value) and increments on tick ->
     # upstream_inc -> target_reset -> target_inc.
     g = Graph()
-    g.declare_scalar_external("reset", "Unit")
+    g.declare_scalar_external("reset", "F64")
     g.declare_scalar_external("tick", "Unit")
     up_id = g.add_node(
         NodeCall(
             definition="Counter",
-            events=(("trigger", EventRef(ExternalRef("tick"), ExternalRef("tick"))),),
+            events=(
+                ("trigger", EventRef(ExternalRef("tick"), ExternalRef("tick"))),
+                ("new_value", EventRef(ExternalRef("reset"), ExternalRef("reset"))),
+            ),
             params=0.0,
         )
     )
@@ -317,10 +333,10 @@ def test_two_counter_delayed_reset_declaration_order_and_multi_writer_event_join
     prep = prepare_graph(g, reg)
     up_inc = next(
         c.call_id
-        for c in prep.access_table.calls_for_node(prep.compacted.old_to_new[up_id])
+        for c in prep.access_table.calls_for_node(up_id)
         if c.method_name == "on_increment"
     )
-    tgt_calls = prep.access_table.calls_for_node(prep.compacted.old_to_new[tgt_id])
+    tgt_calls = prep.access_table.calls_for_node(tgt_id)
     tgt_reset = next(c.call_id for c in tgt_calls if c.method_name == "on_reset")
     tgt_inc = next(c.call_id for c in tgt_calls if c.method_name == "on_increment")
 
@@ -379,7 +395,7 @@ def test_two_counter_delayed_reset_declaration_order_and_multi_writer_event_join
     )
     gm.add_output_ref("out", OutputRef(snk_id, "out"), type_name="F64")
     pm = prepare_graph(gm, mw_reg)
-    fired_ref = OutputRef(pm.compacted.old_to_new[em_id], "fired")
+    fired_ref = OutputRef(em_id, "fired")
     real_writers = pm.access_table.event_writers_of(fired_ref)
     assert len(real_writers) == 2
     join_id = pm.event_producers[fired_ref]
@@ -431,8 +447,10 @@ def test_linear_resolution_on_growing_gather_chains_and_fan_out_fan_in() -> None
     )
     g_direct.add_output_ref("out", OutputRef(c_direct, "out"), type_name="F64")
     prep_direct = prepare_graph(g_direct, reg_v2)
-    res_direct = _TransparentResolver(prep_direct.compacted.snapshot.nodes)
-    final_v = dict(prep_direct.compacted.snapshot.nodes[-1].tensor_inputs)["v"].ref  # type: ignore[union-attr]
+    res_direct = _TransparentResolver(prep_direct.validated.snapshot.nodes)
+    direct_node = prep_direct.validated.snapshot.nodes[c_direct]
+    assert isinstance(direct_node, NodeCall)
+    final_v = dict(direct_node.tensor_inputs)["v"].ref
     reads_direct = res_direct.flatten(res_direct.resolve_link(final_v).reads)
     assert reads_direct == (ExternalRef("x0"), ExternalRef(f"x{n + 1}"))
     assert res_direct.resolve_visits < 10 * n
@@ -474,8 +492,10 @@ def test_linear_resolution_on_growing_gather_chains_and_fan_out_fan_in() -> None
     )
     g_grow.add_output_ref("out", OutputRef(c_grow, "out"), type_name="F64")
     prep_grow = prepare_graph(g_grow, reg_v2)
-    res_grow = _TransparentResolver(prep_grow.compacted.snapshot.nodes)
-    grow_v = dict(prep_grow.compacted.snapshot.nodes[-1].tensor_inputs)["v"].ref  # type: ignore[union-attr]
+    res_grow = _TransparentResolver(prep_grow.validated.snapshot.nodes)
+    grow_node = prep_grow.validated.snapshot.nodes[c_grow]
+    assert isinstance(grow_node, NodeCall)
+    grow_v = dict(grow_node.tensor_inputs)["v"].ref
     reads_grow = res_grow.flatten(res_grow.resolve_link(grow_v).reads)
     assert set(reads_grow) == {ExternalRef(f"x{i}") for i in range(n + 2)}
     assert res_grow.resolve_visits < 10 * n  # Strictly linear (quadratic would be > 11,000)
@@ -511,8 +531,10 @@ def test_linear_resolution_on_growing_gather_chains_and_fan_out_fan_in() -> None
     )
     g_trig.add_output_ref("out", OutputRef(c_trig, "out"), type_name="F64")
     prep_trig = prepare_graph(g_trig, reg_v1)
-    res_trig = _TransparentResolver(prep_trig.compacted.snapshot.nodes)
-    trig_v = dict(prep_trig.compacted.snapshot.nodes[-1].tensor_inputs)["v"].ref  # type: ignore[union-attr]
+    res_trig = _TransparentResolver(prep_trig.validated.snapshot.nodes)
+    trig_node = prep_trig.validated.snapshot.nodes[c_trig]
+    assert isinstance(trig_node, NodeCall)
+    trig_v = dict(trig_node.tensor_inputs)["v"].ref
     trigs = res_trig.flatten(res_trig.resolve_link(trig_v).triggers)
     assert len(trigs) == n
     assert res_trig.resolve_visits < 6 * n
@@ -590,7 +612,7 @@ def test_2d_tensor_index_of_gather_column_major_and_trigger_isolation() -> None:
     g.add_output_ref("out_plain", OutputRef(c_plain, "out"), type_name="F64")
 
     prepared = prepare_graph(g, reg)
-    res = _TransparentResolver(prepared.compacted.snapshot.nodes)
+    res = _TransparentResolver(prepared.validated.snapshot.nodes)
 
     ev_call = next(
         a
@@ -604,11 +626,11 @@ def test_2d_tensor_index_of_gather_column_major_and_trigger_isolation() -> None:
     )
     assert ev_call.upstream_reads == (ExternalRef("s01"),)
     assert plain_call.upstream_reads == (ExternalRef("s10"),)
+    assert ev_call.graph_node_id == c_ev
+    assert plain_call.graph_node_id == c_plain
 
-    assert ev_call.graph_node_id is not None
-    assert plain_call.graph_node_id is not None
-    ev_node = prepared.compacted.snapshot.nodes[ev_call.graph_node_id]
-    plain_node = prepared.compacted.snapshot.nodes[plain_call.graph_node_id]
+    ev_node = prepared.validated.snapshot.nodes[c_ev]
+    plain_node = prepared.validated.snapshot.nodes[c_plain]
     assert isinstance(ev_node, NodeCall)
     assert isinstance(plain_node, NodeCall)
     assert res.flatten(res.resolve_link(dict(ev_node.inputs)["x"]).triggers) == (
@@ -670,10 +692,69 @@ def test_fan_out_fan_in_reshape_dedup_is_linear() -> None:
     g.add_output_ref("out", OutputRef(c, "out"), type_name="F64")
 
     prepared = prepare_graph(g, reg)
-    res = _TransparentResolver(prepared.compacted.snapshot.nodes)
-    last_node = prepared.compacted.snapshot.nodes[-1]
+    res = _TransparentResolver(prepared.validated.snapshot.nodes)
+    last_node = prepared.validated.snapshot.nodes[c]
     assert isinstance(last_node, NodeCall)
     reads = res.flatten(res.resolve_link(dict(last_node.tensor_inputs)["v"].ref).reads)
     assert len(reads) == n
     assert res.resolve_visits < 6 * n
+
+
+def test_prepared_snapshot_feeds_gather_planner_with_invariant_ids() -> None:
+    """Post-DCE PreparedGraph.validated.snapshot passes straight into plan_graph_gathers."""
+    from tapeout.gather import GatherCopy, NestingInfo, plan_graph_gathers
+
+    reg = make_registry(
+        node_def(
+            "Producer",
+            method(
+                "compute",
+                "compute",
+                port("x", "read", "scalar", "F64"),
+                port("value", "write", "scalar", "F64"),
+            ),
+        ),
+        node_def(
+            "Vec2",
+            method(
+                "compute",
+                "compute",
+                port("v", "read", "tensor", "F64", ndim=1, dims=(2,)),
+                port("out", "write", "scalar", "F64"),
+            ),
+        ),
+    )
+    g = Graph()
+    g.declare_scalar_external("dead_in", "F64")
+    g.declare_scalar_external("a", "F64")
+    g.declare_scalar_external("b", "F64")
+    dead_id = g.add_node(NodeCall(definition="Producer", inputs=(("x", ExternalRef("dead_in")),)))
+    p1_id = g.add_node(NodeCall(definition="Producer", inputs=(("x", ExternalRef("a")),)))
+    p2_id = g.add_node(NodeCall(definition="Producer", inputs=(("x", ExternalRef("b")),)))
+    gather_id = g.add_node(
+        TensorGather(
+            sources=(OutputRef(p1_id, "value"), OutputRef(p2_id, "value")),
+            shape=(2,),
+            element_type="F64",
+        )
+    )
+    consumer_id = g.add_node(
+        NodeCall(
+            definition="Vec2",
+            tensor_inputs=(("v", TensorSpec(OutputRef(gather_id, "value"), (2,))),),
+        )
+    )
+    g.add_output_ref("out", OutputRef(consumer_id, "out"), type_name="F64")
+    assert (dead_id, p1_id, p2_id, gather_id, consumer_id) == (0, 1, 2, 3, 4)
+
+    prepared = prepare_graph(g, reg)
+    assert dead_id not in prepared.validated.snapshot.nodes
+    assert tuple(prepared.validated.snapshot.nodes) == (p1_id, p2_id, gather_id, consumer_id)
+
+    # Pin p1 directly using its original pre-DCE OutputRef — zero remapping!
+    plan = plan_graph_gathers(
+        prepared.validated.snapshot, extra_immovable={OutputRef(p1_id, "value")}
+    )
+    assert plan.nesting_allocations == {OutputRef(p2_id, "value"): NestingInfo(gather_id, 1)}
+    assert plan.copy_operations == (GatherCopy(gather_id, OutputRef(p1_id, "value"), 0, "F64"),)
 

@@ -1,4 +1,4 @@
-"""Tests for pre-DCE concrete graph validation, FieldAccess resolution, and DCE compaction."""
+"""Tests for pre-DCE concrete graph validation, FieldAccess resolution, and DCE pruning."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from tapeout.prep import (
     FieldResolution,
     GraphSnapshot,
     GraphValidationError,
+    ValidatedGraph,
     ValueTypeInfo,
     eliminate_dead_nodes,
     load_graph_json,
@@ -48,7 +49,7 @@ from tests.prep.builders import (
 )
 
 
-def test_real_generated_constant_counter_add_validate_and_compact_live_and_wire(
+def test_real_generated_constant_counter_add_validate_and_prune_live_and_wire(
     tmp_path: Path,
 ) -> None:
     m = import_generated_basic_module(tmp_path, "_tapeout_prep_val_basic")
@@ -57,29 +58,57 @@ def test_real_generated_constant_counter_add_validate_and_compact_live_and_wire(
     with Graph() as g:
         px = m.F64.external("px")
         tick = m.Unit.external("tick")
-        # Dead predecessor dropped by DCE so surviving node IDs shift!
-        _dead = m.Add(a=px, b=px)
+        # Dead predecessors dropped by DCE; surviving node IDs MUST stay identical to pre-DCE.
+        dead_add = m.Add(a=px, b=px).unique_name("dead_add")
+        dead_const = m.Constant(m.ConstantInit(value=99.0)).unique_name("dead_const")
         const_cfg = m.ConstantInit(value=42.5)
-        c = m.Constant(const_cfg)
+        c = m.Constant(const_cfg).unique_name("live_const")
         cnt = m.Counter(trigger=tick, new_value=px, initial=3.5)
         total = m.Add(a=c, b=cnt)
         g.add_output("total", total)
+
+    dead_add_id = dead_add.ref.node_id
+    dead_const_id = dead_const.ref.node_id
+    c_id = c.ref.node_id
+    cnt_id = cnt.ref.node_id
+    total_id = total.ref.node_id
+    assert (dead_add_id, dead_const_id, c_id, cnt_id, total_id) == (0, 1, 2, 3, 4)
 
     for is_wire, snap in (
         (False, snapshot_from_graph(g)),
         (True, load_graph_json(g.to_json())),
     ):
         validated = validate_graph(snap, reg)
-        compacted = eliminate_dead_nodes(validated)
+        pruned = eliminate_dead_nodes(validated)
+        assert isinstance(pruned, ValidatedGraph)
+        pruned_snap = pruned.snapshot
 
-        assert compacted.new_to_old == (1, 2, 3)
-        assert dict(compacted.old_to_new) == {1: 0, 2: 1, 3: 2}
-        assert len(compacted.snapshot.nodes) == 3
+        assert tuple(pruned_snap.nodes) == (c_id, cnt_id, total_id)
+        assert dead_add_id not in pruned_snap.nodes
+        assert dead_const_id not in pruned_snap.nodes
+        assert pruned_snap.dead_params == frozenset({dead_const_id})
+        assert dict(pruned_snap.unique_names) == {
+            dead_const_id: ("dead_const",),
+            c_id: ("live_const",),
+            cnt_id: (),
+            total_id: (),
+        }
+        assert pruned_snap.outputs == snap.outputs
 
-        c_node, cnt_node, add_node = compacted.snapshot.nodes
+        # Surviving nodes are untouched (same objects, never rewritten by DCE).
+        for nid in (c_id, cnt_id, total_id):
+            assert pruned_snap.nodes[nid] is snap.nodes[nid]
+
+        c_node = pruned_snap.nodes[c_id]
+        cnt_node = pruned_snap.nodes[cnt_id]
+        add_node = pruned_snap.nodes[total_id]
         assert isinstance(c_node, NodeCall)
         assert isinstance(cnt_node, NodeCall)
         assert isinstance(add_node, NodeCall)
+        assert dict(add_node.inputs) == {
+            "a": OutputRef(c_id, "output"),
+            "b": OutputRef(cnt_id, "value"),
+        }
         assert cnt_node.params == 3.5
         assert add_node.params is None
         if is_wire:
@@ -88,9 +117,9 @@ def test_real_generated_constant_counter_add_validate_and_compact_live_and_wire(
             assert c_node.params == const_cfg
             assert type(c_node.params) is m.ConstantInit
 
-        # Compacted graph revalidates cleanly
-        revalidated = validate_graph(compacted.snapshot, reg)
-        assert revalidated.node_output_types == compacted.node_output_types
+        # Post-DCE GraphSnapshot revalidates directly via validate_graph!
+        revalidated = validate_graph(pruned_snap, reg)
+        assert revalidated.node_output_types == pruned.node_output_types
 
 
 def test_live_malformed_event_bindings_rejected_pre_dce() -> None:
@@ -182,7 +211,13 @@ def test_cleanup_tensor_write_storage_validated_without_exposing_as_readable_or_
         )
     )
     g2 = Graph()
-    nid2 = g2.add_node(NodeCall(definition="SharedCleanup"))
+    g2.declare_scalar_external("tick", "Unit")
+    nid2 = g2.add_node(
+        NodeCall(
+            definition="SharedCleanup",
+            events=(("ev", EventRef(ExternalRef("tick"), ExternalRef("tick"))),),
+        )
+    )
     g2.add_output_ref("out", OutputRef(nid2, "out"), type_name="F64")
     with pytest.raises(GraphValidationError, match="missing a complete concrete static shape"):
         validate_graph(snapshot_from_graph(g2), shared_unwired_reg)
@@ -336,7 +371,7 @@ def test_ptrdiff_max_struct_sizing_dag_and_deep_chain() -> None:
     validate_graph(snapshot_from_graph(g_chain), chain_reg)
 
 
-def test_dual_handler_dce_prunes_unwired_handler_inputs_and_restores_when_wired() -> None:
+def test_dual_handler_requires_all_event_ports_and_dce_never_mutates_nodes() -> None:
     reg = make_registry(
         node_def(
             "Add",
@@ -376,48 +411,54 @@ def test_dual_handler_dce_prunes_unwired_handler_inputs_and_restores_when_wired(
         ),
     )
 
-    # Unwired ev_a: cfg_a is still validated pre-DCE, but Add is eliminated by DCE!
-    g = Graph()
-    g.declare_scalar_external("x", "F64")
-    g.declare_scalar_external("y", "F64")
-    g.declare_scalar_external("tick", "Unit")
-    add_id = g.add_node(
+    # Omitting any declared event port is rejected at validation time (no unwired handlers).
+    g_missing = Graph()
+    g_missing.declare_scalar_external("x", "F64")
+    g_missing.declare_scalar_external("y", "F64")
+    g_missing.declare_scalar_external("tick", "Unit")
+    add_missing = g_missing.add_node(
         NodeCall(definition="Add", inputs=(("a", ExternalRef("x")), ("b", ExternalRef("x"))))
     )
-    dh_id = g.add_node(
+    dh_missing = g_missing.add_node(
         NodeCall(
             definition="DualHandler",
-            inputs=(("cfg_c", ExternalRef("y")), ("cfg_a", OutputRef(add_id, "output"))),
-        )
-    )
-    g.add_output_ref("out", OutputRef(dh_id, "out"), type_name="F64")
-
-    validated = validate_graph(snapshot_from_graph(g), reg)
-    compacted = eliminate_dead_nodes(validated)
-    assert compacted.new_to_old == (dh_id,)
-    surviving = compacted.snapshot.nodes[0]
-    assert isinstance(surviving, NodeCall)
-    assert surviving.inputs == (("cfg_c", ExternalRef("y")),)
-    validate_graph(compacted.snapshot, reg)
-
-    # Wiring ev_a brings Add back!
-    g_wired = Graph()
-    g_wired.declare_scalar_external("x", "F64")
-    g_wired.declare_scalar_external("y", "F64")
-    g_wired.declare_scalar_external("tick", "Unit")
-    add2 = g_wired.add_node(
-        NodeCall(definition="Add", inputs=(("a", ExternalRef("x")), ("b", ExternalRef("x"))))
-    )
-    dh2 = g_wired.add_node(
-        NodeCall(
-            definition="DualHandler",
-            inputs=(("cfg_c", ExternalRef("y")), ("cfg_a", OutputRef(add2, "output"))),
+            inputs=(("cfg_c", ExternalRef("y")), ("cfg_a", OutputRef(add_missing, "output"))),
             events=(("ev_a", EventRef(ExternalRef("tick"), ExternalRef("tick"))),),
         )
     )
-    g_wired.add_output_ref("out", OutputRef(dh2, "out"), type_name="F64")
-    comp2 = eliminate_dead_nodes(validate_graph(snapshot_from_graph(g_wired), reg))
-    assert comp2.new_to_old == (add2, dh2)
+    g_missing.add_output_ref("out", OutputRef(dh_missing, "out"), type_name="F64")
+    with pytest.raises(GraphValidationError, match="missing required read port 'ev_b'"):
+        validate_graph(snapshot_from_graph(g_missing), reg)
+
+    # Fully wired node keeps inputs untouched through DCE while unrelated dead nodes are dropped.
+    g_wired = Graph()
+    g_wired.declare_scalar_external("x", "F64")
+    g_wired.declare_scalar_external("y", "F64")
+    g_wired.declare_scalar_external("tick_a", "Unit")
+    g_wired.declare_scalar_external("tick_b", "Unit")
+    dead_add = g_wired.add_node(
+        NodeCall(definition="Add", inputs=(("a", ExternalRef("y")), ("b", ExternalRef("y"))))
+    )
+    live_add = g_wired.add_node(
+        NodeCall(definition="Add", inputs=(("a", ExternalRef("x")), ("b", ExternalRef("x"))))
+    )
+    dh = g_wired.add_node(
+        NodeCall(
+            definition="DualHandler",
+            inputs=(("cfg_c", ExternalRef("y")), ("cfg_a", OutputRef(live_add, "output"))),
+            events=(
+                ("ev_a", EventRef(ExternalRef("tick_a"), ExternalRef("tick_a"))),
+                ("ev_b", EventRef(ExternalRef("tick_b"), ExternalRef("tick_b"))),
+            ),
+        )
+    )
+    g_wired.add_output_ref("out", OutputRef(dh, "out"), type_name="F64")
+    pre = validate_graph(snapshot_from_graph(g_wired), reg)
+    post = eliminate_dead_nodes(pre)
+    assert dead_add not in post.snapshot.nodes
+    assert tuple(post.snapshot.nodes) == (live_add, dh)
+    assert post.snapshot.nodes[dh] is pre.snapshot.nodes[dh]
+    validate_graph(post.snapshot, reg)
 
 
 def test_field_access_chaining_transparent_tensors_always_live_and_error_cases() -> None:
@@ -489,18 +530,18 @@ def test_field_access_chaining_transparent_tensors_always_live_and_error_cases()
     # Cycle rejected pre-DCE
     cycle_snap = GraphSnapshot(
         externals=(ExternalDecl("x", "F64"),),
-        nodes=(
-            NodeCall(
+        nodes={
+            0: NodeCall(
                 definition="Add",
                 inputs=(("a", OutputRef(1, "output")), ("b", ExternalRef("x"))),
             ),
-            NodeCall(
+            1: NodeCall(
                 definition="Add",
                 inputs=(("a", OutputRef(0, "output")), ("b", ExternalRef("x"))),
             ),
-        ),
-        tags=(frozenset(), frozenset()),
-        unique_names=((), ()),
+        },
+        tags={0: frozenset(), 1: frozenset()},
+        unique_names={0: (), 1: ()},
         outputs=(OutputDecl("y", OutputRef(0, "output"), "F64"),),
         trigger_groups=(),
     )
@@ -521,5 +562,5 @@ def test_field_access_chaining_transparent_tensors_always_live_and_error_cases()
     s_id = g_al.add_node(NodeCall(definition="Sink", inputs=(("x", ExternalRef("x")),)))
     d_id = g_al.add_node(NodeCall(definition="Dead"))
     val_al = validate_graph(snapshot_from_graph(g_al), al_reg)
-    assert eliminate_dead_nodes(val_al).new_to_old == (s_id,)
-    assert eliminate_dead_nodes(val_al, extra_roots=(d_id,)).new_to_old == (s_id, d_id)
+    assert tuple(eliminate_dead_nodes(val_al).snapshot.nodes) == (s_id,)
+    assert tuple(eliminate_dead_nodes(val_al, extra_roots=(d_id,)).snapshot.nodes) == (s_id, d_id)

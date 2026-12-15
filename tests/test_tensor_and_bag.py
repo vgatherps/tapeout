@@ -9,6 +9,7 @@ import pytest
 
 from tapeout import Event, External, Graph, Tensor, Tensor1D, Tensor2D, Value
 from tapeout.ir.nodes import TensorGather, TensorTranspose
+from tapeout.ir.refs import OutputRef
 from tests._sample_types import Price, Tick
 
 
@@ -92,7 +93,8 @@ def test_realized_tensor_views_reshape_unsqueeze_squeeze_and_stacking() -> None:
     # Double transpose peephole fold: m.T.T -> m without emitting a second TensorTranspose
     before = g.node_count
     mt = m.T
-    assert isinstance(g.nodes[-1], TensorTranspose)
+    assert isinstance(mt.ref, OutputRef)
+    assert isinstance(g.nodes[mt.ref.node_id], TensorTranspose)
     mtt = mt.T
     assert mtt.ref == m.ref
     assert g.node_count == before + 1

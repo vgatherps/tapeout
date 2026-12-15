@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping
 from typing import Protocol, runtime_checkable
 
 from tapeout.gather.plan import GatherAllocationPlan, GatherBuffer, plan_gather
@@ -12,33 +12,35 @@ from tapeout.ir.refs import Endpoint, Link, OutputRef, data_of
 
 @runtime_checkable
 class HasNodes(Protocol):
-    """Read-only structural protocol for graphs and post-DCE snapshots exposing ``.nodes``."""
+    """Read-only structural protocol for graphs and snapshots exposing ``.nodes``."""
 
     @property
-    def nodes(self) -> Sequence[GraphNode]: ...
+    def nodes(self) -> Mapping[int, GraphNode]: ...
 
 
 def extract_gather_inputs(
-    source: HasNodes | Sequence[GraphNode],
+    source: HasNodes | Mapping[int, GraphNode],
     *,
     extra_immovable: Iterable[Link] = (),
 ) -> tuple[tuple[GatherBuffer, ...], frozenset[Endpoint]]:
-    """Extract gather buffers and immovable endpoints from ordered graph nodes.
+    """Extract gather buffers and immovable endpoints from a graph or node mapping.
 
-    Accepts a ``Graph``, a read-only snapshot (``HasNodes``), or a plain node
-    sequence without importing ``tapeout.prep``. View outputs (``FieldAccess``
-    port ``"field"`` and ``TensorIndex`` port ``"element"``) are automatically
-    marked immovable, and every pin in ``extra_immovable`` is canonicalized via
-    ``data_of`` so ``EventRef`` pins restrict the data endpoint, not the trigger.
-    Any ``OutputRef`` in ``extra_immovable`` must already be in ``source``'s
-    node-ID space (taken from the compacted snapshot or remapped by the caller
-    after DCE); ``data_of`` only strips triggers and never remaps node IDs.
+    Accepts any ``HasNodes`` object (``Graph``, ``GraphSnapshot``, etc.) or a
+    ``Mapping[int, GraphNode]`` without importing ``tapeout.prep``. Because node IDs are
+    invariant before and after DCE, every ``OutputRef`` and ``buffer_id`` stays in one
+    ID space.
+
+    View outputs (``FieldAccess`` port ``"field"`` and ``TensorIndex`` port
+    ``"element"``) are automatically marked immovable, and every pin in
+    ``extra_immovable`` is canonicalized via ``data_of`` so ``EventRef`` pins restrict
+    the data endpoint, not the trigger.
     """
     nodes = source.nodes if isinstance(source, HasNodes) else source
     buffers: list[GatherBuffer] = []
     immovable: set[Endpoint] = {data_of(link) for link in extra_immovable}
 
-    for node_id, node in enumerate(nodes):
+    for node_id in sorted(nodes):
+        node = nodes[node_id]
         if isinstance(node, TensorGather):
             buffers.append(
                 GatherBuffer(
@@ -56,10 +58,10 @@ def extract_gather_inputs(
 
 
 def plan_graph_gathers(
-    source: HasNodes | Sequence[GraphNode],
+    source: HasNodes | Mapping[int, GraphNode],
     *,
     extra_immovable: Iterable[Link] = (),
 ) -> GatherAllocationPlan:
-    """Compute a ``GatherAllocationPlan`` directly from a graph, snapshot, or node sequence."""
+    """Compute a ``GatherAllocationPlan`` directly from a graph, snapshot, or node mapping."""
     buffers, immovable = extract_gather_inputs(source, extra_immovable=extra_immovable)
     return plan_gather(buffers, immovable=immovable)

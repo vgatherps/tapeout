@@ -51,7 +51,7 @@ class MethodAccess:
     dependencies obtained by flattening through transparent views and gathers — NOT
     necessarily the raw storage buffer read by the method. For example,
     ``VecSum(gather(x, x))`` reports ``upstream_reads == (ExternalRef("x"),)`` while
-    downstream gather/copy planning resolves against the compacted IR input links
+    downstream gather/copy planning resolves against the post-DCE IR input links
     before flattening so slot 1 still receives its copy.
     """
 

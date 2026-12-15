@@ -79,11 +79,10 @@ Some scalars cannot be relocated into a gather buffer's backing array:
   `"element"`) borrow sub-objects of an existing struct or tensor, so the graph
   adapter marks them immovable automatically.
 - **User pins (`extra_immovable`)**: callers can pin any additional `Link`s
-  (such as externals or triggered references). The adapter canonicalizes every
-  pin via `data_of(link)`, so passing either `x.ref` (`EventRef(x, x)`) or
-  `x.trigger_like(tick).ref` (`EventRef(tick, x)`) pins `x` — never `tick`.
-  Any `OutputRef` pin (including one wrapped in an `EventRef`) must already be
-  in `source`'s node-ID space (see the post-DCE contract below).
+  (such as externals, event outputs, or structural constants when targeting
+  `tapeout.emit`). The adapter canonicalizes every pin via `data_of(link)`, so
+  passing either `x.ref` (`EventRef(x, x)`) or `x.trigger_like(tick).ref`
+  (`EventRef(tick, x)`) pins `x` — never `tick`.
 
 ## Trigger Preservation via `CopySourceGroup.original_links`
 
@@ -100,38 +99,25 @@ slots) in first-seen order.
 ## Post-DCE Graph Adapter (`HasNodes`, Zero `prep` Coupling)
 
 `graph_adapter` accepts any `HasNodes` object (anything exposing a read-only
-`.nodes: Sequence[GraphNode]` property — `Graph`, `GraphSnapshot`,
-`CompactedGraph.snapshot`, etc.) or a plain `Sequence[GraphNode]`, without
-importing `tapeout.prep`.
+`.nodes: Mapping[int, GraphNode]` property — `Graph`, `GraphSnapshot`, etc.) or
+a plain `Mapping[int, GraphNode]`, without importing `tapeout.prep`.
 
-Planning on post-DCE compacted nodes matters: a dead gather `[x, y]` appearing
+Planning on post-DCE surviving nodes matters: a dead gather `[x, y]` appearing
 before a live gather `[x, x]` would otherwise steal `x` (because it uniquely
 owns `y`), forcing two copies into the live buffer instead of nesting `x` at
-slot `0` under its remapped dense `buffer_id`.
+slot `0`. Because DCE preserves original graph node IDs without compaction,
+every `buffer_id` and `extra_immovable` `OutputRef` stays in one invariant
+node-ID space before and after DCE — zero remapping is ever needed.
 
 Use `extract_gather_inputs(source, extra_immovable=...)` when you want both the
 extracted `(buffers, immovable)` pair (e.g. for `validate_gather_plan`) and
 `plan_graph_gathers(source, extra_immovable=...)` for one-shot planning.
 
-> **Pin ID-space contract**: every `OutputRef` in `extra_immovable` (bare or
-> inside an `EventRef`) **must** be in the same node-ID space as `source` —
-> either taken directly from the compacted snapshot or remapped by the caller
-> with `compacted.old_to_new` (keeping `tapeout.prep` out of `tapeout.gather`).
-> `data_of` only strips triggers and never remaps node IDs: if DCE drops dead
-> node `0` before producers `1` and `2` (both port `"value"`), compaction shifts
-> them to IDs `0` and `1`, so passing an un-remapped pre-DCE
-> `OutputRef(1, "value")` silently pins the shifted second producer instead of
-> the first.
-
 ```python
 from tapeout.gather import extract_gather_inputs, plan_graph_gathers, validate_gather_plan
-from tapeout.ir.refs import OutputRef
 
-# Take OutputRef pins directly from compacted.snapshot, or remap pre-DCE pins via old_to_new:
-pinned_ref = OutputRef(compacted.old_to_new[pre_dce_ref.node_id], pre_dce_ref.port)
-
-plan = plan_graph_gathers(compacted.snapshot, extra_immovable={pinned_ref})
-buffers, immovable = extract_gather_inputs(compacted.snapshot, extra_immovable={pinned_ref})
+plan = plan_graph_gathers(validated.snapshot, extra_immovable={pinned_ref})
+buffers, immovable = extract_gather_inputs(validated.snapshot, extra_immovable={pinned_ref})
 validate_gather_plan(plan, buffers, immovable=immovable)
 ```
 

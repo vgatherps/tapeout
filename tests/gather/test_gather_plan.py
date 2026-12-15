@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import cast
@@ -62,7 +62,7 @@ def _plan_and_verify(
 
 
 def _plan_source_and_verify(
-    source: HasNodes | Sequence[GraphNode],
+    source: HasNodes | Mapping[int, GraphNode],
     *,
     extra_immovable: Iterable[Link] = (),
 ) -> GatherAllocationPlan:
@@ -85,7 +85,7 @@ def test_empty_buffers_and_empty_sources() -> None:
 
     g = Graph()
     assert _plan_source_and_verify(g) == empty
-    assert _plan_source_and_verify(()) == empty
+    assert _plan_source_and_verify({}) == empty
 
     g.declare_scalar_external("a", "F64")
     g.add_node(NodeCall(definition="Identity", inputs=(("x", _ext("a")),)))
@@ -226,7 +226,7 @@ def test_immovable_views_via_graph_adapter() -> None:
     )
 
 
-def test_post_dce_surviving_sequence_and_has_nodes_protocol() -> None:
+def test_post_dce_surviving_sparse_mapping_and_has_nodes_protocol() -> None:
     # Pre-DCE graph has dead [x, y] before live [x, x]; dead buffer wins `x` via unique `y`.
     g = Graph()
     g.declare_scalar_external("x", "F64")
@@ -245,26 +245,26 @@ def test_post_dce_surviving_sequence_and_has_nodes_protocol() -> None:
         GatherCopy(live_id, _ext("x"), 1, "F64"),
     )
 
-    # Post-DCE surviving node sequence remaps live buffer to dense ID 0 and lets it own `x`.
-    surviving: tuple[GraphNode, ...] = (g.nodes[live_id],)
+    # Post-DCE sparse mapping drops dead_id while keeping live_id untouched!
+    surviving: dict[int, GraphNode] = {live_id: g.nodes[live_id]}
 
     @dataclass(frozen=True)
     class _ReadOnlySnapshot:
-        nodes: tuple[GraphNode, ...]
+        nodes: Mapping[int, GraphNode]
 
     snap = _ReadOnlySnapshot(nodes=surviving)
     assert isinstance(snap, HasNodes)
 
     for post_source in (surviving, snap):
         post_plan = _plan_source_and_verify(post_source)
-        assert post_plan.nesting_allocations == {_ext("x"): NestingInfo(0, 0)}
-        assert post_plan.copy_operations == (GatherCopy(0, _ext("x"), 1, "F64"),)
+        assert post_plan.nesting_allocations == {_ext("x"): NestingInfo(live_id, 0)}
+        assert post_plan.copy_operations == (GatherCopy(live_id, _ext("x"), 1, "F64"),)
         assert post_plan.copy_source_groups == (
-            CopySourceGroup(0, _ext("x"), (1,), "F64", (_ext("x"),)),
+            CopySourceGroup(live_id, _ext("x"), (1,), "F64", (_ext("x"),)),
         )
 
 
-def test_post_dce_shifted_output_id_pin_requires_compacted_id_space() -> None:
+def test_post_dce_sparse_mapping_preserves_original_ids_and_pins() -> None:
     # Pre-DCE graph: dead node 0, producer 1, producer 2 (both port "value"), and gather of both.
     g = Graph()
     g.declare_scalar_external("a", "F64")
@@ -281,38 +281,21 @@ def test_post_dce_shifted_output_id_pin_requires_compacted_id_space() -> None:
     )
     assert (dead_id, prod1_id, prod2_id, gather_id) == (0, 1, 2, 3)
 
-    # Compacted post-DCE sequence drops dead node 0: producers 1 and 2 shift to IDs 0 and 1,
-    # and the gather shifts to ID 2 with remapped source OutputRefs.
-    old_to_new = {prod1_id: 0, prod2_id: 1, gather_id: 2}
-    compacted_nodes: tuple[GraphNode, ...] = (
-        g.nodes[prod1_id],
-        g.nodes[prod2_id],
-        TensorGather(
-            sources=(_out(0, "value"), _out(1, "value")),
-            shape=(2,),
-            element_type="F64",
-        ),
-    )
+    # Post-DCE sparse mapping drops dead node 0 without shifting IDs; unsorted insertion order
+    # still produces identical deterministic results.
+    surviving_nodes: dict[int, GraphNode] = {
+        gather_id: g.nodes[gather_id],
+        prod2_id: g.nodes[prod2_id],
+        prod1_id: g.nodes[prod1_id],
+    }
 
-    pre_dce_prod1_pin = _out(prod1_id, "value")  # OutputRef(1, "value") in pre-DCE space
-    remapped_prod1_pin = _out(old_to_new[pre_dce_prod1_pin.node_id], pre_dce_prod1_pin.port)
-    assert pre_dce_prod1_pin == OutputRef(1, "value")
-    assert remapped_prod1_pin == OutputRef(0, "value")
-
-    # Passing the remapped OutputRef(0, "value") pins producer 1 (copy at slot 0; producer 2 nests).
-    plan_remapped = _plan_source_and_verify(compacted_nodes, extra_immovable={remapped_prod1_pin})
-    assert plan_remapped.nesting_allocations == {_out(1, "value"): NestingInfo(2, 1)}
-    assert plan_remapped.copy_operations == (GatherCopy(2, _out(0, "value"), 0, "F64"),)
-    assert plan_remapped.copy_source_groups == (
-        CopySourceGroup(2, _out(0, "value"), (0,), "F64", (_out(0, "value"),)),
-    )
-
-    # Passing un-remapped OutputRef(1, "value") silently pins shifted producer 2 instead.
-    plan_unremapped = _plan_source_and_verify(compacted_nodes, extra_immovable={pre_dce_prod1_pin})
-    assert plan_unremapped.nesting_allocations == {_out(0, "value"): NestingInfo(2, 0)}
-    assert plan_unremapped.copy_operations == (GatherCopy(2, _out(1, "value"), 1, "F64"),)
-    assert plan_unremapped.copy_source_groups == (
-        CopySourceGroup(2, _out(1, "value"), (1,), "F64", (_out(1, "value"),)),
+    # Pre-DCE OutputRef(1, "value") pins producer 1 directly — zero remapping!
+    prod1_pin = _out(prod1_id, "value")
+    plan = _plan_source_and_verify(surviving_nodes, extra_immovable={prod1_pin})
+    assert plan.nesting_allocations == {_out(prod2_id, "value"): NestingInfo(gather_id, 1)}
+    assert plan.copy_operations == (GatherCopy(gather_id, prod1_pin, 0, "F64"),)
+    assert plan.copy_source_groups == (
+        CopySourceGroup(gather_id, prod1_pin, (0,), "F64", (prod1_pin,)),
     )
 
 

@@ -209,7 +209,7 @@ def serialize_graph(graph: Graph) -> dict[str, Any]:
         externals.append(entry)
 
     nodes = []
-    for node_id, node in enumerate(graph.nodes):
+    for node_id, node in graph.nodes.items():
         state = graph.node_state(node_id)
         nodes.append(_ser_node(node, state.tag_set.all_tags(), state.unique_names))
 

@@ -18,11 +18,11 @@ def prepare_graph(
     *,
     extra_roots: Collection[int] = (),
 ) -> PreparedGraph:
-    """Run the full prep pipeline: snapshot -> pre-DCE validate -> DCE -> AccessTable/CallGraph."""
+    """Run the full prep pipeline: snapshot -> validate -> DCE -> AccessTable/CallGraph."""
     snapshot = snapshot_from_graph(graph) if isinstance(graph, Graph) else graph
     validated = validate_graph(snapshot, registry)
-    compacted = eliminate_dead_nodes(validated, extra_roots=extra_roots)
-    return build_access_table_and_call_graph(compacted)
+    live = eliminate_dead_nodes(validated, extra_roots=extra_roots)
+    return build_access_table_and_call_graph(live)
 
 
 __all__ = ["prepare_graph"]
