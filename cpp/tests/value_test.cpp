@@ -194,6 +194,8 @@ struct tapeout::ValueSpec<ByValueInvalidate> : ValidSpec<ByValueInvalidate> {
     static void invalidate(ByValueInvalidate) noexcept {}
 };
 
+struct Incomplete;
+static_assert(!tapeout::ValueType<Incomplete>);
 static_assert(!tapeout::ValueType<int>);
 static_assert(!tapeout::ValueType<LargeByValue>);
 static_assert(!tapeout::ValueType<NonTrivialByValue>);

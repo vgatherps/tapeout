@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -116,12 +117,9 @@ def unqualified_cpp_name(cpp_name: str) -> str:
 def _validate_cpp_header(header: str | None, *, context: str) -> None:
     if header is None:
         return
-    if (
-        not header
-        or header.startswith("/")
-        or any(ch in header for ch in ('"', "<", ">", "\\"))
-        or any(ord(ch) < 32 for ch in header)
-        or ".." in header.split("/")
+    if any(
+        part in (".", "..") or not re.fullmatch(r"[a-zA-Z0-9_.+-]+", part)
+        for part in header.split("/")
     ):
         raise ValueError(f"{context}: invalid cpp_header {header!r}")
 
@@ -620,7 +618,12 @@ class RegistrySpec(BaseModel):
                             f"node {node.name!r} port {port.name!r} references unknown type "
                             f"{port.type!r}"
                         )
-                    if port.ephemeral and port.access == "write" and type_spec.has_cleanup:
+                    if port.ephemeral and not type_spec.copy_assignable:
+                        raise ValueError(
+                            f"node {node.name!r} ephemeral output {port.name!r} requires "
+                            f"copy-assignable type {port.type!r}"
+                        )
+                    if port.ephemeral and type_spec.has_cleanup:
                         raise ValueError(
                             f"node {node.name!r} write port {port.name!r} cannot be ephemeral "
                             f"because type {port.type!r} has has_cleanup=True"

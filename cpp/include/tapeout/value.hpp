@@ -50,8 +50,7 @@ concept ValidName = !requires { ValueSpec<T>::name; } || requires {
 }  // namespace detail
 
 template <class T>
-concept ValueType = std::is_nothrow_destructible_v<T> &&
-                    detail::BooleanTrait<AlwaysLoadable<T>> &&
+concept ValueType = detail::BooleanTrait<AlwaysLoadable<T>> &&
                     detail::BooleanTrait<PassByValue<T>> &&
                     (!PassByValue<T>::value ||
                      (std::is_trivially_copyable_v<T> && std::is_trivially_copy_constructible_v<T> &&
@@ -61,6 +60,7 @@ concept ValueType = std::is_nothrow_destructible_v<T> &&
     requires std::same_as<decltype(&ValueSpec<T>::invalidate), void (*)(T&) noexcept>;
     { ValueSpec<T>::is_valid(cv) } noexcept -> std::same_as<bool>;
     requires (!std::is_final_v<ValueSpec<T>>);
+    requires std::is_nothrow_destructible_v<T>;
 };
 
 template <ValueType T>

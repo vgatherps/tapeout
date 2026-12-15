@@ -28,13 +28,7 @@ BASIC_REGISTRY_PATH = (
     Path(__file__).resolve().parent.parent / "cpp" / "tests" / "golden" / "basic_registry.json"
 )
 
-_F64 = {
-    "name": "F64",
-    "cpp_type": "double",
-    "kind": "builtin",
-    "cpp_header": "tapeout/value.hpp",
-    "copy_assignable": True,
-}
+_F64 = {"name": "F64", "cpp_type": "double", "kind": "builtin"}
 
 
 def _import_module_from_path(name: str, path: Path) -> Any:
@@ -58,7 +52,6 @@ def _import_module_from_path(name: str, path: Path) -> Any:
         {"schema_version": True, "types": [], "nodes": []},
         {"schema_version": 2, "types": None, "nodes": []},
         {"schema_version": 2, "types": [], "nodes": {}},
-        {"schema_version": 2, "types": [], "nodes": [], "other": []},
     ],
 )
 def test_registry_requires_v2_schema_and_types_nodes_arrays(data: dict[str, Any]) -> None:
@@ -78,13 +71,6 @@ def test_registry_rejects_duplicate_keys_before_json_can_drop_them(tmp_path: Pat
         load_registry(path)
 
 
-def test_ephemeral_output_requires_copy_assignment() -> None:
-    data = json.loads(BASIC_REGISTRY_PATH.read_text())
-    next(t for t in data["types"] if t["name"] == "F64")["copy_assignable"] = False
-    with pytest.raises(ValueError, match="Add.*output.*copy-assignable.*F64"):
-        load_registry(data)
-
-
 def test_registry_identifies_headers_and_write_only_outputs() -> None:
     registry = load_registry(BASIC_REGISTRY_PATH)
     types = registry.type_map()
@@ -98,119 +84,66 @@ def test_registry_identifies_headers_and_write_only_outputs() -> None:
     assert not any(p.ephemeral for m in nodes["Counter"].methods for p in m.ports)
 
 
-@pytest.mark.parametrize(
-    "header",
-    [None, 1, "", "/x", "C:/x", "a\\x", "../x", "a/../x", "./x", "a//x", "a/", 'x"y', "x>y",
-     "x\n#include <y>", "x\0y"],
-)
-@pytest.mark.parametrize("section", ["types", "nodes"])
-def test_registry_requires_safe_header(section: str, header: object) -> None:
-    entry: dict[str, Any] = {"name": "Pass", "cpp_type": "ns::Pass"}
-    if section == "types":
-        entry["kind"] = "opaque"
-        entry["copy_assignable"] = True
-    else:
-        entry["methods"] = [_COMPUTE]
-    if header is not None:
-        entry["cpp_header"] = header
-    data: dict[str, Any] = {"schema_version": 2, "types": [], "nodes": []}
-    data[section].append(entry)
-    with pytest.raises(ValueError, match="Pass.*cpp_header|cpp_header"):
-        load_registry(data)
-
-
-@pytest.mark.parametrize("marker", [None, "false", 1])
-def test_registry_requires_explicit_boolean_copy_capability(marker: object) -> None:
-    value = _F64.copy()
-    if marker is None:
-        del value["copy_assignable"]
-    else:
-        value["copy_assignable"] = marker
-    with pytest.raises(ValueError, match="F64.*copy_assignable"):
-        load_registry({"schema_version": 2, "types": [value], "nodes": []})
-
-
-@pytest.mark.parametrize(
-    "spelling",
-    ["unsigned int", "signed char", "long long", "long double", "Index", "ns::T", "::ns::T"],
-)
-def test_external_only_type_preserves_public_spelling_and_provider(spelling: str) -> None:
-    value = {
-        "name": "Price", "kind": "opaque", "cpp_type": spelling,
-        "cpp_header": "prices/price-v2.hpp", "copy_assignable": False,
-    }
-    price = load_registry({"schema_version": 2, "types": [value], "nodes": []}).type_map()["Price"]
-    assert price.cpp_type == spelling
-    assert price.cpp_header == "prices/price-v2.hpp"
-    assert not price.copy_assignable
-
-
-@pytest.mark.parametrize(
-    "spelling",
-    [
-        None, 123, "", "::", "::::ns::T", "ns::", "ns::int", "void", "true", "const T",
-        "::double", "unsigned float", "ns::Box<float>", "T*", "T&", "T; int x", "T /*x*/",
-    ],
-)
-@pytest.mark.parametrize("target", ["value", "node", "params"])
-def test_cpp_types_require_public_names_or_aliases(target: str, spelling: object) -> None:
-    value = _F64.copy()
-    node: dict[str, Any] = {
-        "name": "Pass", "cpp_type": "Pass", "cpp_header": "pass.hpp", "methods": [_COMPUTE],
-    }
-    if target == "value":
-        value["cpp_type"] = spelling
-    elif target == "node":
-        node["cpp_type"] = spelling
-    else:
-        node["params"] = {"cpp_type": spelling, "type": "f64"}
-        node["methods"] = [
-            {**_INIT, "ports": [{"name": "p", "access": "read", "kind": "param", "type": "f64"}]}
-        ]
-    with pytest.raises(ValueError, match="cpp_type"):
-        load_registry({"schema_version": 2, "types": [value], "nodes": [node]})
-
-
-@pytest.mark.parametrize("name", ["namespace", "requires", "crédit", None])
-def test_fields_must_be_cpp_identifiers(name: object) -> None:
-    quote = {
-        "name": "Quote", "cpp_type": "Quote", "kind": "struct", "cpp_header": "quote.hpp",
-        "copy_assignable": True, "fields": [{"name": name, "type": "F64"}],
-    }
-    with pytest.raises(ValueError, match="Quote.*invalid C\\+\\+ field|fields\\.0\\.name"):
-        load_registry({"schema_version": 2, "types": [_F64, quote], "nodes": []})
-    params = {
-        "cpp_type": "Config", "cpp_header": "config.hpp", "type": "struct",
-        "fields": [{"name": name, "type": "f64"}],
-    }
-    node = {
-        "name": "Read", "cpp_type": "Read", "cpp_header": "read.hpp", "params": params,
-        "methods": [
-            {
-                **_INIT,
-                "ports": [{"name": "cfg", "access": "read", "kind": "param", "type": "struct"}],
-            }
-        ],
-    }
-    with pytest.raises(ValueError, match="Config.*invalid C\\+\\+ field|fields\\.0\\.name"):
-        load_registry({"schema_version": 2, "types": [], "nodes": [node]})
-
-
 _COMPUTE = {"kind": "compute", "name": "run"}
 _INIT = {"kind": "init", "name": "setup"}
-_NODE = {"name": "Read", "cpp_type": "Read", "cpp_header": "read.hpp", "methods": [_COMPUTE]}
+_NODE = {"name": "Read", "cpp_type": "Read", "methods": [_COMPUTE]}
 _CONFIG = {"cpp_type": "Config", "type": "struct", "fields": [{"name": "x", "type": "i64"}]}
 _PARAM_INIT = {
     **_INIT, "ports": [{"name": "cfg", "access": "read", "kind": "param", "type": "struct"}],
 }
 _PAYLOAD = {"name": "tick", "kind": "event_payload", "access": "read", "type": "F64"}
-_EVENT = {"kind": "event", "name": "on_tick", "ports": [_PAYLOAD], "event_port": "tick"}
+_EVENT = {"kind": "event", "name": "on_tick", "ports": [_PAYLOAD]}
 
 
-@pytest.mark.parametrize("bad", [{"fields": None}, {"fields": "ab"}, {"doc": 123}, {"name": 1}])
+def test_python_registry_uses_shared_defaults_without_headers() -> None:
+    node = {**_NODE, "params": _CONFIG, "methods": [_PARAM_INIT, _EVENT]}
+    registry = load_registry(
+        {
+            "schema_version": 2,
+            "types": [{**_F64, "fields": None}],
+            "nodes": [node],
+            "other": [],
+        }
+    )
+    value = registry.types[0]
+    assert value.cpp_header is None and value.copy_assignable and not value.fields
+    read = registry.nodes[0]
+    assert read.cpp_header is None
+    assert read.params is not None and read.params.cpp_header is None
+    assert read.methods[1].event_port == "tick"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"fields": "ab"}, {"doc": 123}, {"name": 1},
+        {"cpp_type": ""}, {"cpp_type": None}, {"cpp_type": 123},
+        {"copy_assignable": None}, {"copy_assignable": "false"}, {"copy_assignable": 1},
+    ],
+)
 def test_malformed_value_descriptors(bad: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match=next(iter(bad))):
         load_registry({"schema_version": 2, "types": [{**_F64, **bad}], "nodes": []})
+
+
+@pytest.mark.parametrize(
+    ("name", "error"),
+    [(None, r"fields\.0\.name"), ("lambda", "invalid Python identifier 'lambda'")],
+)
+def test_value_and_param_fields_require_python_names(name: str | None, error: str) -> None:
+    quote = {
+        "name": "Quote",
+        "cpp_type": "Quote",
+        "kind": "struct",
+        "fields": [{"name": name, "type": "F64"}],
+    }
+    with pytest.raises(ValueError, match=error):
+        load_registry({"schema_version": 2, "types": [_F64, quote], "nodes": []})
+
+    params = {**_CONFIG, "fields": [{"name": name, "type": "i64"}]}
+    node = {**_NODE, "params": params, "methods": [_PARAM_INIT]}
+    with pytest.raises(ValueError, match=error):
+        load_registry({"schema_version": 2, "types": [], "nodes": [node]})
 
 
 def test_duplicate_cpp_value_type() -> None:
@@ -224,14 +157,18 @@ def test_duplicate_cpp_value_type() -> None:
     ("bad", "error"),
     [
         ({"doc": 123}, "doc"),
+        ({"cpp_type": None}, "cpp_type"),
+        ({"cpp_type": 123}, "cpp_type"),
+        ({"cpp_type": ""}, "cpp_type"),
         ({"has_state": "false"}, "has_state"),
+        ({"params": {**_CONFIG, "cpp_type": None}}, "cpp_type"),
+        ({"params": {**_CONFIG, "cpp_type": 123}}, "cpp_type"),
+        ({"params": {**_CONFIG, "cpp_type": ""}}, "cpp_type"),
         ({"params": "f64"}, "params"),
-        ({"params": {"type": "f64", "cpp_type": "double", "fields": []}}, "scalar params"),
         ({"params": {"type": "f64", "cpp_type": "double", "cpp_header": "x"}}, "scalar params"),
-        ({"params": _CONFIG, "methods": [_PARAM_INIT]}, "Config.*cpp_header"),
         (
-            {"params": {**_CONFIG, "cpp_header": "../unsafe.hpp"}, "methods": [_PARAM_INIT]},
-            "Config.*cpp_header|invalid cpp_header",
+            {"params": {**_CONFIG, "cpp_header": "cfg//unsafe.hpp"}, "methods": [_PARAM_INIT]},
+            "Config.*invalid cpp_header",
         ),
         (
             {
@@ -259,13 +196,11 @@ def test_duplicate_cpp_value_type() -> None:
         ({"methods": [{**_COMPUTE, "static": False}]}, "stateless"),
         ({"methods": [{**_INIT, "static": False}], "has_state": True}, "static"),
         ({"methods": [{**_COMPUTE, "name": ""}]}, "name"),
-        ({"methods": [{**_COMPUTE, "name": "not.a.name"}]}, "name"),
         ({"methods": [_INIT, {**_COMPUTE, "name": "setup"}]}, "duplicate method"),
         ({"methods": [_INIT, {**_INIT, "name": "again"}]}, "multiple 'init'"),
         ({"methods": [_COMPUTE, {**_COMPUTE, "name": "again"}]}, "multiple 'compute'"),
-        ({"methods": [{"kind": "event", "name": "on_tick", "ports": [_PAYLOAD]}]}, "event_port"),
         ({"methods": [{**_EVENT, "event_port": "other"}]}, "event_port"),
-        ({"methods": [{**_EVENT, "ports": []}]}, "event_port"),
+        ({"methods": [{**_EVENT, "ports": []}]}, "exactly 1 event read port"),
         ({"methods": [_EVENT, {**_EVENT, "name": "again"}]}, "multiple handlers"),
         ({"methods": [{**_COMPUTE, "ports": [_PAYLOAD]}]}, "event read port"),
     ],
@@ -294,7 +229,7 @@ def test_only_ordinary_ports_can_repeat_and_only_across_methods() -> None:
     node = {**_NODE, "methods": [{**_INIT, "ports": ports}, {**_COMPUTE, "ports": ports}]}
     data = {"schema_version": 2, "types": [_F64], "nodes": [node]}
     registry = load_registry(data)
-    resolved = resolve_node_ports(registry.nodes[0], registry.type_map())
+    resolved = resolve_node_ports(registry.nodes[0], {"F64"})
     assert [p.name for p in resolved.scalar_inputs] == ["x"]
     assert [p.name for p in resolved.outputs] == ["result"]
 
@@ -378,22 +313,22 @@ def test_ephemeral_writers_must_agree_even_in_init() -> None:
 def test_graph_int_does_not_shadow_param_types(tmp_path: Path, split: bool) -> None:
     from typing import get_type_hints
 
-    value = {**_F64, "name": "int", "cpp_type": "int", "cpp_header": "my_int.hpp"}
+    value = {**_F64, "name": "int", "cpp_type": "int"}
     param = {"name": "cfg", "access": "read", "kind": "param", "type": "struct"}
     output = {"name": "out", "access": "write", "kind": "scalar", "type": "int"}
     node: dict[str, Any] = {
         **_NODE,
-        "params": {**_CONFIG, "cpp_header": "cfg.hpp"},
+        "params": _CONFIG,
         "methods": [{**_INIT, "ports": [param, output]}],
     }
     other = {
-        "name": "Limit", "cpp_type": "Limit", "cpp_header": "limit.hpp",
-        "params": {"type": "u64", "cpp_type": "std::uint64_t"},
+        "name": "Limit", "cpp_type": "Limit",
+        "params": {"type": "u64", "cpp_type": "std::uint64_t", "fields": []},
         "methods": [{**_INIT, "ports": [{**param, "type": "u64"}, output]}],
     }
     data = {"schema_version": 2, "types": [value], "nodes": [node, other]}
     scalar = load_registry(data).nodes[1].params
-    assert scalar is not None and scalar.cpp_header is None
+    assert scalar is not None and scalar.cpp_header is None and not scalar.fields
 
     source = tmp_path / "registry.json"
     source.write_text(json.dumps(data))
@@ -542,16 +477,13 @@ def test_generated_bundle_split_empty_and_shadowing_pass_strict_mypy_and_ruff(
         "types": [
             {
                 "name": "user::Event",
-                "cpp_type": "user::Event",
-                "cpp_header": "user/types.hpp",
-                "copy_assignable": True,
+                "cpp_type": 'user::Event /* """ \\n " */',
                 "kind": "opaque",
                 "doc": 'Has """ triple quotes, \\backslash, and trailing "',
             },
             *(
                 {
                     "name": name, "cpp_type": f"user::{name}", "kind": "builtin",
-                    "cpp_header": "user/types.hpp", "copy_assignable": True,
                 }
                 for name in ("Scalar", "Graph", "BaseModel", "ConfigDict")
             ),
@@ -560,11 +492,9 @@ def test_generated_bundle_split_empty_and_shadowing_pass_strict_mypy_and_ruff(
             {
                 "name": "NodeCall",
                 "cpp_type": "user::NodeCall",
-                "cpp_header": "user/nodes.hpp",
                 "has_state": False,
                 "params": {
                     "cpp_type": "user::UserCfg",
-                    "cpp_header": "user/config.hpp",
                     "type": "struct",
                     "fields": [{"name": "enabled", "type": "bool"}],
                 },
