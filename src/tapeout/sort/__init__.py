@@ -8,8 +8,17 @@ from tapeout.sort.engine import (
     validate_graph,
 )
 from tapeout.sort.guards import EventChains, PlanGuards
+from tapeout.sort.live_tracker import LiveVariableTracker
 from tapeout.sort.reachability import ReachabilityIndex, forward_closure, restrict_to
-from tapeout.sort.scheduler import FifoScheduler, Scheduler, SortView
+from tapeout.sort.scheduler import (
+    FifoScheduler,
+    Scheduler,
+    SchedulerFactory,
+    SortView,
+    WavefrontConfig,
+    WavefrontPolicy,
+    WavefrontScheduler,
+)
 from tapeout.sort.types import (
     CutContinuation,
     EdgeId,
@@ -43,6 +52,7 @@ __all__ = [
     "ExecutionItem",
     "ExecutionPlan",
     "FifoScheduler",
+    "LiveVariableTracker",
     "NodeId",
     "NodeItem",
     "NodeType",
@@ -51,8 +61,12 @@ __all__ = [
     "PlainNode",
     "ReachabilityIndex",
     "Scheduler",
+    "SchedulerFactory",
     "SortError",
     "SortView",
+    "WavefrontConfig",
+    "WavefrontPolicy",
+    "WavefrontScheduler",
     "forward_closure",
     "nodes_in_execution_order",
     "restrict_to",
