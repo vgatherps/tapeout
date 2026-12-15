@@ -44,7 +44,7 @@ def _check_type(name: str, context: str, *, allow_builtin: bool = False) -> None
     if allow_builtin and is_builtin_cpp_type(name):
         return
     if not all(_identifier(part) for part in name.removeprefix("::").split("::")):
-        raise ValueError(f"{context}: invalid cpp_type {name!r}; provide a public C++ name or alias")
+        raise ValueError(f"{context}: invalid cpp_type {name!r}; use a public C++ name or alias")
 
 
 def field_name(name: str, context: str) -> str:
