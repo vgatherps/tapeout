@@ -11,6 +11,7 @@ dependencies = [
     "numpy>=2.0.0",
     "pydantic>=2.9.0",
     "typing-extensions>=4.12.0",
+    "sortedcontainers (>=2.4.0,<3.0.0)",
 ]
 
 [tool.poetry]
@@ -20,6 +21,7 @@ packages = [{ include = "tapeout", from = "src" }]
 pytest = ">=8.3.0"
 mypy = ">=1.13.0"
 ruff = ">=0.8.0"
+sortedcontainers-stubs = "^2.4.3"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
