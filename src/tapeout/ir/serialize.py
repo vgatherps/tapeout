@@ -26,7 +26,7 @@ from tapeout.ir.nodes import (
     TensorSpec,
     TensorTranspose,
 )
-from tapeout.ir.refs import EventRef, ExternalRef, Link, OutputRef
+from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link
 
 
 def _encode_wire_value(value: Any) -> Any:
@@ -74,7 +74,7 @@ def encode_wire_json(value: Any) -> str:
     )
 
 
-def _ser_endpoint(ref: OutputRef | ExternalRef) -> dict[str, Any]:
+def _ser_endpoint(ref: Endpoint) -> dict[str, Any]:
     if isinstance(ref, ExternalRef):
         return {"ext": ref.name}
     return {"node": int(ref.node_id), "port": ref.port}

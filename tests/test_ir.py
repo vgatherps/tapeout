@@ -187,3 +187,18 @@ def test_trigger_group_outputs_and_strict_json() -> None:
     assert json.loads(encode_wire_json({"w": np.array([[1.0, 2.0]])})) == {
         "w": {"shape": [1, 2], "data": [1.0, 2.0]}
     }
+
+
+def test_endpoint_alias_and_data_of() -> None:
+    import tapeout
+    from tapeout.ir import Endpoint, data_of
+
+    ext: Endpoint = ExternalRef("tick")
+    out: Endpoint = OutputRef(0, "val")
+    ev = EventRef(trigger=ext, data=out)
+
+    assert tapeout.Endpoint is Endpoint
+    assert data_of(ext) == ext
+    assert data_of(out) == out
+    assert data_of(ev) == out
+
