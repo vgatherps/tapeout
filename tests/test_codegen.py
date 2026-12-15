@@ -163,7 +163,7 @@ def test_generated_bundle_split_empty_and_shadowing_pass_strict_mypy_and_ruff(
     empty_bundle.write_text(generate_bundle(empty_reg), encoding="utf-8")
 
     # 4. Adversarial registry: user types named Event/Scalar/Graph/BaseModel/ConfigDict,
-    #    node named NodeCall, 0-field param struct, input port named `params` & `output_scalar`,
+    #    node named NodeCall, param struct, input port named `params` & `output_scalar`,
     #    and nasty docstrings with triple quotes & backslashes!
     shadow_reg = {
         "schema_version": 2,
@@ -184,7 +184,11 @@ def test_generated_bundle_split_empty_and_shadowing_pass_strict_mypy_and_ruff(
                 "name": "NodeCall",
                 "cpp_type": "user::NodeCall",
                 "has_state": False,
-                "params": {"cpp_type": "user::EmptyCfg", "type": "struct", "fields": []},
+                "params": {
+                    "cpp_type": "user::EmptyCfg",
+                    "type": "struct",
+                    "fields": [{"name": "v", "type": "f64"}],
+                },
                 "methods": [
                     {
                         "kind": "init",
@@ -291,7 +295,7 @@ def build() -> Graph:
 
         ue = g.add_external("ue", UserEvent)
         ub = g.add_external("ub", UserBaseModel)
-        us = UserNode(output_scalar=ue, params=ub, cfg=EmptyCfg())
+        us = UserNode(output_scalar=ue, params=ub, cfg=EmptyCfg(v=1.0))
         assert_type(us, UserScalar[Value])
     return g
 """,
@@ -452,6 +456,7 @@ def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> N
         load_registry({"schema_version": 1, "types": [], "nodes": []})
 
     # Template specialization node name rejected with clear message
+    dummy_compute = [{"kind": "compute", "name": "compute", "static": True, "ports": []}]
     with pytest.raises(ValueError, match="template specialization"):
         load_registry(
             {
@@ -462,7 +467,7 @@ def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> N
                         "name": "EMA<double>",
                         "cpp_type": "ns::EMA<double>",
                         "has_state": True,
-                        "methods": [],
+                        "methods": dummy_compute,
                     }
                 ],
             }
@@ -532,7 +537,7 @@ def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> N
                         "name": "AlertOutputs",
                         "cpp_type": "AlertOutputs",
                         "has_state": False,
-                        "methods": [],
+                        "methods": dummy_compute,
                     },
                 ],
             }
@@ -549,7 +554,11 @@ def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> N
                         "name": "First",
                         "cpp_type": "First",
                         "has_state": False,
-                        "params": {"cpp_type": "ns::Foo", "type": "struct", "fields": []},
+                        "params": {
+                            "cpp_type": "ns::Foo",
+                            "type": "struct",
+                            "fields": [{"name": "v", "type": "f64"}],
+                        },
                         "methods": [
                             {
                                 "kind": "init",
@@ -558,7 +567,12 @@ def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> N
                             }
                         ],
                     },
-                    {"name": "Foo", "cpp_type": "ns::FooNode", "has_state": False, "methods": []},
+                    {
+                        "name": "Foo",
+                        "cpp_type": "ns::FooNode",
+                        "has_state": False,
+                        "methods": dummy_compute,
+                    },
                 ],
             }
         )
@@ -603,7 +617,7 @@ def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> N
                         "cpp_type": "MissingParamPort",
                         "has_state": False,
                         "params": {"cpp_type": "double", "type": "f64"},
-                        "methods": [],
+                        "methods": dummy_compute,
                     }
                 ],
             }

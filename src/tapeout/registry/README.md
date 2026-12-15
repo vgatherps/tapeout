@@ -1,0 +1,46 @@
+# `tapeout.registry` — Shared v2 Registry Schema
+
+`tapeout.registry` is the single neutral owner of the Tapeout `node_registry.json` v2 wire
+schema and structural validation rules.
+
+## Why a Neutral Owner
+
+A node author registers C++20 nodes once and dumps a single `node_registry.json` v2 payload
+(governed by `cpp/include/tapeout/node_rules.hpp`). Two distinct Python consumers read that
+same payload:
+
+```
+                  C++20 dump (node_registry.json v2)
+                                  │
+                                  ▼
+               tapeout.registry.load_registry_schema()
+            (strict RFC-8259 JSON + C++ structural rules)
+                      │                       │
+                      ▼                       ▼
+         tapeout.codegen.registry    tapeout.prep.registry
+         (Python symbol/keyword/     (immutable planner lookup
+          codegen-subset checks)      indexes & port tables)
+```
+
+Keeping wire declarations and C++ structural invariants here guarantees that `codegen` and
+`prep` never diverge on what constitutes a valid registry:
+
+- **Wire format & strict JSON** (`_json.py`): RFC-8259 parsing rejecting duplicate keys,
+  raw `NaN`/`Infinity`, overflowing numeric literals, non-object roots, and `RecursionError`.
+- **Canonical data model & structural rules** (`schema.py`):
+  - `schema_version == 2` and deterministic SHA-256 `fingerprint`.
+  - Unique value type `name` and unique value type `cpp_type`, non-empty struct value types,
+    known field types, and acyclic struct type graphs.
+  - Scalar and flat-struct `params` (no defaults, non-empty param structs matching
+    `node_rules.hpp:192`, scalar-only fields, typed `ParamBounds` with overflow-checked
+    finite floats, and cross-node structural agreement per qualified `cpp_type`).
+  - Node & method invariants: non-empty `methods`, `init` static with at most one `param`
+    port and no event ports, stateless nodes (`has_state=False`) static-only, `params`
+    consistent with the `init` param port, `event` methods referencing a matching read event
+    port, no read/write port overlap, cross-method port consistency, no `ephemeral` +
+    `has_cleanup` conflict, and tensor rank-1/2 (`ndim in (1, 2)`) with positive `dims`.
+- **Python bindings** (`tapeout.codegen.registry`): delegates loading to
+  `load_registry_schema` and layers only Python identifier, keyword, reserved-member,
+  template-name, and `<Node>Outputs` collision checks.
+- **Planner indexes** (`tapeout.prep.registry`): builds precomputed read/write/method/field
+  lookup tables directly over `RegistrySpec`.
