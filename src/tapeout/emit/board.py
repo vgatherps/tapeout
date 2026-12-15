@@ -201,4 +201,12 @@ def emit_board(
     for i, batch in enumerate(batched(_chunks(render), chunks_per_tu)):
         files[f"chunks_{i:02}.cpp"] = _chunk_file(render, namespace, batch)
     files.update(abi_files(render, name, namespace, shared))
+    mode = "SHARED" if shared else "STATIC"
+    files["board.cmake"] = "\n".join([
+        f"set(_tapeout_board_type {mode})",
+        "set(_tapeout_board_sources",
+        *(f"    {path}" for path in files if path.endswith(".cpp")),
+        ")",
+        "",
+    ])
     return files
