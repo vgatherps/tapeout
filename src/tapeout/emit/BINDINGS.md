@@ -1,0 +1,15 @@
+# Binding a board
+
+Pass [`check_board`](bindings.py) a registry and a `BoardSpec` with typed IDs and [validated plans](../sort/validation.py). The sorter owns schedule structure and order. Binding checks how the scheduled calls and events relate to actual methods and storage.
+
+`instances` lists graph IDs in construction order. For `{9: ..., 2: ...}`, `init_copies[1]` runs after instance 9 and before instance 2. Copies at the same boundary run in tuple order. An initializer can read an earlier initializer's output, directly or through copies. Copying a compute-only output doesn't make it ready. An element with no producer retains `Value<T>::invalid()`.
+
+`in_place={point: Ref(points, 1)}` makes output `point` write element 1 of the owned buffer `points`. Each element has at most one writer, either an output or a `Copy`. Writers must target whole elements. Reads, exports and copy sources can select fields: `Ref(point, fields=("x",))` resolves to `Ref(points, 1, ("x",))`. A copy of multiple elements must index both operands explicitly.
+
+`calls` maps schedule IDs to `Method`, `Copy` or an explicit synthetic `None`. After construction, `propagation` runs every compute and copy in order, ignoring guards and skipping handlers. Runtime `entries` contain reachable calls. Each entry clears the externals it tests, and the first clears all externals. `events` binds triggers independently of the payloads handlers read.
+
+A real producer must write the flag its frame tests. A synthetic join can stand in for a producer only if the plan schedules a writer before that frame. Native calls support scalar and event ports, not tensors, aggregate ports or cleanup methods.
+
+A runtime constant uses an ordinary parameterized initializer. A `StructuralConstant("F32", 0.5)` or `StructuralConstant("F64", 0.5)` has one immutable `output` and no parameter or scheduled method. `dead_params` records eliminated parameter owners. `unique_names` maps aliases to original IDs.
+
+`BoundBoard` exposes read-only mappings. Its `access` and `candidates` feed the [storage planner](storage.py). See the [binding tests](../../../tests/emit/test_bindings.py) for sparse IDs, linked events, strided copies and construction dependencies.
