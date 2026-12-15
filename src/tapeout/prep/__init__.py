@@ -1,6 +1,22 @@
-"""Graph preparation frontend: registry indexing and graph snapshotting."""
+"""Graph preparation frontend: registry, snapshot, validation, DCE, and CallGraph lowering."""
 
-from tapeout.prep.errors import GraphLoadError, GraphPrepError, RegistryError
+from tapeout.prep._ir_walk import iter_link_endpoints, iter_node_links
+from tapeout.prep.access_table import (
+    RUNTIME_CALL_KINDS,
+    AccessTable,
+    CallId,
+    CallKind,
+    MethodAccess,
+)
+from tapeout.prep.call_graph import PreparedGraph, build_access_table_and_call_graph
+from tapeout.prep.dce import CompactedGraph, eliminate_dead_nodes
+from tapeout.prep.errors import (
+    GraphLoadError,
+    GraphPrepError,
+    GraphValidationError,
+    RegistryError,
+)
+from tapeout.prep.pipeline import prepare_graph
 from tapeout.prep.registry import (
     SUPPORTED_SCHEMA_VERSION,
     MethodKind,
@@ -30,14 +46,32 @@ from tapeout.prep.snapshot import (
     load_graph_json,
     snapshot_from_graph,
 )
+from tapeout.prep.validator import (
+    MAX_TENSOR_ELEMENTS,
+    PTRDIFF_MAX,
+    FieldResolution,
+    ValidatedGraph,
+    ValueTypeInfo,
+    validate_graph,
+)
 
 __all__ = [
+    "MAX_TENSOR_ELEMENTS",
+    "PTRDIFF_MAX",
+    "RUNTIME_CALL_KINDS",
     "SUPPORTED_GRAPH_SCHEMA_VERSION",
     "SUPPORTED_SCHEMA_VERSION",
+    "AccessTable",
+    "CallId",
+    "CallKind",
+    "CompactedGraph",
     "DecodedParamStruct",
+    "FieldResolution",
     "GraphLoadError",
     "GraphPrepError",
     "GraphSnapshot",
+    "GraphValidationError",
+    "MethodAccess",
     "MethodKind",
     "MethodSpec",
     "NodeDef",
@@ -49,15 +83,24 @@ __all__ = [
     "PortAccess",
     "PortKind",
     "PortSpec",
+    "PreparedGraph",
     "RegistryError",
     "RegistrySpec",
     "TypeDef",
     "TypeFieldSpec",
     "TypeKind",
     "TypeSpec",
+    "ValidatedGraph",
+    "ValueTypeInfo",
+    "build_access_table_and_call_graph",
+    "eliminate_dead_nodes",
     "index_registry",
+    "iter_link_endpoints",
+    "iter_node_links",
     "load_graph_dict",
     "load_graph_json",
     "load_registry",
+    "prepare_graph",
     "snapshot_from_graph",
+    "validate_graph",
 ]
