@@ -1,6 +1,13 @@
-"""Graph preparation frontend: registry indexing and graph snapshotting."""
+"""Graph preparation frontend: registry, snapshot, pre-DCE validation, and DCE."""
 
-from tapeout.prep.errors import GraphLoadError, GraphPrepError, RegistryError
+from tapeout.prep._ir_walk import iter_link_endpoints, iter_node_links
+from tapeout.prep.dce import CompactedGraph, eliminate_dead_nodes
+from tapeout.prep.errors import (
+    GraphLoadError,
+    GraphPrepError,
+    GraphValidationError,
+    RegistryError,
+)
 from tapeout.prep.registry import (
     SUPPORTED_SCHEMA_VERSION,
     MethodKind,
@@ -30,13 +37,26 @@ from tapeout.prep.snapshot import (
     load_graph_json,
     snapshot_from_graph,
 )
+from tapeout.prep.validator import (
+    MAX_TENSOR_ELEMENTS,
+    PTRDIFF_MAX,
+    FieldResolution,
+    ValidatedGraph,
+    ValueTypeInfo,
+    validate_graph,
+)
 
 __all__ = [
+    "MAX_TENSOR_ELEMENTS",
+    "PTRDIFF_MAX",
     "SUPPORTED_GRAPH_SCHEMA_VERSION",
     "SUPPORTED_SCHEMA_VERSION",
+    "CompactedGraph",
     "DecodedParamStruct",
+    "FieldResolution",
     "GraphLoadError",
     "GraphPrepError",
+    "GraphValidationError",
     "GraphSnapshot",
     "MethodKind",
     "MethodSpec",
@@ -55,9 +75,15 @@ __all__ = [
     "TypeFieldSpec",
     "TypeKind",
     "TypeSpec",
+    "ValidatedGraph",
+    "ValueTypeInfo",
+    "eliminate_dead_nodes",
     "index_registry",
+    "iter_link_endpoints",
+    "iter_node_links",
     "load_graph_dict",
     "load_graph_json",
     "load_registry",
     "snapshot_from_graph",
+    "validate_graph",
 ]
