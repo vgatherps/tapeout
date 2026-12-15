@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -29,7 +28,6 @@ from tapeout.prep import (
     FieldResolution,
     GraphSnapshot,
     GraphValidationError,
-    ParamBounds,
     ValueTypeInfo,
     eliminate_dead_nodes,
     load_graph_json,
@@ -37,7 +35,6 @@ from tapeout.prep import (
     snapshot_from_graph,
     validate_graph,
 )
-from tapeout.registry import F32_MAX
 from tests.prep.builders import (
     BASIC_REGISTRY_PATH,
     import_generated_basic_module,
@@ -233,56 +230,15 @@ def test_cleanup_tensor_write_storage_validated_without_exposing_as_readable_or_
         validate_graph(snapshot_from_graph(g3_bad_ev), ok_cleanup_reg)
 
 
-@pytest.mark.parametrize(
-    ("param_type", "bounds", "bad_value", "match"),
-    [
-        ("f64", None, True, "expects f64"),
-        ("f64", None, 10**400, "overflows f64"),
-        ("f32", None, 1e100, "overflows f32"),
-        ("f32", None, -1e100, "overflows f32"),
-        ("i64", None, True, "expects i64"),
-        ("i64", None, 1 << 63, "out of i64 range"),
-        ("u64", None, -1, "out of u64 range"),
-        ("bool", None, 1, "expects bool"),
-        ("string", ParamBounds(non_empty=True), "", "non_empty=True"),
-        ("f64", ParamBounds(min_inc=0.0), -0.1, "min_inc"),
-        ("f64", ParamBounds(min_inc=0.0), "NaN", "min_inc"),
-        ("f64", ParamBounds(min_exc=0.0), 0.0, "min_exc"),
-        ("f64", ParamBounds(max_inc=10.0), 10.1, "max_inc"),
-        ("f64", ParamBounds(max_exc=10.0), 10.0, "max_exc"),
-        ("i64", ParamBounds(allowed_values=(1, 2)), 3, "allowed_values"),
-        ("string", ParamBounds(allowed_values=("fast", "safe")), "other", "allowed_values"),
-    ],
-)
-def test_scalar_param_validation_rejects_bad_values_and_bounds(
-    param_type: str,
-    bounds: ParamBounds | None,
-    bad_value: Any,
-    match: str,
-) -> None:
+def test_params_are_opaque_json_descriptors_checked_only_for_presence() -> None:
     reg = make_registry(
         node_def(
-            "ParamNode",
-            method("init", "init", port("p", "read", "param", param_type)),
-            params=scalar_params(param_type, bounds=bounds),
-        )
-    )
-    g = Graph()
-    nid = g.add_node(NodeCall(definition="ParamNode", params=bad_value))
-    with pytest.raises(GraphValidationError, match=match) as exc_info:
-        validate_graph(snapshot_from_graph(g), reg)
-    assert exc_info.value.node_id == nid
-
-
-def test_f32_boundary_and_struct_param_validation_including_missing_and_unexpected() -> None:
-    reg = make_registry(
-        node_def(
-            "F32Node",
+            "ScalarParamNode",
             method("init", "init", port("p", "read", "param", "f32")),
             params=scalar_params("f32"),
         ),
         node_def(
-            "StructNode",
+            "StructParamNode",
             method("init", "init", port("cfg", "read", "param", "struct")),
             params=struct_params("app::Cfg", ("scale", "f32"), ("label", "string")),
         ),
@@ -292,33 +248,32 @@ def test_f32_boundary_and_struct_param_validation_including_missing_and_unexpect
         ),
     )
 
-    for ok_val in (F32_MAX, -F32_MAX, "Infinity", "-Infinity", "NaN", float("inf")):
+    # Open JSON / opaque param payloads pass through prep untouched for C++ runtime JSON decoding.
+    for payload in (
+        1.5,
+        "Infinity",
+        DecodedParamStruct((("scale", 2.0), ("extra_nested", (("k", (1, 2, 3)),)))),
+    ):
         g = Graph()
-        g.add_node(NodeCall(definition="F32Node", params=ok_val))
-        validate_graph(snapshot_from_graph(g), reg)
+        g.add_node(NodeCall(definition="StructParamNode", params=payload))
+        validated = validate_graph(snapshot_from_graph(g), reg)
+        node = validated.snapshot.nodes[0]
+        assert isinstance(node, NodeCall)
+        assert node.params == payload
 
     # Missing params diagnostic uses "requires params"
     g_missing = Graph()
-    g_missing.add_node(NodeCall(definition="F32Node"))
-    with pytest.raises(GraphValidationError, match="requires params"):
+    nid_missing = g_missing.add_node(NodeCall(definition="ScalarParamNode"))
+    with pytest.raises(GraphValidationError, match="requires params") as exc_missing:
         validate_graph(snapshot_from_graph(g_missing), reg)
+    assert exc_missing.value.node_id == nid_missing
 
     # Unexpected params diagnostic uses "does not accept params"
     g_extra = Graph()
-    g_extra.add_node(NodeCall(definition="NoParam", params=1.0))
-    with pytest.raises(GraphValidationError, match="does not accept params"):
+    nid_extra = g_extra.add_node(NodeCall(definition="NoParam", params=1.0))
+    with pytest.raises(GraphValidationError, match="does not accept params") as exc_extra:
         validate_graph(snapshot_from_graph(g_extra), reg)
-
-    # Struct param nested f32 overflow + missing field + extra field
-    for bad_struct, match in (
-        (DecodedParamStruct((("scale", 1e100), ("label", "ok"))), "overflows f32"),
-        (DecodedParamStruct((("scale", 1.0),)), "missing required struct field 'label'"),
-        (DecodedParamStruct((("scale", 1.0), ("label", "ok"), ("bogus", 1))), "unexpected"),
-    ):
-        gs = Graph()
-        gs.add_node(NodeCall(definition="StructNode", params=bad_struct))
-        with pytest.raises(GraphValidationError, match=match):
-            validate_graph(snapshot_from_graph(gs), reg)
+    assert exc_extra.value.node_id == nid_extra
 
 
 def test_ptrdiff_max_struct_sizing_dag_and_deep_chain() -> None:

@@ -30,7 +30,6 @@ from tapeout.prep._ir_walk import (
     readable_output_methods,
     runtime_event_methods,
 )
-from tapeout.prep._params import validate_node_params
 from tapeout.prep.errors import GraphValidationError
 from tapeout.prep.registry import MethodSpec, NodeDef, NodeRegistry, PortSpec
 from tapeout.prep.snapshot import GraphSnapshot
@@ -825,7 +824,14 @@ class _GraphValidator:
                 f"(v2 NodeRegistry does not define mapped sibling variants)",
                 node_id=nid,
             )
-        validate_node_params(node.definition, node.params, node_def.params, node_id=nid)
+        if node_def.params is None and node.params is not None:
+            raise GraphValidationError(
+                f"node {node.definition!r} does not accept params", node_id=nid
+            )
+        if node_def.params is not None and node.params is None:
+            raise GraphValidationError(
+                f"node {node.definition!r} requires params", node_id=nid
+            )
 
         # 2. Validate port bucket wiring, required active reads, and input link types/shapes.
         expected_reads = {

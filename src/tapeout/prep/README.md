@@ -40,13 +40,10 @@ The single entry point `prepare_graph(graph, registry)` runs all four stages in 
 - **`_ir_walk.py`**: Single source of truth for 6-bucket `NodeCall` port maps, IR link
   iteration, and canonical active-method selection (`active_methods`,
   `readable_output_methods`, `runtime_event_methods`, `active_read_ports`).
-- **`_params.py`**: Schema-directed validation of live typed (`BaseModel` / scalar) and
-  wire-decoded (`DecodedParamStruct` / scalar) `NodeCall.params` values against `ParamsSpec`
-  and `ParamBounds`.
 - **`validator.py`**: Pre-DCE concrete graph validation (DAG acyclicity, types, concrete
   tensor shapes & `PTRDIFF_MAX` lower-bound byte checks, `EventRef` event-port invariants,
-  storage checks for all emitted writes including `cleanup`, and chained `FieldAccess`
-  flattening).
+  storage checks for all emitted writes including `cleanup`, presence-only `params`
+  checking, and chained `FieldAccess` flattening).
 - **`dce.py`**: Visibility-root dead code elimination over active-method wires and dense
   node-ID compaction (`dataclasses.replace` preserves `params`, `nttp_args`, and
   `map_variant`).
@@ -90,6 +87,9 @@ Consider `VecSum(gather(x, x))`:
 
 ## Live vs. Wire `NodeCall.params` Handling
 
+`prep` treats `NodeCall.params` as an opaque JSON/Python descriptor and only checks
+presence against `node_def.params` (schema/value decoding belongs to Python graph
+construction and runtime C++ `nlohmann::json` loading).
 - **Live snapshots (`snapshot_from_graph`)** preserve typed, hashable `NodeCall.params`.
 - **Wire snapshots (`load_graph_json` / `load_graph_dict`)** decode JSON objects into
   `DecodedParamStruct` and reject explicit top-level `"params": null` with `GraphLoadError`.
