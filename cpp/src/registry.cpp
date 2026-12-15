@@ -22,6 +22,34 @@ std::vector<DescribeFn>& registry_entries() {
     return entries;
 }
 
+void append_error(std::string& error, std::string_view kind, const std::string& name, std::string_view key,
+                  const std::string& value, std::string_view rule) {
+    if (!error.empty()) {
+        error += ' ';
+    }
+    error += kind;
+    error += " '" + name + "': ";
+    error += key;
+    error += " " + Json(value).dump(-1, ' ', true, Json::error_handler_t::replace) + " ";
+    error += rule;
+}
+
+void check_spelling(std::string& error, std::string_view kind, const std::string& name, const std::string& cpp_type,
+                    bool scalar) {
+    if (!detail::is_qualified_name(cpp_type) && !(scalar && detail::is_scalar_spelling(cpp_type))) {
+        append_error(error, kind, name, "cpp_type", cpp_type,
+                     "must name a public C++ type; use an alias for template specializations.");
+    }
+}
+
+void check_header(std::string& error, std::string_view kind, const std::string& name, const std::string& cpp_header) {
+    if (!detail::valid_header(cpp_header)) {
+        append_error(error, kind, name, "cpp_header", cpp_header,
+                     "must be relative to an include root, e.g. \"nodes/basic.hpp\" "
+                     "(no '.' or '..' segments; use [A-Za-z0-9_.+-]).");
+    }
+}
+
 std::string_view method_kind_name(MethodKind kind) {
     switch (kind) {
         case MethodKind::init: return "init";
@@ -42,7 +70,8 @@ std::string_view port_kind_name(PortKind kind) {
 }
 
 Json to_json(const TypeDesc& type) {
-    Json obj{{"name", type.name}, {"cpp_type", type.cpp_type}, {"kind", type.kind}};
+    Json obj{{"name", type.name}, {"cpp_type", type.cpp_type}, {"cpp_header", type.cpp_header},
+             {"copy_assignable", type.copy_assignable}, {"kind", type.kind}};
     if (type.kind == "struct") {
         Json fields = Json::array();
         for (const TypeFieldDesc& field : type.fields) {
@@ -59,12 +88,13 @@ std::string type_label(const TypeDesc& type) {
         label += i == 0 ? ": " : ", ";
         label += type.fields[i].name + " " + type.fields[i].type;
     }
-    return label + ")";
+    return label + ") from " + type.cpp_header + (type.copy_assignable ? "" : " (not copy assignable)");
 }
 
 Json to_json(const ParamsDesc& params) {
     Json obj{{"cpp_type", params.cpp_type}, {"type", params.type}};
     if (params.type == "struct") {
+        obj["cpp_header"] = params.cpp_header;
         Json fields = Json::array();
         for (const ParamFieldDesc& field : params.fields) {
             fields.push_back(Json{{"name", field.name}, {"type", field.type}});
@@ -75,12 +105,16 @@ Json to_json(const ParamsDesc& params) {
 }
 
 Json to_json(const PortDesc& port) {
-    return Json{
+    Json obj{
         {"name", port.name},
         {"access", port.access == PortAccess::read ? "read" : "write"},
         {"kind", port_kind_name(port.kind)},
         {"type", port.type},
     };
+    if (port.ephemeral) {
+        obj["ephemeral"] = true;
+    }
+    return obj;
 }
 
 Json to_json(const MethodDesc& method) {
@@ -104,6 +138,7 @@ Json to_json(const NodeDesc& node) {
     Json obj{
         {"name", node.name},
         {"cpp_type", node.cpp_type},
+        {"cpp_header", node.cpp_header},
         {"has_state", node.has_state},
     };
     if (node.params) {
@@ -146,11 +181,14 @@ void append_shared_keys(std::string& error, const std::vector<T>& sorted, KeyOf 
 
 }  // namespace
 
-void add_entry(DescribeFn describe) { registry_entries().push_back(describe); }
+void add_entry(DescribeFn describe) {
+    registry_entries().push_back(describe);
+}
 
 RegistryResult registry_json(std::span<const NodeDesc> nodes) {
     std::vector<const NodeDesc*> sorted;
-    std::vector<TypeDesc> types;
+    std::vector<const TypeDesc*> types;
+    std::string error;
     for (const NodeDesc& node : nodes) {
         sorted.push_back(&node);
     }
@@ -159,6 +197,15 @@ RegistryResult registry_json(std::span<const NodeDesc> nodes) {
     });
     std::vector<const TypeDesc*> collected;
     for (const NodeDesc* node : sorted) {
+        check_header(error, "Node", node->name, node->cpp_header);
+        check_spelling(error, "Node", node->name, node->cpp_type, false);
+        if (node->params) {
+            const auto& params = *node->params;
+            check_spelling(error, "Parameters of node", node->name, params.cpp_type, params.type != "struct");
+            if (params.type == "struct") {
+                check_header(error, "Parameters of node", node->name, params.cpp_header);
+            }
+        }
         for (const TypeDesc& type : node->value_types) {
             collected.push_back(&type);
         }
@@ -174,16 +221,17 @@ RegistryResult registry_json(std::span<const NodeDesc> nodes) {
         }
         const auto group = static_cast<std::ptrdiff_t>(types.size());
         for (std::size_t i = first; i < last; ++i) {
-            if (std::find(types.begin() + group, types.end(), *collected[i]) == types.end()) {
-                types.push_back(*collected[i]);
+            const TypeDesc* type = collected[i];
+            if (std::none_of(types.begin() + group, types.end(), [type](auto other) { return *other == *type; })) {
+                check_header(error, "Value type", type->name, type->cpp_header);
+                check_spelling(error, "Value type", type->name, type->cpp_type,
+                               type->kind == "opaque" || type->kind == "builtin");
+                types.push_back(type);
             }
         }
         first = last;
     }
-    std::vector<const TypeDesc*> by_cpp_type;
-    for (const TypeDesc& type : types) {
-        by_cpp_type.push_back(&type);
-    }
+    auto by_cpp_type = types;
     std::stable_sort(by_cpp_type.begin(), by_cpp_type.end(), [](const TypeDesc* a, const TypeDesc* b) {
         return std::tie(a->cpp_type, a->name) < std::tie(b->cpp_type, b->name);
     });
@@ -193,13 +241,12 @@ RegistryResult registry_json(std::span<const NodeDesc> nodes) {
                                   }),
                       by_cpp_type.end());
 
-    std::string error;
     append_shared_keys(error, sorted, [](const NodeDesc* node) -> const std::string& { return node->name; },
                        [](const NodeDesc* node) { return node->cpp_type; }, "Nodes", "the name",
                        "Node names must be unique within a registry.");
-    append_shared_keys(error, types, [](const TypeDesc& type) -> const std::string& { return type.name; },
-                       [](const TypeDesc& type) { return type_label(type); }, "Value types", "the name",
-                       "A value type name has one C++ type, kind and field list within a registry.");
+    append_shared_keys(error, types, [](const TypeDesc* type) -> const std::string& { return type->name; },
+                       [](const TypeDesc* type) { return type_label(*type); }, "Value types", "the name",
+                       "A value type name must have one definition within a registry.");
     append_shared_keys(error, by_cpp_type, [](const TypeDesc* type) -> const std::string& { return type->cpp_type; },
                        [](const TypeDesc* type) { return type->name; }, "Value types", "the C++ type",
                        "A C++ type has one value type name within a registry.");
@@ -208,8 +255,8 @@ RegistryResult registry_json(std::span<const NodeDesc> nodes) {
     }
 
     Json types_json = Json::array();
-    for (const TypeDesc& type : types) {
-        types_json.push_back(to_json(type));
+    for (const TypeDesc* type : types) {
+        types_json.push_back(to_json(*type));
     }
     Json nodes_json = Json::array();
     for (const NodeDesc* node : sorted) {
@@ -224,11 +271,11 @@ RegistryResult registry_json(std::span<const NodeDesc> nodes) {
 }
 
 std::vector<NodeDesc> registered_nodes() {
-    const std::vector<DescribeFn>& entries = registry_entries();
+    const auto& entries = registry_entries();
     std::vector<NodeDesc> nodes;
     nodes.reserve(entries.size());
-    for (DescribeFn describe : entries) {
-        nodes.push_back(describe());
+    for (const auto& entry : entries) {
+        nodes.push_back(entry());
     }
     return nodes;
 }

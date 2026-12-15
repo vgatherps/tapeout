@@ -9,7 +9,7 @@ namespace cf {
 struct HasUnit {
     double x;
 #ifdef TAPEOUT_CF_CONTROL
-    double y;
+    double u;
 #else
     tapeout::Unit u;
 #endif
@@ -24,16 +24,17 @@ struct tapeout::ValueSpec<cf::HasUnit> {
     static bool is_valid(const cf::HasUnit& v) noexcept { return !std::isnan(v.x); }
 };
 
-template <>
-struct tapeout::Fields<cf::HasUnit> : std::true_type {};
+TAPEOUT_TYPE(cf::HasUnit, "fixture.hpp", TAPEOUT_FIELD(cf::HasUnit, x), TAPEOUT_FIELD(cf::HasUnit, u));
 
 namespace cf {
 
 struct Node {
     static void compute(tapeout::In<double, "input">, tapeout::Out<HasUnit, "sample">);
-    using tapeout_methods = tapeout::methods<tapeout::compute<&Node::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Node, compute)>;
 };
 
 }  // namespace cf
+
+TAPEOUT_TYPE(cf::Node, "fixture.hpp");
 
 static_assert(tapeout::check_node<cf::Node>());

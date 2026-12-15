@@ -23,16 +23,17 @@ struct tapeout::ValueSpec<cf::Price> {
     static bool is_valid(const cf::Price& v) noexcept { return !std::isnan(v.value); }
 };
 
-template <>
-struct tapeout::Fields<cf::Price> : std::true_type {};
+TAPEOUT_TYPE(cf::Price, "fixture.hpp", TAPEOUT_FIELD(cf::Price, value));
 
 namespace cf {
 
 struct Node {
     static void compute(tapeout::Out<Price, "price">);
-    using tapeout_methods = tapeout::methods<tapeout::compute<&Node::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Node, compute)>;
 };
 
 }  // namespace cf
+
+TAPEOUT_TYPE(cf::Node, "fixture.hpp");
 
 static_assert(tapeout::check_node<cf::Node>());

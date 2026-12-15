@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include "nodes/count.hpp"
 #include "nodes/basic.hpp"
 #include "nodes/structs.hpp"
 
@@ -15,8 +16,14 @@
 
 namespace describe_fixture {
 
+struct CountNode {
+    static CountNode init(tapeout::Param<std::int64_t, "initial">, tapeout::Out<Count, "total">);
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, CountNode, init)>;
+};
+
 struct Settings {
     double gain;
+    double bias;
     float decay;
     std::int64_t offset;
     std::uint64_t count;
@@ -26,14 +33,42 @@ struct Settings {
 
 struct Configured {
     static Configured init(tapeout::Param<Settings, "settings">) { return {}; }
-    using tapeout_methods = tapeout::methods<tapeout::init<&Configured::init>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, Configured, init)>;
 };
 
 struct Samples {
     double values[4];
 };
 
+struct Range {
+    double lower;
+    float upper;
+    bool valid;
+};
+
 }  // namespace describe_fixture
+
+TAPEOUT_TYPE(describe_fixture::CountNode, "describe_test.cpp");
+
+TEST_CASE("custom integer values own a header independently of scalar parameters") {
+    auto desc = tapeout::describe<describe_fixture::CountNode>();
+    REQUIRE(desc.params.has_value());
+    CHECK(desc.params->cpp_type == "std::int64_t");
+    CHECK(desc.params->type == "i64");
+    REQUIRE(desc.value_types.size() == 1);
+    CHECK(desc.value_types.front().cpp_type == "describe_fixture::Count");
+    CHECK(desc.value_types.front().cpp_header == "nodes/count.hpp");
+}
+
+template <>
+struct tapeout::ValueSpec<describe_fixture::Range> {
+    static describe_fixture::Range invalid() noexcept { return {}; }
+    static void invalidate(describe_fixture::Range& v) noexcept { v.valid = false; }
+    static bool is_valid(const describe_fixture::Range& v) noexcept { return v.valid; }
+};
+
+TAPEOUT_TYPE(describe_fixture::Range, "describe_test.cpp",
+             TAPEOUT_FIELD(describe_fixture::Range, upper), TAPEOUT_FIELD(describe_fixture::Range, lower));
 
 template <>
 struct tapeout::ValueSpec<describe_fixture::Samples> {
@@ -44,11 +79,16 @@ struct tapeout::ValueSpec<describe_fixture::Samples> {
 
 namespace describe_fixture {
 
+struct ReportRange {
+    static void compute(tapeout::Out<Range, "range">);
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ReportRange, compute)>;
+};
+
 struct SampleWindow {
     static void compute(tapeout::In<double, "input"> input, tapeout::Out<Samples, "samples"> samples) {
         samples.set({{*input, *input, *input, *input}});
     }
-    using tapeout_methods = tapeout::methods<tapeout::compute<&SampleWindow::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, SampleWindow, compute)>;
 };
 
 }  // namespace describe_fixture
@@ -75,12 +115,10 @@ struct tapeout::ValueSpec<std::array<int, 2>> {
 template <>
 struct tapeout::AlwaysLoadable<std::array<int, 2>> : std::true_type {};
 
-template <>
-inline constexpr std::string_view tapeout::cpp_name<std::array<int, 1>> = "std::array";
-template <>
-inline constexpr std::string_view tapeout::cpp_name<std::array<int, 2>> = "std::array";
-
 namespace describe_fixture {
+
+using One = std::array<int, 1>;
+using Two = std::array<int, 2>;
 
 struct ArrayPair {
     static void compute(tapeout::In<std::array<int, 1>, "first"> first,
@@ -88,7 +126,7 @@ struct ArrayPair {
                         tapeout::Out<std::array<int, 2>, "both"> both) {
         both.set({(*first)[0], (*again)[0]});
     }
-    using tapeout_methods = tapeout::methods<tapeout::compute<&ArrayPair::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ArrayPair, compute)>;
 };
 
 }  // namespace describe_fixture
@@ -103,14 +141,13 @@ struct tapeout::ValueSpec<unsigned int> {
 template <>
 struct tapeout::AlwaysLoadable<unsigned int> : std::true_type {};
 
-template <>
-inline constexpr std::string_view tapeout::cpp_name<unsigned int> = "std::uint32_t";
+TAPEOUT_TYPE(std::uint32_t, "describe_test.cpp");
 
 namespace describe_fixture {
 
 struct UnsignedCount {
     static void compute(tapeout::In<unsigned int, "count"> n, tapeout::Out<double, "value"> value) { value.set(*n); }
-    using tapeout_methods = tapeout::methods<tapeout::compute<&UnsignedCount::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, UnsignedCount, compute)>;
 };
 
 using tapeout::In;
@@ -141,10 +178,21 @@ struct ManyBooks {
         tapeout::Out<double, "mid"> result) {
         result.set(0.0);
     }
-    using tapeout_methods = tapeout::methods<tapeout::compute<&ManyBooks::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ManyBooks, compute)>;
 };
 
 }  // namespace describe_fixture
+
+TAPEOUT_TYPE(describe_fixture::Configured, "describe_test.cpp");
+TAPEOUT_TYPE(describe_fixture::Samples, "describe_test.cpp");
+TAPEOUT_TYPE(describe_fixture::SampleWindow, "describe_test.cpp");
+TAPEOUT_TYPE(describe_fixture::One, "describe_test.cpp");
+TAPEOUT_TYPE(describe_fixture::Two, "describe_test.cpp");
+TAPEOUT_TYPE(describe_fixture::ArrayPair, "describe_test.cpp");
+TAPEOUT_TYPE(describe_fixture::UnsignedCount, "describe_test.cpp");
+TAPEOUT_TYPE(describe_fixture::ManyBooks, "describe_test.cpp");
+TAPEOUT_TYPE(describe_fixture::Settings, "describe_test.cpp");
+TAPEOUT_TYPE(describe_fixture::ReportRange, "describe_test.cpp");
 
 using tapeout::MethodKind;
 using tapeout::PortAccess;
@@ -169,6 +217,7 @@ TEST_CASE("describe<Counter>") {
 
     REQUIRE(d.params.has_value());
     CHECK(d.params->cpp_type == "double");
+    CHECK(d.params->cpp_header.empty());
     CHECK(d.params->type == "f64");
     CHECK(d.params->fields.empty());
 
@@ -233,19 +282,22 @@ TEST_CASE("describe<ThresholdAlert>") {
     CHECK(d.value_types[0].name == "F64");
 }
 
-TEST_CASE("parameter fields use Python parameter tags and do not register graph values") {
+TEST_CASE("parameters retain declaration order even for adjacent fields of the same type") {
     const auto d = tapeout::describe<describe_fixture::Configured>();
     REQUIRE(d.params.has_value());
     CHECK(d.params->cpp_type == "describe_fixture::Settings");
     CHECK(d.params->type == "struct");
     const auto& fields = d.params->fields;
-    REQUIRE(fields.size() == 6);
+    REQUIRE(fields.size() == 7);
+    CHECK(fields[0].name == "gain");
     CHECK(fields[0].type == "f64");
-    CHECK(fields[1].type == "f32");
-    CHECK(fields[2].type == "i64");
-    CHECK(fields[3].type == "u64");
-    CHECK(fields[4].type == "bool");
-    CHECK(fields[5].type == "string");
+    CHECK(fields[1].name == "bias");
+    CHECK(fields[1].type == "f64");
+    CHECK(fields[2].type == "f32");
+    CHECK(fields[3].type == "i64");
+    CHECK(fields[4].type == "u64");
+    CHECK(fields[5].type == "bool");
+    CHECK(fields[6].type == "string");
     CHECK(d.value_types.empty());
 }
 
@@ -292,9 +344,19 @@ TEST_CASE("describe<MidPrice> lists BBO, Level and F64 once each, structs with t
     check_port(d.methods[0].ports[1], "mid", PortAccess::write, PortKind::scalar, "F64");
 
     const std::vector<tapeout::TypeDesc> expected{
-        {"BBO", "tapeout_test::BBO", "struct", {{"bid", "Level"}, {"ask", "Level"}}},
-        {"Level", "tapeout_test::Level", "struct", {{"price", "F64"}, {"size", "F64"}}},
-        {"F64", "double", "opaque", {}},
+        {"BBO", "tapeout_test::BBO", "nodes/structs.hpp", true, "struct", {{"bid", "Level"}, {"ask", "Level"}}},
+        {"Level", "tapeout_test::Level", "nodes/structs.hpp", true, "struct", {{"price", "F64"}, {"size", "F64"}}},
+        {"F64", "double", "tapeout/value.hpp", true, "opaque", {}},
+    };
+    CHECK(d.value_types == expected);
+}
+
+TEST_CASE("only explicitly projected value fields are exposed, in projection order") {
+    const auto d = tapeout::describe<describe_fixture::ReportRange>();
+    const std::vector<tapeout::TypeDesc> expected{
+        {"Range", "describe_fixture::Range", "describe_test.cpp", true, "struct", {{"upper", "F32"}, {"lower", "F64"}}},
+        {"F32", "float", "tapeout/value.hpp", true, "opaque", {}},
+        {"F64", "double", "tapeout/value.hpp", true, "opaque", {}},
     };
     CHECK(d.value_types == expected);
 }
@@ -302,16 +364,16 @@ TEST_CASE("describe<MidPrice> lists BBO, Level and F64 once each, structs with t
 TEST_CASE("a struct with a field that is not a value type is opaque") {
     const tapeout::NodeDesc d = tapeout::describe<tapeout_test::LabelledReadingProducer>();
     const std::vector<tapeout::TypeDesc> expected{
-        {"LabelledReading", "tapeout_test::LabelledReading", "opaque", {}},
+        {"LabelledReading", "tapeout_test::LabelledReading", "nodes/structs.hpp", true, "opaque", {}},
     };
     CHECK(d.value_types == expected);
 }
 
-TEST_CASE("a value type without Fields is opaque even when Boost.PFR could not reflect it") {
+TEST_CASE("a value type with a C array can be opaque") {
     const tapeout::NodeDesc d = tapeout::describe<describe_fixture::SampleWindow>();
     const std::vector<tapeout::TypeDesc> expected{
-        {"F64", "double", "opaque", {}},
-        {"Samples", "describe_fixture::Samples", "opaque", {}},
+        {"F64", "double", "tapeout/value.hpp", true, "opaque", {}},
+        {"Samples", "describe_fixture::Samples", "describe_test.cpp", true, "opaque", {}},
     };
     CHECK(d.value_types == expected);
 }
@@ -329,11 +391,11 @@ TEST_CASE("a wide method uses port names from the types, not local parameter nam
     CHECK(d.value_types[2].name == "F64");
 }
 
-TEST_CASE("two distinct value types declared with one cpp_name are both listed, once each") {
+TEST_CASE("different specializations use their declared public aliases, once each") {
     const tapeout::NodeDesc d = tapeout::describe<describe_fixture::ArrayPair>();
     const std::vector<tapeout::TypeDesc> expected{
-        {"IntsOne", "std::array", "opaque", {}},
-        {"IntsTwo", "std::array", "opaque", {}},
+        {"IntsOne", "describe_fixture::One", "describe_test.cpp", true, "opaque", {}},
+        {"IntsTwo", "describe_fixture::Two", "describe_test.cpp", true, "opaque", {}},
     };
     CHECK(d.value_types == expected);
 }
@@ -346,8 +408,8 @@ TEST_CASE("the default registry name follows the C++ alias on both ports and typ
     REQUIRE(d.methods[0].ports.size() == 2);
     check_port(d.methods[0].ports[0], "count", PortAccess::read, PortKind::scalar, "uint32_t");
     const std::vector<tapeout::TypeDesc> expected{
-        {"uint32_t", "std::uint32_t", "opaque", {}},
-        {"F64", "double", "opaque", {}},
+        {"uint32_t", "std::uint32_t", "describe_test.cpp", true, "opaque", {}},
+        {"F64", "double", "tapeout/value.hpp", true, "opaque", {}},
     };
     CHECK(d.value_types == expected);
 }

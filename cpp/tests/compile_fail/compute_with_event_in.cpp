@@ -10,9 +10,11 @@ struct Latch {
 #else
     void compute(tapeout::EventIn<double, "set">, tapeout::Out<double, "doubled">);
 #endif
-    using tapeout_methods = tapeout::methods<tapeout::event<&Latch::on_set>, tapeout::compute<&Latch::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, Latch, on_set), TAPEOUT_METHOD(compute, Latch, compute)>;
 };
 
 }  // namespace cf
+
+TAPEOUT_TYPE(cf::Latch, "fixture.hpp");
 
 static_assert(tapeout::check_node<cf::Latch>());

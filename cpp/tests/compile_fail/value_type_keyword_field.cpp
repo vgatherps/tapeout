@@ -34,18 +34,22 @@ struct tapeout::ValueSpec<cf::Sample> {
     static bool is_valid(const cf::Sample&) noexcept { return true; }
 };
 
-template <>
-struct tapeout::Fields<cf::Inner> : std::true_type {};
-template <>
-struct tapeout::Fields<cf::Sample> : std::true_type {};
+TAPEOUT_TYPE(cf::Inner, "fixture.hpp", TAPEOUT_FIELD(cf::Inner, amount));
+#ifdef TAPEOUT_CF_CONTROL
+TAPEOUT_TYPE(cf::Sample, "fixture.hpp", TAPEOUT_FIELD(cf::Sample, inner));
+#else
+TAPEOUT_TYPE(cf::Sample, "fixture.hpp", TAPEOUT_FIELD(cf::Sample, from));
+#endif
 
 namespace cf {
 
 struct Node {
     static void compute(tapeout::In<double, "input">, tapeout::Out<Sample, "sample">);
-    using tapeout_methods = tapeout::methods<tapeout::compute<&Node::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Node, compute)>;
 };
 
 }  // namespace cf
+
+TAPEOUT_TYPE(cf::Node, "fixture.hpp");
 
 static_assert(tapeout::check_node<cf::Node>());

@@ -13,21 +13,26 @@ if(TAPEOUT_SANITIZE)
     set(TAPEOUT_SANITIZE_LINK -fsanitize=address,undefined)
 endif()
 
+# Only registry construction uses reflect-cpp. Fetch its headers without building its serializers.
+include(FetchContent)
+FetchContent_Declare(reflectcpp
+    URL https://codeload.github.com/munich-data-engineering/reflect-cpp/tar.gz/refs/tags/v0.27.1
+    URL_HASH SHA256=c50b221080687b42f852b58e651441d8130107ece17312218e5d31ce081206ea
+    SOURCE_SUBDIR include)
+FetchContent_MakeAvailable(reflectcpp)
+
 add_library(tapeout_headers INTERFACE)
 target_include_directories(tapeout_headers INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/cpp/include)
+target_include_directories(tapeout_headers SYSTEM INTERFACE ${reflectcpp_SOURCE_DIR}/include)
 target_compile_features(tapeout_headers INTERFACE cxx_std_20)
 
 enable_testing()
 
-find_package(Boost 1.84 CONFIG REQUIRED)
 find_package(nlohmann_json 3.9 CONFIG REQUIRED)
-
-add_library(tapeout_reflect INTERFACE)
-target_link_libraries(tapeout_reflect INTERFACE tapeout_headers Boost::headers)
 
 add_library(tapeout_registry STATIC cpp/src/registry.cpp)
 target_link_libraries(tapeout_registry
-    PUBLIC tapeout_reflect
+    PUBLIC tapeout_headers
     PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(tapeout_registry PRIVATE ${TAPEOUT_WARNINGS} ${TAPEOUT_SANITIZE_COMPILE})
 

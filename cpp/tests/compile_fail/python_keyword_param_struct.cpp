@@ -19,9 +19,16 @@ using Settings = lambda;
 struct Node {
     double value;
     static Node init(tapeout::Param<Settings, "settings">, tapeout::Out<double, "value">);
-    using tapeout_methods = tapeout::methods<tapeout::init<&Node::init>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, Node, init)>;
 };
 
 }  // namespace my
+
+#ifdef TAPEOUT_CF_CONTROL
+TAPEOUT_TYPE(my::lambda_settings, "fixture.hpp");
+#else
+TAPEOUT_TYPE(my::lambda, "fixture.hpp");
+#endif
+TAPEOUT_TYPE(my::Node, "fixture.hpp");
 
 static_assert(tapeout::check_node<my::Node>());

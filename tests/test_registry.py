@@ -90,6 +90,7 @@ def test_real_cpp_basic_registry_matches_across_neutral_and_codegen() -> None:
     assert by_name["Constant"].params == ParamsSpec(
         cpp_type="tapeout_test::ConstantInit",
         type="struct",
+        cpp_header="nodes/basic.hpp",
         fields=(ParamFieldSpec(name="value", type="f64"),),
     )
     assert by_name["Counter"].params == ParamsSpec(cpp_type="double", type="f64")
@@ -124,10 +125,25 @@ def test_strict_json_rejects_duplicate_keys_raw_nan_inf_and_overflow() -> None:
 
 def test_empty_param_struct_rejected_by_both_neutral_and_codegen() -> None:
     payload = _base_registry(
+        types=[
+            {
+                "name": "F64",
+                "cpp_type": "double",
+                "kind": "builtin",
+                "cpp_header": "tapeout/value.hpp",
+                "copy_assignable": True,
+            },
+        ],
         nodes=[
             _minimal_node(
                 "BadEmpty",
-                params={"cpp_type": "app::EmptyCfg", "type": "struct", "fields": []},
+                cpp_header="nodes/bad.hpp",
+                params={
+                    "cpp_type": "app::EmptyCfg",
+                    "type": "struct",
+                    "cpp_header": "nodes/bad.hpp",
+                    "fields": [],
+                },
                 methods=[
                     {
                         "kind": "init",
@@ -139,7 +155,7 @@ def test_empty_param_struct_rejected_by_both_neutral_and_codegen() -> None:
                     }
                 ],
             )
-        ]
+        ],
     )
     with pytest.raises(RegistryError, match="non-empty list"):
         load_registry_schema(payload)

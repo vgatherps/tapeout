@@ -18,18 +18,19 @@ struct tapeout::ValueSpec<cf::Bits> {
     static bool is_valid(const cf::Bits& v) noexcept { return v.raw != 0; }
 };
 
-#ifndef TAPEOUT_CF_CONTROL
-template <>
-inline constexpr std::string_view tapeout::cpp_name<cf::Bits> = "cf::Bitz";
+#ifdef TAPEOUT_CF_CONTROL
+TAPEOUT_TYPE(cf::Bits, "fixture.hpp");
 #endif
 
 namespace cf {
 
 struct Node {
     static void compute(tapeout::Out<Bits, "bits">);
-    using tapeout_methods = tapeout::methods<tapeout::compute<&Node::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Node, compute)>;
 };
 
 }  // namespace cf
+
+TAPEOUT_TYPE(cf::Node, "fixture.hpp");
 
 static_assert(tapeout::check_node<cf::Node>());

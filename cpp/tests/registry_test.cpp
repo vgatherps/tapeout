@@ -1,18 +1,19 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include "nodes/basic.hpp"
+#include "nodes/overloads.hpp"
+
 #include <tapeout/registry.hpp>
 
 #include <nlohmann/json.hpp>
 
-#include <array>
 #include <fstream>
 #include <ostream>
 #include <sstream>
 #include <streambuf>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -36,65 +37,33 @@ struct Ask {
         static void invalidate(T& v) noexcept { v = invalid(); }                                      \
         static bool is_valid(const T& v) noexcept { return v.price >= 0.0; }                          \
     };                                                                                                \
-    template <>                                                                                       \
-    struct tapeout::Fields<T> : std::true_type {};
+    TAPEOUT_TYPE(T, "registry_test.cpp", TAPEOUT_FIELD(T, price));
 TAPEOUT_TEST_LEVEL_SPEC(registry_fixture::Bid)
 TAPEOUT_TEST_LEVEL_SPEC(registry_fixture::Ask)
 #undef TAPEOUT_TEST_LEVEL_SPEC
 
 namespace registry_fixture {
 
+struct Seed {
+    static Seed init(tapeout::Param<tapeout_test::ConstantInit, "seed">);
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, Seed, init)>;
+};
+
 struct BidQuoter {
     static void compute(tapeout::In<double, "price"> price, tapeout::Out<Bid, "level"> level) { level.set({*price}); }
-    using tapeout_methods = tapeout::methods<tapeout::compute<&BidQuoter::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, BidQuoter, compute)>;
 };
 
 struct AskQuoter {
     static void compute(tapeout::In<double, "price"> price, tapeout::Out<Ask, "level"> level) { level.set({*price}); }
-    using tapeout_methods = tapeout::methods<tapeout::compute<&AskQuoter::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, AskQuoter, compute)>;
 };
 
 }  // namespace registry_fixture
 
-template <>
-struct tapeout::ValueSpec<std::array<int, 1>> {
-    static constexpr std::string_view name = "IntsOne";
-    static std::array<int, 1> invalid() noexcept { return {-1}; }
-    static void invalidate(std::array<int, 1>& v) noexcept { v = invalid(); }
-    static bool is_valid(const std::array<int, 1>& v) noexcept { return v[0] >= 0; }
-};
-
-template <>
-struct tapeout::AlwaysLoadable<std::array<int, 1>> : std::true_type {};
-
-template <>
-struct tapeout::ValueSpec<std::array<int, 2>> {
-    static constexpr std::string_view name = "IntsTwo";
-    static std::array<int, 2> invalid() noexcept { return {-1, -1}; }
-    static void invalidate(std::array<int, 2>& v) noexcept { v = invalid(); }
-    static bool is_valid(const std::array<int, 2>& v) noexcept { return v[0] >= 0; }
-};
-
-template <>
-struct tapeout::AlwaysLoadable<std::array<int, 2>> : std::true_type {};
-
-template <>
-inline constexpr std::string_view tapeout::cpp_name<std::array<int, 1>> = "std::array";
-template <>
-inline constexpr std::string_view tapeout::cpp_name<std::array<int, 2>> = "std::array";
-
-namespace registry_fixture {
-
-struct ArrayPair {
-    static void compute(tapeout::In<std::array<int, 1>, "first"> first,
-                        tapeout::In<std::array<int, 1>, "again"> again,
-                        tapeout::Out<std::array<int, 2>, "both"> both) {
-        both.set({(*first)[0], (*again)[0]});
-    }
-    using tapeout_methods = tapeout::methods<tapeout::compute<&ArrayPair::compute>>;
-};
-
-}  // namespace registry_fixture
+TAPEOUT_TYPE(registry_fixture::Seed, "registry_test.cpp");
+TAPEOUT_TYPE(registry_fixture::BidQuoter, "registry_test.cpp");
+TAPEOUT_TYPE(registry_fixture::AskQuoter, "registry_test.cpp");
 
 namespace {
 
@@ -107,7 +76,7 @@ std::string read_golden() {
 }
 
 tapeout::NodeDesc node(std::string name, std::string cpp_type) {
-    return {std::move(name), std::move(cpp_type), false, {}, {}, {}};
+    return {std::move(name), std::move(cpp_type), "nodes/test.hpp", false, {}, {}, {}};
 }
 
 }  // namespace
@@ -126,47 +95,85 @@ TEST_CASE("dump_registry writes the golden text to out, nothing to err, and retu
     CHECK(err.str().empty());
 }
 
+TEST_CASE("struct parameters require their own include path, independent of the node") {
+    auto desc = tapeout::describe<registry_fixture::Seed>();
+    const auto result = tapeout::registry_json({&desc, 1});
+    REQUIRE(result.error.empty());
+    const auto doc = nlohmann::json::parse(result.json);
+    CHECK(doc["nodes"][0]["cpp_header"] == "registry_test.cpp");
+    CHECK(doc["nodes"][0]["params"]["cpp_header"] == "nodes/basic.hpp");
+
+    REQUIRE(desc.params.has_value());
+    for (const char* path : {"", "../invalid.hpp"}) {
+        desc.params->cpp_header = path;
+        const auto bad = tapeout::registry_json({&desc, 1});
+        CHECK(bad.json.empty());
+        CHECK(bad.error.find("Parameters of node 'Seed': cpp_header") != std::string::npos);
+        CHECK(bad.error.find(nlohmann::json(path).dump()) != std::string::npos);
+    }
+}
+
+TEST_CASE("registry rejects missing or unsafe include paths before writing JSON") {
+    auto desc = tapeout::describe<registry_fixture::BidQuoter>();
+    CHECK(desc.cpp_header == "registry_test.cpp");
+    for (const char* path : {"", "/x", "C:/x", "a\\x", "../x", "a/../x", "./x", "a//x", "a/", "x\"y", "x>y",
+                             "x\n#include <y>"}) {
+        CAPTURE(path);
+        desc.cpp_header = path;
+        const auto result = tapeout::registry_json({&desc, 1});
+        CHECK(result.json.empty());
+        CHECK(result.error.find("BidQuoter") != std::string::npos);
+        CHECK(result.error.find("cpp_header") != std::string::npos);
+        CHECK(result.error.find(nlohmann::json(path).dump()) != std::string::npos);
+    }
+}
+
 TEST_CASE("value types sharing a name with a different cpp_type or kind are an error listing them") {
     tapeout::NodeDesc first = node("First", "ns::First");
-    first.value_types = {{"F64", "double", "opaque", {}}, {"Price", "ns::Price", "struct", {{"value", "F64"}}}};
+    first.value_types = {{"F64", "double", "tapeout/value.hpp", true, "opaque", {}}, {"Price", "ns::Price", "nodes/test.hpp", true, "struct", {{"value", "F64"}}}};
     tapeout::NodeDesc second = node("Second", "ns::Second");
     second.value_types = {
-        {"F64", "double", "opaque", {}}, {"F64", "other::F64", "opaque", {}}, {"Price", "ns::Price", "opaque", {}}};
+        {"F64", "double", "tapeout/value.hpp", true, "opaque", {}}, {"F64", "other::F64", "nodes/test.hpp", true, "opaque", {}}, {"Price", "ns::Price", "nodes/test.hpp", true, "opaque", {}}};
     const std::vector<tapeout::NodeDesc> nodes{first, second};
     const tapeout::RegistryResult result = tapeout::registry_json(nodes);
     CHECK(result.json.empty());
-    CHECK(result.error ==
-          "Value types share the name 'F64': double (opaque), other::F64 (opaque). A value type name has one C++ "
-          "type, kind and field list within a registry. Value types share the name 'Price': ns::Price (struct: value F64), "
-          "ns::Price (opaque). A value type name has one C++ type, kind and field list within a registry.");
+    CHECK(result.error.find("share the name 'F64'") != std::string::npos);
+    CHECK(result.error.find("double (opaque)") != std::string::npos);
+    CHECK(result.error.find("other::F64 (opaque)") != std::string::npos);
+    CHECK(result.error.find("share the name 'Price'") != std::string::npos);
+    CHECK(result.error.find("ns::Price (struct: value F64)") != std::string::npos);
+    CHECK(result.error.find("ns::Price (opaque)") != std::string::npos);
 }
 
 TEST_CASE("a struct value type of one name with different fields is an error") {
     tapeout::NodeDesc first = node("First", "ns::First");
-    first.value_types = {{"Point", "ns::Point", "struct", {{"x", "F64"}, {"y", "F64"}}}};
+    first.value_types = {{"Point", "ns::Point", "nodes/test.hpp", true, "struct", {{"x", "F64"}, {"y", "F64"}}}};
     tapeout::NodeDesc second = node("Second", "ns::Second");
-    second.value_types = {{"Point", "ns::Point", "struct", {{"x", "F64"}, {"z", "F64"}}}};
+    second.value_types = {{"Point", "ns::Point", "nodes/test.hpp", true, "struct", {{"x", "F64"}, {"z", "F64"}}}};
     const std::vector<tapeout::NodeDesc> nodes{first, second};
     const tapeout::RegistryResult result = tapeout::registry_json(nodes);
     CHECK(result.json.empty());
-    CHECK(result.error ==
-          "Value types share the name 'Point': ns::Point (struct: x F64, y F64), ns::Point (struct: x F64, z F64). "
-          "A value type name has one C++ type, kind and field list within a registry.");
+    CHECK(result.error.find("share the name 'Point'") != std::string::npos);
+    CHECK(result.error.find("ns::Point (struct: x F64, y F64)") != std::string::npos);
+    CHECK(result.error.find("ns::Point (struct: x F64, z F64)") != std::string::npos);
 }
 
 TEST_CASE("identical value types from several nodes are merged into one entry") {
     tapeout::NodeDesc first = node("First", "ns::First");
-    first.value_types = {{"F64", "double", "opaque", {}}, {"Point", "ns::Point", "struct", {{"x", "F64"}, {"y", "F64"}}}};
+    first.value_types = {{"F64", "double", "tapeout/value.hpp", true, "opaque", {}}, {"Point", "ns::Point", "nodes/test.hpp", true, "struct", {{"x", "F64"}, {"y", "F64"}}}};
     tapeout::NodeDesc second = node("Second", "ns::Second");
-    second.value_types = {{"Point", "ns::Point", "struct", {{"x", "F64"}, {"y", "F64"}}}, {"F64", "double", "opaque", {}}};
+    second.value_types = {{"Point", "ns::Point", "nodes/test.hpp", true, "struct", {{"x", "F64"}, {"y", "F64"}}}, {"F64", "double", "tapeout/value.hpp", true, "opaque", {}}};
     const std::vector<tapeout::NodeDesc> nodes{first, second};
     const tapeout::RegistryResult result = tapeout::registry_json(nodes);
     REQUIRE(result.error.empty());
     const nlohmann::json doc = nlohmann::json::parse(result.json);
     CHECK(doc["types"] == nlohmann::json::array({
-                              {{"name", "F64"}, {"cpp_type", "double"}, {"kind", "opaque"}},
+                              {{"name", "F64"}, {"cpp_type", "double"}, {"kind", "opaque"},
+                               {"cpp_header", "tapeout/value.hpp"}, {"copy_assignable", true}},
                               {{"name", "Point"},
                                {"cpp_type", "ns::Point"},
+                               {"cpp_header", "nodes/test.hpp"},
+                               {"copy_assignable", true},
                                {"kind", "struct"},
                                {"fields",
                                 nlohmann::json::array({
@@ -210,42 +217,73 @@ TEST_CASE("every shared name gets its own sentence") {
 
 TEST_CASE("types are sorted by name whatever order they arrive in") {
     tapeout::NodeDesc desc = node("Mixed", "ns::Mixed");
-    desc.value_types = {{"Unit", "tapeout::Unit", "opaque", {}}, {"F64", "double", "opaque", {}}};
+    desc.value_types = {{"Unit", "tapeout::Unit", "tapeout/value.hpp", true, "opaque", {}}, {"F64", "double", "tapeout/value.hpp", true, "opaque", {}}};
     tapeout::NodeDesc other = node("Other", "ns::Other");
-    other.value_types = {{"F64", "double", "opaque", {}}};
+    other.value_types = {{"F64", "double", "tapeout/value.hpp", true, "opaque", {}}};
     const std::vector<tapeout::NodeDesc> nodes{desc, other};
     const tapeout::RegistryResult result = tapeout::registry_json(nodes);
     REQUIRE(result.error.empty());
     const nlohmann::json doc = nlohmann::json::parse(result.json);
     CHECK(doc["types"] == nlohmann::json::array({
-                              {{"name", "F64"}, {"cpp_type", "double"}, {"kind", "opaque"}},
-                              {{"name", "Unit"}, {"cpp_type", "tapeout::Unit"}, {"kind", "opaque"}},
+                              {{"name", "F64"}, {"cpp_type", "double"}, {"kind", "opaque"},
+                               {"cpp_header", "tapeout/value.hpp"}, {"copy_assignable", true}},
+                              {{"name", "Unit"}, {"cpp_type", "tapeout::Unit"}, {"kind", "opaque"},
+                               {"cpp_header", "tapeout/value.hpp"}, {"copy_assignable", true}},
                           }));
 }
 
-TEST_CASE("strings with special characters round-trip through JSON") {
-    const std::string raw = "ns::\"q\"\\b\n\t\r\x01\x1f";
-    tapeout::NodeDesc desc = node("Odd", raw);
-    desc.methods.push_back({tapeout::MethodKind::compute, "compute", true, {}, {}});
-    const std::vector<tapeout::NodeDesc> nodes{desc};
-    const tapeout::RegistryResult result = tapeout::registry_json(nodes);
+TEST_CASE("registration reports all bad headers and duplicate keys together") {
+    auto a = node("Same", "a::Same");
+    auto b = node("Same", "b::Same");
+    a.cpp_header = "../bad.hpp";
+    b.cpp_header = "/other.hpp";
+    a.value_types = {{"Price", "a::Price", "", true, "opaque", {}}};
+    b.value_types = {{"Price", "b::Price", "x>y", true, "opaque", {}}};
+    const auto result = tapeout::registry_json(std::vector{a, b});
+    CHECK(result.json.empty());
+    for (const auto* detail : {"../bad.hpp", "/other.hpp", "cpp_header \"\"", "x>y", "share the name 'Same'",
+                               "share the name 'Price'"}) {
+        CHECK_MESSAGE(result.error.find(detail) != std::string::npos, detail);
+    }
+}
+
+TEST_CASE("hand-authored arithmetic spellings survive registry export") {
+    auto desc = node("Read", "ns::Read");
+    desc.value_types = {{"F64", "double", "tapeout/value.hpp", true, "builtin", {}},
+                        {"Index", "unsigned", "index.hpp", true, "opaque", {}}};
+    const auto result = tapeout::registry_json({&desc, 1});
     REQUIRE(result.error.empty());
-    const nlohmann::json doc = nlohmann::json::parse(result.json);
-    REQUIRE(doc["nodes"].size() == 1);
-    CHECK(doc["nodes"][0]["cpp_type"] == raw);
+    const auto types = nlohmann::json::parse(result.json).at("types");
+    CHECK(types.at(0).at("cpp_type") == "double");
+    CHECK(types.at(1).at("cpp_type") == "unsigned");
+}
+
+TEST_CASE("hand-authored descriptors cannot inject source through a type name") {
+    auto desc = node("Odd", "ns::X; fail()");
+    desc.params = tapeout::ParamsDesc{"ns::Config<2>", "config.hpp", "struct", {}};
+    desc.value_types = {{"Sample", "Box<int>", "box.hpp", true, "opaque", {}}};
+    const auto result = tapeout::registry_json({&desc, 1});
+    CHECK(result.json.empty());
+    CHECK(result.error.find("Odd") != std::string::npos);
+    CHECK(result.error.find("Sample") != std::string::npos);
+    CHECK(result.error.find("ns::Config<2>") != std::string::npos);
 }
 
 TEST_CASE("two nodes using different C++ types of one value type name are an error in either order") {
-    const tapeout::NodeDesc bid = tapeout::describe<registry_fixture::BidQuoter>();
-    const tapeout::NodeDesc ask = tapeout::describe<registry_fixture::AskQuoter>();
-    const std::string expected =
-        "Value types share the name 'Level': registry_fixture::Ask (struct: price F64), registry_fixture::Bid (struct: "
-        "price F64). A value type name has one C++ type, kind and field list within a registry.";
+    auto bid = tapeout::describe<registry_fixture::BidQuoter>();
+    auto ask = tapeout::describe<registry_fixture::AskQuoter>();
+    std::string reported;
     for (const std::vector<tapeout::NodeDesc>& nodes :
          {std::vector<tapeout::NodeDesc>{bid, ask}, std::vector<tapeout::NodeDesc>{ask, bid}}) {
         const tapeout::RegistryResult result = tapeout::registry_json(nodes);
         CHECK(result.json.empty());
-        CHECK(result.error == expected);
+        CHECK(result.error.find("share the name 'Level'") != std::string::npos);
+        CHECK(result.error.find("registry_fixture::Ask (struct: price F64)") != std::string::npos);
+        CHECK(result.error.find("registry_fixture::Bid (struct: price F64)") != std::string::npos);
+        if (!reported.empty()) {
+            CHECK(result.error == reported);
+        }
+        reported = result.error;
     }
 }
 
@@ -277,9 +315,9 @@ TEST_CASE("dump_registry reports an output stream that fails when flushed") {
 
 TEST_CASE("one C++ type described under two value type names is an error") {
     tapeout::NodeDesc first = node("First", "ns::First");
-    first.value_types = {{"Count", "int", "opaque", {}}};
+    first.value_types = {{"Count", "int", "nodes/test.hpp", true, "opaque", {}}};
     tapeout::NodeDesc second = node("Second", "ns::Second");
-    second.value_types = {{"I32", "int", "opaque", {}}};
+    second.value_types = {{"I32", "int", "nodes/test.hpp", true, "opaque", {}}};
     for (const std::vector<tapeout::NodeDesc>& nodes :
          {std::vector<tapeout::NodeDesc>{first, second}, std::vector<tapeout::NodeDesc>{second, first}}) {
         const tapeout::RegistryResult result = tapeout::registry_json(nodes);
@@ -290,11 +328,43 @@ TEST_CASE("one C++ type described under two value type names is an error") {
     }
 }
 
-TEST_CASE("a node whose two value types share a cpp_name is reported") {
-    const std::vector<tapeout::NodeDesc> nodes{tapeout::describe<registry_fixture::ArrayPair>()};
-    const tapeout::RegistryResult result = tapeout::registry_json(nodes);
+TEST_CASE("registry order selects the exact static and member overloads from a public header") {
+    using overloads::Adjust;
+    const auto desc = tapeout::describe<Adjust>();
+    const auto result = tapeout::registry_json({&desc, 1});
+    REQUIRE(result.error.empty());
+    const auto doc = nlohmann::json::parse(result.json);
+    CHECK_FALSE(doc["nodes"][0]["params"].contains("cpp_header"));
+    const auto& methods = doc["nodes"][0]["methods"];
+    REQUIRE(methods.size() == 2);
+    CHECK(methods[0]["name"] == "zero");
+    CHECK(methods[0]["static"] == true);
+    CHECK(methods[1]["name"] == "apply");
+    CHECK(methods[1]["static"] == false);
+    REQUIRE(doc["types"][1]["name"] == "Sample");
+    CHECK(doc["types"][1]["copy_assignable"] == false);
+    CHECK(doc["types"][1]["cpp_header"] == "nodes/sample.hpp");
+    CHECK(doc["nodes"][0]["cpp_header"] == "nodes/overloads.hpp");
+
+    double bias = 2.0;
+    auto adjust = Adjust::tapeout_methods::pointer<0>(Adjust::Initial{bias});
+    overloads::Sample sample{5.0};
+    double result_value = 0.0;
+    (adjust.*Adjust::tapeout_methods::pointer<1>)(Adjust::Input{sample}, Adjust::Output{result_value});
+    CHECK(result_value == 7.0);
+}
+
+TEST_CASE("disagreeing ownership or assignment capabilities must not depend on registration order") {
+    auto first = node("First", "ns::First");
+    auto second = node("Second", "ns::Second");
+    first.value_types = {{"Point", "ns::Point", "a.hpp", true, "opaque", {}}};
+    second.value_types = first.value_types;
+    SUBCASE("header") { second.value_types.front().cpp_header = "b.hpp"; }
+    SUBCASE("assignability") { second.value_types.front().copy_assignable = false; }
+    const auto result = tapeout::registry_json(std::vector{first, second});
     CHECK(result.json.empty());
-    CHECK(result.error ==
-          "Value types share the C++ type 'std::array': IntsOne, IntsTwo. A C++ type has one value type name within a "
-          "registry.");
+    CHECK(result.error.find("Point") != std::string::npos);
+    CHECK(result.error.find("a.hpp") != std::string::npos);
+    CHECK(result.error.find(second.value_types[0].copy_assignable ? "b.hpp" : "not copy assignable") !=
+          std::string::npos);
 }

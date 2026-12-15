@@ -10,9 +10,11 @@ struct Node {
 #else
     void compute(tapeout::In<double, "gain">, tapeout::Out<double, "output">);
 #endif
-    using tapeout_methods = tapeout::methods<tapeout::init<&Node::init>, tapeout::compute<&Node::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, Node, init), TAPEOUT_METHOD(compute, Node, compute)>;
 };
 
 }  // namespace cf
+
+TAPEOUT_TYPE(cf::Node, "fixture.hpp");
 
 static_assert(tapeout::check_node<cf::Node>());

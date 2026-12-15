@@ -29,16 +29,23 @@ def _port(name: str, access: str, kind: str, typ: str) -> dict[str, str]:
 
 
 def _rich_registry_dict() -> dict[str, Any]:
+    builtin = {"kind": "builtin", "cpp_header": "tapeout/value.hpp", "copy_assignable": True}
+    trading = {"cpp_header": "trading/types.hpp", "copy_assignable": True}
     return {
         "schema_version": 2,
         "types": [
-            {"name": "F64", "cpp_type": "double", "kind": "builtin"},
-            {"name": "F32", "cpp_type": "float", "kind": "builtin"},
-            {"name": "Unit", "cpp_type": "tapeout::Unit", "kind": "builtin"},
-            {"name": "FancyBool", "cpp_type": "tapeout::FancyBool", "kind": "builtin"},
-            {"name": "trading::Price", "cpp_type": "trading::Price", "kind": "opaque"},
-            {"name": "trading::Spread", "cpp_type": "trading::Spread", "kind": "opaque"},
+            {**builtin, "name": "F64", "cpp_type": "double"},
+            {**builtin, "name": "F32", "cpp_type": "float"},
+            {**builtin, "name": "int", "cpp_type": "int"},
+            {**builtin, "name": "Unit", "cpp_type": "tapeout::Unit"},
             {
+                "name": "FancyBool", "cpp_type": "tapeout::FancyBool", "kind": "builtin",
+                "cpp_header": "fancy_bool.hpp", "copy_assignable": True,
+            },
+            {**trading, "name": "trading::Price", "cpp_type": "trading::Price", "kind": "opaque"},
+            {**trading, "name": "trading::Spread", "cpp_type": "trading::Spread", "kind": "opaque"},
+            {
+                **trading,
                 "name": "trading::Quote",
                 "cpp_type": "trading::Quote",
                 "kind": "struct",
@@ -52,9 +59,11 @@ def _rich_registry_dict() -> dict[str, Any]:
             {
                 "name": "Constant",
                 "cpp_type": "ops::Constant",
+                "cpp_header": "nodes.hpp",
                 "has_state": False,
                 "params": {
                     "cpp_type": "ops::ConstantInit",
+                    "cpp_header": "params.hpp",
                     "type": "struct",
                     "fields": [{"name": "value", "type": "f64"}],
                 },
@@ -72,6 +81,7 @@ def _rich_registry_dict() -> dict[str, Any]:
             {
                 "name": "Add",
                 "cpp_type": "ops::Add",
+                "cpp_header": "nodes.hpp",
                 "has_state": False,
                 "methods": [
                     {
@@ -88,6 +98,7 @@ def _rich_registry_dict() -> dict[str, Any]:
             {
                 "name": "Sub",
                 "cpp_type": "ops::Sub",
+                "cpp_header": "nodes.hpp",
                 "has_state": False,
                 "methods": [
                     {
@@ -104,6 +115,7 @@ def _rich_registry_dict() -> dict[str, Any]:
             {
                 "name": "Neg",
                 "cpp_type": "ops::Neg",
+                "cpp_header": "nodes.hpp",
                 "has_state": False,
                 "methods": [
                     {
@@ -119,6 +131,7 @@ def _rich_registry_dict() -> dict[str, Any]:
             {
                 "name": "ClampF64",
                 "cpp_type": "ops::ClampF64",
+                "cpp_header": "nodes.hpp",
                 "has_state": False,
                 "methods": [
                     {
@@ -136,6 +149,7 @@ def _rich_registry_dict() -> dict[str, Any]:
             {
                 "name": "EventLogger",
                 "cpp_type": "ops::EventLogger",
+                "cpp_header": "nodes.hpp",
                 "has_state": True,
                 "methods": [
                     {
@@ -152,6 +166,7 @@ def _rich_registry_dict() -> dict[str, Any]:
             {
                 "name": "BoolAnd",
                 "cpp_type": "ops::BoolAnd",
+                "cpp_header": "nodes.hpp",
                 "has_state": False,
                 "methods": [
                     {
@@ -168,6 +183,7 @@ def _rich_registry_dict() -> dict[str, Any]:
             {
                 "name": "BoolNot",
                 "cpp_type": "ops::BoolNot",
+                "cpp_header": "nodes.hpp",
                 "has_state": False,
                 "methods": [
                     {
@@ -183,6 +199,7 @@ def _rich_registry_dict() -> dict[str, Any]:
             {
                 "name": "BoolToEvent",
                 "cpp_type": "ops::BoolToEvent",
+                "cpp_header": "nodes.hpp",
                 "has_state": False,
                 "methods": [
                     {
@@ -198,6 +215,7 @@ def _rich_registry_dict() -> dict[str, Any]:
             {
                 "name": "SelectF64",
                 "cpp_type": "ops::SelectF64",
+                "cpp_header": "nodes.hpp",
                 "has_state": False,
                 "methods": [
                     {
@@ -215,6 +233,7 @@ def _rich_registry_dict() -> dict[str, Any]:
             {
                 "name": "SelectF32",
                 "cpp_type": "ops::SelectF32",
+                "cpp_header": "nodes.hpp",
                 "has_state": False,
                 "methods": [
                     {
@@ -232,6 +251,7 @@ def _rich_registry_dict() -> dict[str, Any]:
             {
                 "name": "PriceDiff",
                 "cpp_type": "trading::PriceDiff",
+                "cpp_header": "nodes.hpp",
                 "has_state": False,
                 "methods": [
                     {
@@ -248,6 +268,7 @@ def _rich_registry_dict() -> dict[str, Any]:
             {
                 "name": "PriceShift",
                 "cpp_type": "trading::PriceShift",
+                "cpp_header": "nodes.hpp",
                 "has_state": False,
                 "methods": [
                     {
@@ -264,6 +285,7 @@ def _rich_registry_dict() -> dict[str, Any]:
             {
                 "name": "QuoteMid",
                 "cpp_type": "trading::QuoteMid",
+                "cpp_header": "nodes.hpp",
                 "has_state": False,
                 "methods": [
                     {
@@ -577,6 +599,7 @@ def build() -> Graph:
 
         # Commutative + dedups `px + 1.0` and `1.0 + px`
         assert (px + 1.0).ref == (1.0 + px).ref
+        assert (px + 1).ref == (px + 1.0).ref
 
         # Non-commutative reflected `-` swaps operands `(lhs, self)`
         d1 = px - 2.0
