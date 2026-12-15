@@ -45,7 +45,7 @@ TAPEOUT_TEST_LEVEL_SPEC(registry_fixture::Ask)
 namespace registry_fixture {
 
 struct Seed {
-    static Seed init(tapeout::Param<tapeout_test::ConstantInit, "seed">);
+    static Seed init(tapeout::Param<tapeout_test::ConstantInit, "seed">) { return {}; }
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, Seed, init)>;
 };
 
