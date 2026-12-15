@@ -366,9 +366,15 @@ def test_strided_init_copy_checks_only_the_elements_it_reads() -> None:
 
 
 def test_init_can_read_a_copied_buffer_but_not_a_later_instance() -> None:
-    init = MethodSpec("init", "init", True, None, (PortSpec("seed", "read", "scalar", "F64"),))
-    seed = replace(REGISTRY.nodes[0], name="Seed", methods=(init,))
-    registry = replace(REGISTRY, nodes=(*REGISTRY.nodes, seed))
+    init = MethodSpec(
+        kind="init",
+        name="init",
+        is_static=True,
+        event_port=None,
+        ports=(PortSpec(name="seed", access="read", kind="scalar", type="F64"),),
+    )
+    seed = REGISTRY.nodes[0].model_copy(update={"name": "Seed", "methods": (init,)})
+    registry = REGISTRY.model_copy(update={"nodes": (*REGISTRY.nodes, seed)})
     spec = _copy_board()
     constant = Instance("Constant", {})
     seed_input = Ref(PRICES, 3)
@@ -424,7 +430,27 @@ def test_sparse_identical_instances_remain_distinct_and_escape_through_views() -
         dead_params=frozenset({0, 5, 20}),
         unique_names={"9": 2, "constant": 9, "also": 9, "removed": 20},
     )
-    board = check_board(REGISTRY, spec)
+    # Mark Add.output ephemeral explicitly so this test is self-contained on master.
+    add_node = next(n for n in REGISTRY.nodes if n.name == "Add")
+    ephemeral_add = add_node.model_copy(
+        update={
+            "methods": tuple(
+                m.model_copy(
+                    update={
+                        "ports": tuple(
+                            p.model_copy(update={"ephemeral": True}) if p.name == "output" else p
+                            for p in m.ports
+                        )
+                    }
+                )
+                for m in add_node.methods
+            )
+        }
+    )
+    registry = REGISTRY.model_copy(
+        update={"nodes": tuple(ephemeral_add if n.name == "Add" else n for n in REGISTRY.nodes)}
+    )
+    board = check_board(registry, spec)
     assert list(board.nodes) == [9, high, 2]
     assert board.resolve(Ref(VIEW)) == Ref(left)
     assert board.candidates == {right: "F64"}
@@ -579,9 +605,14 @@ def test_duplicate_physical_method_is_not_a_second_instance() -> None:
 
 def test_copy_assignment_is_checked_on_the_selected_field() -> None:
     def registry_without_assignment(name: str) -> RegistrySpec:
-        return replace(REGISTRY, types=tuple(
-            replace(t, copy_assignable=False) if t.name == name else t for t in REGISTRY.types
-        ))
+        return REGISTRY.model_copy(
+            update={
+                "types": tuple(
+                    t.model_copy(update={"copy_assignable": False}) if t.name == name else t
+                    for t in REGISTRY.types
+                )
+            }
+        )
 
     copy = Copy(Ref(BOOKS, 0, ("bid", "price")), Ref(POINTS, 0, ("x",)))
     spec = _copy_board(copy)
@@ -639,13 +670,15 @@ def test_structural_value_requires_a_finite_float(bad: Any) -> None:
 
 
 def test_structural_value_must_fit_the_registered_float_type() -> None:
-    f32 = replace(REGISTRY.type_map()["F64"], name="F32", cpp_type="float")
-    registry = replace(REGISTRY, types=(*REGISTRY.types, f32))
+    f32 = REGISTRY.type_map()["F64"].model_copy(update={"name": "F32", "cpp_type": "float"})
+    registry = REGISTRY.model_copy(update={"types": (*REGISTRY.types, f32)})
     spec = _structural(StructuralConstant("F32", 0.1))
     assert check_board(registry, spec).type_of(Ref(PRICES)) == "F32"
     with pytest.raises(ValueError, match="overflows F32"):
         check_board(registry, _structural(StructuralConstant("F32", 1e100)))
-    wrong = replace(REGISTRY, types=(*REGISTRY.types, replace(f32, cpp_type="double")))
+    wrong = REGISTRY.model_copy(
+        update={"types": (*REGISTRY.types, f32.model_copy(update={"cpp_type": "double"}))}
+    )
     with pytest.raises(ValueError, match="structural constant type"):
         check_board(wrong, spec)
 

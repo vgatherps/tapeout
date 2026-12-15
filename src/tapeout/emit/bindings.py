@@ -240,6 +240,110 @@ class BoundBoard:
         return self._locations.location(ref)[1]
 
 
+def _check_plan_ids(plan: ExecutionPlan, context: str) -> None:
+    """Verify node/event IDs referenced by `plan` are valid and external/internal disjoint."""
+    roles = plan.node_types.values()
+    handlers = (r.event for r in roles if isinstance(r, EventHandler))
+    triggers = (e for r in roles for e in r.triggered_events)
+    for i in chain(
+        plan.node_types, plan.events, plan.events.values(), plan.external_events, handlers, triggers
+    ):
+        if not _valid_id(i):
+            raise ValueError(f"{context} invalid ID {i!r}")
+    if not plan.external_events.isdisjoint(plan.events):
+        raise ValueError(f"{context} events are both external and internal")
+
+
+def _check_plan_call(
+    key: NodeId,
+    frame: EventId | None,
+    spec: BoardSpec,
+    board: BoundBoard,
+    plan: ExecutionPlan,
+    context: str,
+    scheduled: set[NodeId],
+    invoked: set[Method],
+    written: set[EventId],
+    tested: set[EventId],
+    complete: set[NodeId] | None,
+) -> None:
+    """Validate one scheduled NodeItem's binding, handler role, write order, and uniqueness."""
+    if not _valid_id(key):
+        raise ValueError(f"{context} invalid call ID {key!r}")
+    if key in scheduled:
+        raise ValueError(f"{context} duplicate scheduled call {key}")
+    scheduled.add(key)
+    if key not in spec.calls:
+        raise ValueError(f"{context} missing call binding {key}")
+    role = plan.node_types.get(key)
+    if role is None:
+        raise ValueError(f"{context} missing role for call {key}")
+    if isinstance(role, EventHandler) and role.event != frame:
+        raise ValueError(f"{context} call {key} outside handler event {role.event}")
+    if complete is not None:
+        if key not in complete:
+            raise ValueError(f"{context} call {key} absent from propagation")
+        if _handled(role) != _handled(spec.propagation.node_types[key]):
+            raise ValueError(f"{context} call {key} changed handler role")
+    call = spec.calls[key]
+    if call is None:
+        return
+    handler = isinstance(call, Method) and board.methods[key].kind == "event"
+    if isinstance(role, EventHandler) != handler:
+        raise ValueError(f"{context} call {key} has wrong handler role")
+    access = board.access[key]
+    assert access is not None
+    if not tested.isdisjoint(access.triggers):
+        raise ValueError(f"{context} call {key} writes after first event frame")
+    written.update(access.triggers)
+    if isinstance(call, Method):
+        if call in invoked:
+            raise ValueError(f"{context} call {key} duplicates method {call}")
+        invoked.add(call)
+
+
+def _check_plan_frame(
+    event: EventId,
+    frame: EventId | None,
+    spec: BoardSpec,
+    board: BoundBoard,
+    plan: ExecutionPlan,
+    context: str,
+    clears: set[str],
+    active: set[EventId],
+    scheduled: set[NodeId],
+    written: set[EventId],
+    tested: set[EventId],
+) -> None:
+    """Validate an ExecutionFrame opening: nesting, external clearing, or producer precedence."""
+    if not _valid_id(event):
+        raise ValueError(f"{context} invalid event ID {event!r}")
+    if event in active:
+        raise ValueError(f"{context} event {event} nested in its own frame")
+    trigger = spec.events.get(event)
+    if trigger is None:
+        raise ValueError(f"{context} missing event binding {event}")
+    if event in plan.external_events:
+        if frame is not None:
+            raise ValueError(f"{context} external event {event} nested in {frame}")
+        if not isinstance(trigger, ExternalRef) or trigger.name not in clears:
+            raise ValueError(f"{context} must clear external event {event}: {trigger}")
+    else:
+        producer = plan.events.get(event)
+        if producer is None:
+            raise ValueError(f"{context} missing producer for event {event}")
+        if producer not in spec.calls:
+            raise ValueError(f"{context} missing producer call binding {producer}")
+        if event not in written:
+            raise ValueError(f"{context} missing writer before event {event}: {trigger}")
+        if producer not in scheduled:
+            raise ValueError(f"{context} missing producer call {producer} before {event}")
+        writer = board.access[producer]
+        if writer is not None and event not in writer.triggers:
+            raise ValueError(f"{context} producer {producer} does not write {trigger}")
+        tested.add(event)
+
+
 def _check_plan(
     spec: BoardSpec,
     board: BoundBoard,
@@ -250,15 +354,7 @@ def _check_plan(
 ) -> set[NodeId]:
     # An ordering join may be the nominal producer. Every actual writer must run
     # before the first test of the physical flag, even in a different frame.
-    roles = plan.node_types.values()
-    handlers = (r.event for r in roles if isinstance(r, EventHandler))
-    triggers = (e for r in roles for e in r.triggered_events)
-    for i in chain(plan.node_types, plan.events, plan.events.values(), plan.external_events,
-                   handlers, triggers):
-        if not _valid_id(i):
-            raise ValueError(f"{context} invalid ID {i!r}")
-    if not plan.external_events.isdisjoint(plan.events):
-        raise ValueError(f"{context} events are both external and internal")
+    _check_plan_ids(plan, context)
     scheduled: set[NodeId] = set()
     invoked: set[Method] = set()
     written: set[EventId] = set()
@@ -273,69 +369,17 @@ def _check_plan(
             if frame is not None:
                 active.remove(frame)
         elif isinstance(item, NodeItem):
-            key = item.node_id
-            if not _valid_id(key):
-                raise ValueError(f"{context} invalid call ID {key!r}")
-            if key in scheduled:
-                raise ValueError(f"{context} duplicate scheduled call {key}")
-            scheduled.add(key)
-            if key not in spec.calls:
-                raise ValueError(f"{context} missing call binding {key}")
-            role = plan.node_types.get(key)
-            if role is None:
-                raise ValueError(f"{context} missing role for call {key}")
-            if isinstance(role, EventHandler) and role.event != frame:
-                raise ValueError(f"{context} call {key} outside handler event {role.event}")
-            if complete is not None:
-                if key not in complete:
-                    raise ValueError(f"{context} call {key} absent from propagation")
-                if _handled(role) != _handled(spec.propagation.node_types[key]):
-                    raise ValueError(f"{context} call {key} changed handler role")
-            call = spec.calls[key]
-            if call is None:
-                continue
-            handler = isinstance(call, Method) and board.methods[key].kind == "event"
-            if isinstance(role, EventHandler) != handler:
-                raise ValueError(f"{context} call {key} has wrong handler role")
-            access = board.access[key]
-            assert access is not None
-            if not tested.isdisjoint(access.triggers):
-                raise ValueError(f"{context} call {key} writes after first event frame")
-            written.update(access.triggers)
-            if isinstance(call, Method):
-                if call in invoked:
-                    raise ValueError(f"{context} call {key} duplicates method {call}")
-                invoked.add(call)
+            _check_plan_call(
+                item.node_id, frame, spec, board, plan, context,
+                scheduled, invoked, written, tested, complete,
+            )
         elif isinstance(item, ExecutionFrame):
-            event = item.event_id
-            if not _valid_id(event):
-                raise ValueError(f"{context} invalid event ID {event!r}")
-            if event in active:
-                raise ValueError(f"{context} event {event} nested in its own frame")
-            trigger = spec.events.get(event)
-            if trigger is None:
-                raise ValueError(f"{context} missing event binding {event}")
-            if event in plan.external_events:
-                if frame is not None:
-                    raise ValueError(f"{context} external event {event} nested in {frame}")
-                if not isinstance(trigger, ExternalRef) or trigger.name not in clears:
-                    raise ValueError(f"{context} must clear external event {event}: {trigger}")
-            else:
-                producer = plan.events.get(event)
-                if producer is None:
-                    raise ValueError(f"{context} missing producer for event {event}")
-                if producer not in spec.calls:
-                    raise ValueError(f"{context} missing producer call binding {producer}")
-                if event not in written:
-                    raise ValueError(f"{context} missing writer before event {event}: {trigger}")
-                if producer not in scheduled:
-                    raise ValueError(f"{context} missing producer call {producer} before {event}")
-                writer = board.access[producer]
-                if writer is not None and event not in writer.triggers:
-                    raise ValueError(f"{context} producer {producer} does not write {trigger}")
-                tested.add(event)
-            active.add(event)
-            stack.append((event, iter(item.items)))
+            _check_plan_frame(
+                item.event_id, frame, spec, board, plan, context,
+                clears, active, scheduled, written, tested,
+            )
+            active.add(item.event_id)
+            stack.append((item.event_id, iter(item.items)))
         elif not isinstance(item, CutContinuation):
             raise ValueError(f"{context} unknown plan item {item!r}")
     return scheduled
@@ -576,8 +620,8 @@ def _valid_id(i: int) -> bool:
     return type(i) is int and 0 <= i < 2**64
 
 
-def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
-    """Check bindings and construction without sorting or inferring reachability."""
+def _check_board_header(spec: BoardSpec) -> None:
+    """Validate default entry clearing, dead-param owners, unique names, and ID ranges."""
     if not spec.entries:
         raise ValueError("missing default entry")
     if set(next(iter(spec.entries.values())).clears) != spec.externals.keys():
@@ -592,23 +636,19 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
         if not _valid_id(i):
             raise ValueError(f"invalid call or event ID {i!r}")
 
-    types = registry.type_map()
-    fields = {t.name: {f.name: f.type for f in t.fields} for t in registry.types}
-    locations = _Locations(MappingProxyType(_flatten(spec.aliases)), fields)
-    triggers: set[_Trigger] = set()
-    for name, external in spec.externals.items():
-        locations.add(ExternalRef(name), external)
-        triggers.add(ExternalRef(name))
-    for key, buffer in spec.buffers.items():
-        if not isinstance(key, BufferRef):
-            raise ValueError(f"expected BufferRef for owned buffer {key}")
-        _check_root(key)
-        locations.add(key, buffer)
 
+def _register_instances(
+    spec: BoardSpec,
+    registry: RegistrySpec,
+    types: Mapping[str, TypeSpec],
+    locations: _Locations,
+    init: _Construction,
+    triggers: set[_Trigger],
+) -> tuple[dict[int, NodeSpec], dict[Method, MethodSpec], dict[OutputRef, str]]:
+    """Register node instances and structural constants, collecting write ports and candidates."""
     definitions = {node.name: node for node in registry.nodes}
     nodes: dict[int, NodeSpec] = {}
     runtime: dict[Method, MethodSpec] = {}
-    init = _Construction({i: pos for pos, i in enumerate(spec.instances)})
     candidates: dict[OutputRef, str] = {}
     for i, instance in spec.instances.items():
         if not _valid_id(i):
@@ -635,9 +675,16 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
                         triggers.add(output)
                     if port.ephemeral and output not in spec.aliases:
                         candidates[output] = port.type
+    return nodes, runtime, candidates
 
-    _bind_storage(spec, locations, init, types, triggers)
-    _check_reads(locations, spec, nodes, init)
+
+def _bind_output_and_event_triggers(
+    spec: BoardSpec,
+    locations: _Locations,
+    triggers: set[_Trigger],
+    candidates: dict[OutputRef, str],
+) -> dict[_Trigger, EventId]:
+    """Pin exported outputs off-ephemeral and map each physical trigger to a unique EventId."""
     for ref in spec.outputs.values():
         base = locations.location(ref)[0].base
         if isinstance(base, OutputRef):
@@ -653,6 +700,39 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
             raise ValueError(f"invalid trigger for event {event}: {trigger}")
         if (other := events.setdefault(trigger, event)) != event:
             raise ValueError(f"events {other} and {event} share trigger {trigger}")
+    return events
+
+
+def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
+    """Check bindings and construction without sorting or inferring reachability."""
+    # 1. Validate top-level entry clearing, unique names, and ID ranges.
+    _check_board_header(spec)
+
+    # 2. Register externals, owned buffers, and node instances into the location table.
+    types = registry.type_map()
+    fields = {t.name: {f.name: f.type for f in t.fields} for t in registry.types}
+    locations = _Locations(MappingProxyType(_flatten(spec.aliases)), fields)
+    triggers: set[_Trigger] = set()
+    for name, external in spec.externals.items():
+        locations.add(ExternalRef(name), external)
+        triggers.add(ExternalRef(name))
+    for key, buffer in spec.buffers.items():
+        if not isinstance(key, BufferRef):
+            raise ValueError(f"expected BufferRef for owned buffer {key}")
+        _check_root(key)
+        locations.add(key, buffer)
+
+    init = _Construction({i: pos for pos, i in enumerate(spec.instances)})
+    nodes, runtime, candidates = _register_instances(
+        spec, registry, types, locations, init, triggers
+    )
+
+    # 3. Validate storage aliases, init copies, port reads, exported outputs, and event triggers.
+    _bind_storage(spec, locations, init, types, triggers)
+    _check_reads(locations, spec, nodes, init)
+    events = _bind_output_and_event_triggers(spec, locations, triggers, candidates)
+
+    # 4. Bind runtime calls and validate all entry schedules.
     methods, access = _bind_calls(spec, runtime, locations, init.copies, events)
     board = BoundBoard(
         MappingProxyType(nodes), MappingProxyType(methods), MappingProxyType(access),
