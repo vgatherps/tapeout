@@ -1,1 +1,29 @@
-"""Lower sorted execution plans for native code generation."""
+"""C++ board generation for resolved execution plans."""
+
+from tapeout.emit.abi import emit_catalog
+from tapeout.emit.bindings import (
+    BoardSpec,
+    Buffer,
+    BufferRef,
+    Copy,
+    Entry,
+    Instance,
+    Method,
+    Ref,
+    StructuralConstant,
+)
+from tapeout.emit.board import emit_board
+
+__all__ = [
+    "BoardSpec",
+    "Buffer",
+    "BufferRef",
+    "Copy",
+    "Entry",
+    "Instance",
+    "Method",
+    "Ref",
+    "StructuralConstant",
+    "emit_board",
+    "emit_catalog",
+]

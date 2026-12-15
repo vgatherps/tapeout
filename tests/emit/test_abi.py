@@ -1,0 +1,145 @@
+"""Host configuration is validated before constructing any node."""
+
+from pathlib import Path
+
+from tapeout.emit import BoardSpec, Entry, Instance, Ref, StructuralConstant, emit_board
+from tapeout.ir.refs import OutputRef
+from tapeout.registry import load_registry_schema
+from tapeout.sort.types import ExecutionPlan
+from tests.emit import compile_cpp, dump_registry
+
+
+def test_sparse_configuration_and_explicit_selectors(tmp_path: Path) -> None:
+    (tmp_path / "config.hpp").write_text("""\
+#pragma once
+#include <cstdint>
+#include <string>
+#include <tapeout/type.hpp>
+struct Config {
+    std::int64_t low;
+    std::uint64_t high;
+    bool enabled;
+    std::string label;
+    float scale = std::stof(label); // must not run when JSON supplies the field
+    float bias;
+};
+TAPEOUT_TYPE(Config, "config.hpp");
+""")
+    (tmp_path / "configured.hpp").write_text("""\
+#pragma once
+#include <tapeout/node.hpp>
+struct Config;
+struct Configured {
+    inline static int calls = 0;
+    static Configured init(tapeout::Param<Config, "config">, tapeout::Out<double, "out">);
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, Configured, init)>;
+};
+TAPEOUT_TYPE(Configured, "configured.hpp");
+""")
+    node = """\
+#include "configured.hpp"
+#include "config.hpp"
+Configured Configured::init(tapeout::Param<Config, "config"> p, tapeout::Out<double, "out"> out) {
+    ++calls;
+    if (p->low == INT64_MIN && p->high == UINT64_MAX && p->enabled && p->label == "abc")
+        out.set(p->scale - p->bias);
+    return {};
+}
+"""
+    registry = dump_registry(tmp_path, node + """
+#include <nodes/basic.hpp>
+#include <tapeout/registry.hpp>
+#include <iostream>
+
+static const tapeout::Register<Configured> configured{};
+static const tapeout::Register<tapeout_test::Constant> constant{};
+
+int main() { return tapeout::dump_registry(std::cout, std::cerr); }
+""")
+    empty = ExecutionPlan((), {}, {}, frozenset())
+    spec = BoardSpec(
+        instances={
+            9: Instance("Configured", {}),
+            38: Instance("Constant", {}),
+            51: StructuralConstant("F64", 2.0),
+        },
+        externals={},
+        buffers={},
+        events={},
+        calls={},
+        propagation=empty,
+        outputs={"scale": Ref(OutputRef(9, "out")), "quantity": Ref(OutputRef(38, "output"))},
+        entries={"all": Entry(empty, ())},
+        unique_names={"9": 38, "old": 65},
+        dead_params=frozenset({65}),
+    )
+    bundle = emit_board(load_registry_schema(registry), spec, shared=False)
+    assert "TAPEOUT_INIT Board* create_board(" in bundle["create.cpp"]
+    assert "TAPEOUT_INIT static void load_params_0(" in bundle["create.cpp"]
+    bundle["configured.cpp"] = node
+    compile_cpp(
+        tmp_path,
+        r"""
+        #include <tapeout/board.h>
+        #include <tapeout/detail/params.hpp>
+        #include <configured.hpp>
+        #include <cassert>
+        #include <cmath>
+        #include <string>
+        #include <type_traits>
+        static_assert(!std::is_copy_constructible_v<tapeout::detail::Parameters>);
+        static_assert(!std::is_copy_assignable_v<tapeout::detail::Parameters>);
+        static_assert(!std::is_move_constructible_v<tapeout::detail::Parameters>);
+        static_assert(!std::is_move_assignable_v<tapeout::detail::Parameters>);
+        int main() {
+            const auto& d = *tapeout_boards[0];
+            tapeout_error error{};
+            auto create = [&](const std::string& json) {
+                return d.create(json.data(), json.size(), &error);
+            };
+            const std::string cfg = R"({"node_id":9,"value":{"low":-9223372036854775808,)"
+                R"("high":18446744073709551615,"enabled":true,"label":"abc","bias":1,"scale":1.25}})";
+            const std::string qty = R"({"unique_name":"9","value":{"value":"-Infinity"}})";
+            auto* b = create("[" + qty + "," + cfg + R"(,{"unique_name":"old","value":null}])");
+            assert(b && Configured::calls == 1);
+            assert(*static_cast<const double*>(d.output(b, 0).data) == 0.25);
+            assert(*static_cast<const double*>(d.output(b, 1).data) == -INFINITY);
+            d.destroy(b);
+            auto reject = [&](const std::string& json, const char* reason) {
+                error.message[0] = 0;
+                assert(!create(json) && Configured::calls == 1);
+                assert(std::string(error.message).find(reason) != std::string::npos);
+            };
+            const auto both = "[" + cfg + "," + qty;
+            reject("[]", "missing parameter for node 9");
+            reject("{}", "expected parameter array");
+            reject(both + R"(,{"node_id":38,"value":1}])", "duplicate parameter for node 38");
+            reject(both + R"(,{"node_id":51,"value":2}])", "unexpected parameter for node 51");
+            reject(both + R"(,{"node_id":5,"value":0}])", "unexpected parameter for node 5");
+            reject(both + R"(,{"node_id":65,"node_id":65,"value":0}])",
+                   "duplicate parameter field");
+            reject(both + R"(,{"node_id":65,"unique_name":"old","value":0}])",
+                   "one parameter selector");
+            reject(both + R"(,{"node_id":65.0,"value":0}])", "node_id: expected an integer");
+            reject(both + R"(,{"unique_name":"unknown","value":0}])", "unknown parameter name");
+            reject(both + "]" + std::string("\0garbage", 8), "invalid parameter JSON");
+            auto invalid = [&](std::string key, std::string replacement, const char* reason) {
+                auto json = both + "]";
+                json.replace(json.find(key), key.size(), replacement);
+                reject(json, reason);
+            };
+            invalid("-9223372036854775808", "9223372036854775808", "node 9.low");
+            invalid("18446744073709551615", "18446744073709551616", "node 9.high");
+            invalid("18446744073709551615", "-1", "node 9.high");
+            invalid("true", "1", "node 9.enabled");
+            invalid("\"abc\"", "false", "node 9.label");
+            invalid("1.25", "1e39", "node 9.scale: number out of range");
+            invalid("1.25", "true", "node 9.scale: expected a number");
+            invalid("1.25", "1,\"scale\":2", "duplicate parameter field: scale");
+            invalid("scale", "unexpected", "node 9: missing field scale");
+            invalid("-Infinity", "inf", "node 38.value");
+            assert(!d.create(nullptr, 0, nullptr));
+        }
+    """,
+        board=bundle,
+    )

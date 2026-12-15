@@ -1,0 +1,333 @@
+"""Run the real registered methods, including guarded handlers and resolved buffer views."""
+
+import json
+from pathlib import Path
+
+from tapeout.emit import (
+    BoardSpec,
+    Buffer,
+    BufferRef,
+    Copy,
+    Entry,
+    Instance,
+    Method,
+    Ref,
+    emit_board,
+)
+from tapeout.ir.refs import ExternalRef, OutputRef
+from tapeout.registry import load_registry_schema
+from tapeout.sort import (
+    CutContinuation,
+    EventHandler,
+    EventId,
+    ExecutionGraph,
+    NodeId,
+    NodeItem,
+    PlainNode,
+    restrict_to,
+)
+from tests.emit import REGISTRY_PATH, compile_cpp, frame, plan
+
+
+def test_alert_logs_price_and_samples_counter(tmp_path: Path) -> None:
+    tick, reset, price, alert, pulse = map(EventId, range(5))
+    inc, set_count, quote, check, log, add, copy, signal, sample = map(NodeId, range(9))
+    graph = ExecutionGraph(
+        nodes={
+            inc: [],
+            set_count: [inc],
+            quote: [],
+            check: [quote],
+            log: [check],
+            add: [log],
+            copy: [add],
+            signal: [copy],
+            sample: [check, inc, set_count],
+        },
+        node_types={
+            inc: EventHandler(tick),
+            set_count: EventHandler(reset),
+            quote: EventHandler(price),
+            check: PlainNode((alert,)),
+            log: EventHandler(alert),
+            add: PlainNode(),
+            copy: PlainNode(),
+            signal: PlainNode((pulse,)),
+            sample: EventHandler(alert),
+        },
+        events={alert: check, pulse: signal},
+        external_events={tick, reset, price},
+    )
+    ticks = frame(tick, inc)
+    main = plan(
+        graph,
+        ticks,
+        frame(reset, set_count),
+        frame(price, quote, check, frame(alert, log, CutContinuation(), add, copy, signal)),
+        frame(alert, sample),
+    )
+    limit = Ref(OutputRef(0, "output"))
+    count = Ref(OutputRef(1, "value"))
+    fired = OutputRef(2, "alert")
+    last = Ref(OutputRef(3, "last"))
+    stored = BufferRef(0)
+    total = Ref(stored, 0)
+    positive = OutputRef(5, "pulse")
+    ticks_in, reset_in, px = ExternalRef("tick"), ExternalRef("reset"), ExternalRef("px")
+    spec = BoardSpec(
+        instances={
+            0: Instance("Constant", {}),
+            1: Instance("Counter", {"trigger": Ref(ticks_in), "new_value": Ref(reset_in)}),
+            2: Instance("ThresholdAlert", {"threshold": limit, "value": Ref(px)}),
+            3: Instance("EventLogger", {"log": Ref(fired)}),
+            4: Instance("Add", {"a": last, "b": limit}),
+            5: Instance("Pulse", {"input": total}),
+            6: Instance("EventLogger", {"log": count}),
+        },
+        externals={"tick": "Unit", "reset": "F64", "px": "F64"},
+        buffers={stored: Buffer("F64", 1)},
+        calls={
+            inc: Method(1, "on_increment"),
+            set_count: Method(1, "on_reset"),
+            quote: None,
+            check: Method(2, "compute"),
+            log: Method(3, "on_log"),
+            add: Method(4, "compute"),
+            copy: Copy(Ref(OutputRef(4, "output")), total),
+            signal: Method(5, "compute"),
+            sample: Method(6, "on_log"),
+        },
+        events={tick: ticks_in, reset: reset_in, price: px, alert: fired, pulse: positive},
+        outputs={
+            "count": count,
+            "plain count": count,
+            "last": last,
+            "total": total,
+            "sample": Ref(OutputRef(6, "last")),
+            "price": Ref(OutputRef(2, "output")),
+        },
+        output_events={"count": ticks_in, "last": fired, "total": positive, "price": px},
+        propagation=main,
+        entries={
+            "all": Entry(main, ("tick", "reset", "px")),
+            "ticks only": Entry(plan(restrict_to(graph, {inc}), ticks), ("tick",)),
+        },
+    )
+    files = emit_board(load_registry_schema(REGISTRY_PATH), spec, shared=False, chunks_per_tu=1)
+    compile_cpp(tmp_path, r"""
+        #include <host.hpp>
+        #include <cmath>
+
+        int main() {
+            const auto& d = lookup("board");
+            auto params = R"([{"node_id":0,"value":{"value":10}},{"node_id":1,"value":4}])";
+            Host a(d, params), b(d, params);
+            auto tick = a.input("tick"), px = a.input("px"), reset = b.input("reset");
+            auto count = a.output("count"), last = a.output("last"), total = a.output("total");
+            auto price = a.output("price"), sample = a.output("sample");
+            auto plain = a.output("plain count");
+            assert(plain.data == count.data && !plain.fired);
+            assert(d.input(a.board, d.input_count).data == nullptr);
+            assert(d.output(a.board, d.output_count).data == nullptr);
+            auto missing = d.input(nullptr, 0);
+            assert(!missing.data && !missing.flag && !missing.pending);
+            assert(!missing.board && !missing.cleanup);
+            auto view = d.output(nullptr, 0);
+            assert(!view.data && !view.fired);
+
+            // Propagation ignores both guards but skips the handlers and clears the pulse.
+            assert(value(count) == 4 && value(last) == 0 && value(total) == 10);
+            assert(std::isnan(value(price)) && !*last.fired && !*total.fired);
+            *static_cast<double*>(px.data) = 12;
+            assert(!*price.fired);
+            tapeout_mark(tick);
+            tapeout_mark(px);
+            assert(*price.fired && std::isnan(value(price)) && value(count) == 4);
+
+            a.run("ticks only");
+            assert(value(count) == 5 && *count.fired && *price.fired);
+            assert(value(last) == 0 && !*last.fired);
+            a.run(); // clean up only the tick; price is still marked
+            assert(!*count.fired && *price.fired && *last.fired && *total.fired);
+            assert(value(last) == 12 && value(total) == 22 && value(sample) == 5);
+
+            *static_cast<double*>(reset.data) = 9;
+            tapeout_mark(reset);
+            b.run();
+            assert(value(b.output("count")) == 9 && value(b.output("last")) == 0);
+            assert(!*b.output("last").fired && value(count) == 5 && *last.fired);
+
+            *static_cast<double*>(px.data) = 8; // only a mark causes cleanup
+            assert(*last.fired && *total.fired && *price.fired && value(price) == 12);
+            tapeout_mark(tick);
+            assert(!*last.fired && !*total.fired && !*price.fired);
+            a.run();
+            assert(value(count) == 6 && !*last.fired && value(sample) == 5);
+            tapeout_mark(px);
+            a.run();
+            assert(value(price) == 8 && *price.fired && !*last.fired);
+            assert(value(last) == 12 && value(total) == 22 && value(sample) == 5);
+            d.cleanup(a.board);
+            assert(!*price.fired);
+
+            *static_cast<double*>(px.data) = 15;
+            tapeout_mark(px);
+            a.run();
+            assert(value(last) == 15 && value(sample) == 6 && *last.fired);
+            d.cleanup(a.board);
+            assert(!*last.fired && !*total.fired);
+        }
+    """, board=files)
+
+
+def test_throwing_producer_does_not_replay_its_trigger(tmp_path: Path) -> None:
+    (tmp_path / "signal.hpp").write_text("""
+        #pragma once
+        #include <tapeout/node.hpp>
+        struct Cell {
+            Cell() = default;
+            Cell(const Cell&) = delete;
+            Cell& operator=(const Cell&) = default;
+            explicit Cell(int n) : value(n) {}
+            int value;
+        };
+        template<> struct tapeout::ValueSpec<Cell> {
+            static Cell invalid() noexcept { return Cell(-1); }
+            static void invalidate(Cell& c) noexcept { c.value = -1; }
+            static bool is_valid(const Cell& c) noexcept { return c.value >= 0; }
+        };
+        struct Signal {
+            static void compute(tapeout::In<double, "x"> x,
+                                tapeout::EphemeralOut<Cell, "sample"> sample,
+                                tapeout::EventOut<double, "edge"> edge) {
+                sample.set(Cell(5));
+                if (*x > 0) {
+                    *edge = *x;
+                    edge.trigger();
+                    throw 1;
+                }
+            }
+            using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Signal, compute)>;
+        };
+    """)
+    raw = json.loads(REGISTRY_PATH.read_text())
+    raw["types"].append({
+        "name": "Cell", "cpp_type": "Cell", "kind": "opaque",
+        "cpp_header": "signal.hpp", "copy_assignable": True,
+    })
+    raw["nodes"].append({
+        "name": "Signal", "cpp_type": "Signal", "cpp_header": "signal.hpp",
+        "methods": [{"name": "compute", "kind": "compute", "static": True, "ports": [
+            {"name": "x", "type": "F64", "kind": "scalar", "access": "read"},
+            {"name": "sample", "type": "Cell", "kind": "scalar", "access": "write",
+             "ephemeral": True},
+            {"name": "edge", "type": "F64", "kind": "event", "access": "write"},
+        ]}],
+    })
+    fire, log = NodeId(0), NodeId(1)
+    event = EventId(1)
+    graph = ExecutionGraph(
+        nodes={fire: [], log: [fire]},
+        node_types={fire: PlainNode((event,)), log: EventHandler(event)},
+        events={event: fire},
+    )
+    main = plan(graph, NodeItem(fire), CutContinuation(), frame(event, log))
+    edge, cells = OutputRef(0, "edge"), BufferRef(0)
+    spec = BoardSpec(
+        instances={
+            0: Instance("Signal", {"x": Ref(ExternalRef("x"))}),
+            1: Instance("EventLogger", {"log": Ref(edge)}),
+        },
+        externals={"x": "F64"}, buffers={cells: Buffer("Cell", 2)},
+        in_place={OutputRef(0, "sample"): Ref(cells, 0)},
+        calls={fire: Method(0, "compute"), log: Method(1, "on_log")},
+        events={event: edge}, entries={"all": Entry(main, ("x",))}, propagation=main,
+        outputs={"last": Ref(OutputRef(1, "last")), "cells": Ref(cells)},
+        output_events={"last": edge},
+    )
+    files = emit_board(load_registry_schema(raw), spec, shared=False, chunks_per_tu=1)
+    compile_cpp(tmp_path, """
+        #include <host.hpp>
+        #include <signal.hpp>
+        int main() {
+            Host host(lookup("board"));
+            auto x = host.input("x");
+            auto last = host.output("last");
+            auto cells = static_cast<const Cell*>(host.output("cells").data);
+            assert(cells[0].value == 5 && cells[1].value == -1);
+            *static_cast<double*>(x.data) = 9;
+            tapeout_mark(x);
+            tapeout_error error{};
+            assert(!host.group("all").run(host.board, &error));
+            assert(error.message[0] && *last.fired);
+            *static_cast<double*>(x.data) = -1;
+            tapeout_mark(x);
+            assert(!*last.fired);
+            host.run();
+            assert(value(last) == 0);
+        }
+    """, board=files)
+
+
+def test_strided_books_nested_prices_and_in_place_sum(tmp_path: Path) -> None:
+    update = EventId(0)
+    feed, gather, mid, add = map(NodeId, range(4))
+    graph = ExecutionGraph(external_events={update})
+    graph.add_node(feed)
+    graph.set_node_type(feed, EventHandler(update))
+    graph.add_node(gather, [feed])
+    graph.add_node(mid, [gather])
+    graph.add_node(add, [gather, mid])
+    main = plan(graph, frame(update, feed, gather, CutContinuation(), mid, add))
+    books, sums = BufferRef(0), BufferRef(1)
+    bid = Ref(books, 1, ("bid", "price"))
+    result = OutputRef(1, "output")
+    source = ExternalRef("feed")
+    spec = BoardSpec(
+        instances={
+            0: Instance("MidPrice", {"bbo": Ref(books, 4)}),
+            1: Instance("Add", {"a": bid, "b": Ref(OutputRef(0, "mid"))}),
+        },
+        externals={"feed": Buffer("BBO", 3)},
+        buffers={books: Buffer("BBO", 5), sums: Buffer("F64", 2)},
+        calls={
+            feed: None,
+            gather: Copy(Ref(source, 0), Ref(books, 1), count=2, source_stride=2, target_stride=3),
+            mid: Method(0, "compute"),
+            add: Method(1, "compute"),
+        },
+        events={update: source},
+        outputs={
+            "books": Ref(books), "view": Ref(books), "bid": bid,
+            "sums": Ref(sums), "sum": Ref(result),
+        },
+        in_place={result: Ref(sums, 1)},
+        entries={"all": Entry(main, ("feed",))},
+        propagation=main,
+    )
+    files = emit_board(load_registry_schema(REGISTRY_PATH), spec, shared=False)
+    compile_cpp(tmp_path, """
+        #include <host.hpp>
+        #include <nodes/structs.hpp>
+        #include <cmath>
+
+        int main() {
+            Host host(lookup("board"));
+            auto input = host.input("feed");
+            auto bid = host.output("bid"), sum = host.output("sum");
+            auto books = static_cast<const tapeout_test::BBO*>(host.output("books").data);
+            assert(host.output("view").data == books && host.api.outputs[1].count == 5);
+            auto sums = static_cast<const double*>(host.output("sums").data);
+            assert(named(host.api.inputs[0].type, "BBO") && host.api.inputs[0].count == 3);
+            assert(std::isnan(value(bid)) && std::isnan(value(sum)));
+            auto feed = static_cast<tapeout_test::BBO*>(input.data);
+            feed[0] = {{7, 1}, {9, 2}};
+            feed[1] = {{99, 3}, {101, 4}};
+            feed[2] = {{20, 5}, {24, 6}};
+            tapeout_mark(input);
+            host.run();
+            assert(value(bid) == 7 && books[4].ask.size == 6);
+            assert(std::isnan(books[2].bid.price) && std::isnan(sums[0]));
+            assert(sums[1] == 29 && sum.data == &sums[1]);
+        }
+    """, board=files)
