@@ -122,6 +122,88 @@ class ResolvedNodePorts:
     param_port_name: str | None = None
 
 
+def _register_param_port(
+    node: NodeSpec,
+    port: PortSpec,
+    current_param: str | None,
+    disallowed_input_names: frozenset[str],
+) -> str:
+    if port.access != "read":
+        raise ValueError(f"node '{node.name}' param port '{port.name}' must have access='read'")
+    if port.name == "graph":
+        raise ValueError(f"node '{node.name}' param port 'graph' collides with reserved kwarg")
+    if port.name in disallowed_input_names:
+        raise ValueError(
+            f"node '{node.name}' param port {port.name!r} collides with generated type/param symbol"
+        )
+    if node.params is None:
+        raise ValueError(
+            f"node '{node.name}' declares param port {port.name!r} without node.params"
+        )
+    if port.type != node.params.type:
+        raise ValueError(
+            f"node '{node.name}' param port '{port.name}' type {port.type!r} "
+            f"does not match node.params.type {node.params.type!r}"
+        )
+    if current_param is not None and current_param != port.name:
+        raise ValueError(
+            f"node '{node.name}' declares multiple param port names: "
+            f"{current_param!r} vs {port.name!r}"
+        )
+    return port.name
+
+
+def _register_read_port(
+    node: NodeSpec,
+    port: PortSpec,
+    scalar_inputs: dict[str, PortSpec],
+    event_inputs: dict[str, PortSpec],
+    disallowed_input_names: frozenset[str],
+) -> None:
+    if port.name == "graph":
+        raise ValueError(f"node '{node.name}' input port 'graph' collides with reserved kwarg")
+    if port.name in disallowed_input_names:
+        raise ValueError(
+            f"node '{node.name}' input port {port.name!r} collides with generated type/param symbol"
+        )
+    if port.kind == "scalar":
+        target, other = scalar_inputs, event_inputs
+    elif port.kind == "event_payload":
+        target, other = event_inputs, scalar_inputs
+    else:
+        raise ValueError(
+            f"node '{node.name}' read port '{port.name}' has unsupported codegen kind {port.kind!r}"
+        )
+    if port.name in other:
+        raise ValueError(f"node '{node.name}' port '{port.name}' mixes scalar and event_payload")
+    prev = target.get(port.name)
+    if prev is not None and prev != port:
+        raise ValueError(
+            f"node '{node.name}' read port '{port.name}' inconsistent across methods: "
+            f"{prev!r} vs {port!r}"
+        )
+    target[port.name] = port
+
+
+def _register_write_port(
+    node: NodeSpec,
+    port: PortSpec,
+    outputs: dict[str, PortSpec],
+) -> None:
+    if port.kind not in ("scalar", "event"):
+        raise ValueError(
+            f"node '{node.name}' write port '{port.name}' has unsupported codegen "
+            f"kind {port.kind!r}"
+        )
+    prev = outputs.get(port.name)
+    if prev is not None and prev != port:
+        raise ValueError(
+            f"node '{node.name}' write port '{port.name}' inconsistent across methods: "
+            f"{prev!r} vs {port!r}"
+        )
+    outputs[port.name] = port
+
+
 def resolve_node_ports(
     node: NodeSpec,
     known_types: set[str],
@@ -134,89 +216,25 @@ def resolve_node_ports(
     outputs: dict[str, PortSpec] = {}
     param_port_name: str | None = None
 
+    # 1. Partition ports across methods into param, scalar/event inputs, and outputs.
     for method in node.methods:
         for port in method.ports:
             require_python_identifier(port.name, context=f"node '{node.name}' port")
             if port.is_param:
-                if port.access != "read":
-                    raise ValueError(
-                        f"node '{node.name}' param port '{port.name}' must have access='read'"
-                    )
-                if port.name == "graph":
-                    raise ValueError(
-                        f"node '{node.name}' param port 'graph' collides with reserved kwarg"
-                    )
-                if port.name in disallowed_input_names:
-                    raise ValueError(
-                        f"node '{node.name}' param port {port.name!r} collides with generated "
-                        f"type/param symbol"
-                    )
-                if node.params is None:
-                    raise ValueError(
-                        f"node '{node.name}' declares param port {port.name!r} without node.params"
-                    )
-                if port.type != node.params.type:
-                    raise ValueError(
-                        f"node '{node.name}' param port '{port.name}' type {port.type!r} "
-                        f"does not match node.params.type {node.params.type!r}"
-                    )
-                if param_port_name is not None and param_port_name != port.name:
-                    raise ValueError(
-                        f"node '{node.name}' declares multiple param port names: "
-                        f"{param_port_name!r} vs {port.name!r}"
-                    )
-                param_port_name = port.name
+                param_port_name = _register_param_port(
+                    node, port, param_port_name, disallowed_input_names
+                )
                 continue
-
             if port.type not in known_types:
                 raise ValueError(
                     f"node '{node.name}' port '{port.name}' references unknown type {port.type!r}"
                 )
-
             if port.access == "read":
-                if port.name == "graph":
-                    raise ValueError(
-                        f"node '{node.name}' input port 'graph' collides with reserved kwarg"
-                    )
-                if port.name in disallowed_input_names:
-                    raise ValueError(
-                        f"node '{node.name}' input port {port.name!r} collides with generated "
-                        f"type/param symbol"
-                    )
-                if port.kind == "scalar":
-                    target, other = scalar_inputs, event_inputs
-                elif port.kind == "event_payload":
-                    target, other = event_inputs, scalar_inputs
-                else:
-                    raise ValueError(
-                        f"node '{node.name}' read port '{port.name}' has unsupported codegen "
-                        f"kind {port.kind!r}"
-                    )
-                if port.name in other:
-                    raise ValueError(
-                        f"node '{node.name}' port '{port.name}' mixes scalar and event_payload"
-                    )
-                prev = target.get(port.name)
-                if prev is not None and prev != port:
-                    raise ValueError(
-                        f"node '{node.name}' read port '{port.name}' inconsistent across methods: "
-                        f"{prev!r} vs {port!r}"
-                    )
-                target[port.name] = port
+                _register_read_port(node, port, scalar_inputs, event_inputs, disallowed_input_names)
             else:
-                if port.kind not in ("scalar", "event"):
-                    raise ValueError(
-                        f"node '{node.name}' write port '{port.name}' has unsupported codegen "
-                        f"kind {port.kind!r}"
-                    )
-                prev = outputs.get(port.name)
-                if prev is not None and prev != port:
-                    raise ValueError(
-                        f"node '{node.name}' write port '{port.name}' inconsistent across methods: "
-                        f"{prev!r} vs {port!r}"
-                    )
-                outputs[port.name] = port
+                _register_write_port(node, port, outputs)
 
+    # 2. Enforce param/input/output non-overlap and multi-output reserved member names.
     if node.params is not None and param_port_name is None:
         raise ValueError(
             f"node '{node.name}' declares params without a corresponding param port in methods"
@@ -227,13 +245,11 @@ def resolve_node_ports(
         raise ValueError(
             f"node '{node.name}' param port {param_port_name!r} collides with an input port"
         )
-
     overlap = (set(scalar_inputs) | set(event_inputs)) & set(outputs)
     if overlap:
         raise ValueError(
             f"node '{node.name}' port(s) {sorted(overlap)!r} appear as both read and write"
         )
-
     if len(outputs) > 1:
         for out_name in outputs:
             if out_name.startswith("_") or out_name in RESERVED_NODE_OUTPUT_PORTS:

@@ -1,4 +1,4 @@
-"""Strict RFC-8259 JSON loading and compact typed field validators."""
+"""Strict RFC-8259 JSON loading and finite-float overflow checking."""
 
 from __future__ import annotations
 
@@ -65,9 +65,7 @@ def load_strict_json_object(
     data: Any
     if isinstance(source, Path):
         data = loads_strict_json(
-            source.read_text(encoding="utf-8"),
-            context=context,
-            error_cls=error_cls,
+            source.read_text(encoding="utf-8"), context=context, error_cls=error_cls
         )
     elif isinstance(source, str):
         data = loads_strict_json(source, context=context, error_cls=error_cls)
@@ -77,73 +75,6 @@ def load_strict_json_object(
     if not isinstance(data, Mapping):
         raise error_cls(f"{context} root must be an object, got {type(data).__name__}")
     return data
-
-
-def require_mapping(
-    raw: Any,
-    *,
-    context: str,
-    error_cls: type[Exception] = ValueError,
-) -> Mapping[str, Any]:
-    if not isinstance(raw, Mapping):
-        raise error_cls(f"{context} must be an object, got {type(raw).__name__}")
-    return raw
-
-
-def require_list(
-    raw: Any,
-    *,
-    context: str,
-    non_empty: bool = False,
-    error_cls: type[Exception] = ValueError,
-) -> list[Any]:
-    if not isinstance(raw, list):
-        raise error_cls(f"{context} must be a list, got {type(raw).__name__}")
-    if non_empty and not raw:
-        raise error_cls(f"{context} must be a non-empty list")
-    return raw
-
-
-def require_str(
-    raw: Any,
-    *,
-    context: str,
-    non_empty: bool = True,
-    error_cls: type[Exception] = ValueError,
-) -> str:
-    if not isinstance(raw, str):
-        raise error_cls(f"{context} must be a string, got {type(raw).__name__}")
-    if non_empty and not raw:
-        raise error_cls(f"{context} must be a non-empty string")
-    return raw
-
-
-def require_bool(
-    raw: Any,
-    *,
-    context: str,
-    error_cls: type[Exception] = ValueError,
-) -> bool:
-    if not isinstance(raw, bool):
-        raise error_cls(f"{context} must be a bool, got {raw!r}")
-    return raw
-
-
-def require_int(
-    raw: Any,
-    *,
-    context: str,
-    min_value: int | None = None,
-    max_value: int | None = None,
-    error_cls: type[Exception] = ValueError,
-) -> int:
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        raise error_cls(f"{context} must be an integer, got {raw!r}")
-    if min_value is not None and raw < min_value:
-        raise error_cls(f"{context} must be >= {min_value}, got {raw!r}")
-    if max_value is not None and raw > max_value:
-        raise error_cls(f"{context} must be <= {max_value}, got {raw!r}")
-    return raw
 
 
 def checked_finite_float(

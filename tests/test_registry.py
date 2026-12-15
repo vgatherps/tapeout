@@ -535,3 +535,149 @@ def test_node_method_port_tensor_and_ephemeral_rules() -> None:
     assert agg_t.is_aggregate and agg_t.is_tensor
     assert out_ev.is_tensor and out_ev.is_event
     assert isinstance(rich.types[0], TypeSpec)
+
+
+def test_unified_v2_cpp_headers_copy_assignable_and_single_writer_ephemeral() -> None:
+    payload = _base_registry(
+        types=[
+            {
+                "name": "F64",
+                "cpp_type": "double",
+                "kind": "builtin",
+                "cpp_header": "tapeout/types.hpp",
+                "copy_assignable": True,
+            },
+            {
+                "name": "Handle",
+                "cpp_type": "app::Handle",
+                "kind": "opaque",
+                "cpp_header": "app/handle.hpp",
+                "copy_assignable": False,
+            },
+        ],
+        nodes=[
+            _minimal_node(
+                "Producer",
+                cpp_header="app/producer.hpp",
+                params={
+                    "cpp_type": "app::ProducerCfg",
+                    "type": "struct",
+                    "cpp_header": "app/producer_cfg.hpp",
+                    "fields": [{"name": "gain", "type": "f64"}],
+                },
+                methods=[
+                    {
+                        "kind": "init",
+                        "name": "init",
+                        "static": True,
+                        "ports": [
+                            {"name": "cfg", "access": "read", "kind": "param", "type": "struct"}
+                        ],
+                    },
+                    {
+                        "kind": "compute",
+                        "name": "compute",
+                        "static": True,
+                        "ports": [
+                            {
+                                "name": "out",
+                                "access": "write",
+                                "kind": "scalar",
+                                "type": "F64",
+                                "ephemeral": True,
+                            }
+                        ],
+                    },
+                ],
+            )
+        ],
+    )
+    spec = load_registry_schema(payload)
+    assert spec.types[0].cpp_header == "tapeout/types.hpp"
+    assert spec.types[1].copy_assignable is False
+    assert spec.nodes[0].cpp_header == "app/producer.hpp"
+    assert spec.nodes[0].params is not None
+    assert spec.nodes[0].params.cpp_header == "app/producer_cfg.hpp"
+
+    # Relative header path validation rejects absolute paths and '..' traversal.
+    for bad_header in ("/etc/passwd", "../secret.hpp", 'bad"quote.hpp', "bad\\slash.hpp"):
+        with pytest.raises(RegistryError, match="invalid cpp_header"):
+            load_registry_schema(
+                _base_registry(nodes=[_minimal_node("BadHdr", cpp_header=bad_header)])
+            )
+
+    # Scalar params must not declare cpp_header.
+    with pytest.raises(RegistryError, match="scalar params must not declare cpp_header"):
+        load_registry_schema(
+            _base_registry(
+                nodes=[
+                    _minimal_node(
+                        "BadScalarHdr",
+                        params={"cpp_type": "double", "type": "f64", "cpp_header": "x.hpp"},
+                        methods=[
+                            {
+                                "kind": "init",
+                                "name": "init",
+                                "static": True,
+                                "ports": [
+                                    {
+                                        "name": "p",
+                                        "access": "read",
+                                        "kind": "param",
+                                        "type": "f64",
+                                    }
+                                ],
+                            }
+                        ],
+                    )
+                ]
+            )
+        )
+
+    # Ephemeral outputs may only have a single writer method.
+    with pytest.raises(RegistryError, match="only one writer"):
+        load_registry_schema(
+            _base_registry(
+                nodes=[
+                    _minimal_node(
+                        "TwoWriters",
+                        methods=[
+                            {
+                                "kind": "compute",
+                                "name": "compute",
+                                "static": True,
+                                "ports": [
+                                    {
+                                        "name": "out",
+                                        "access": "write",
+                                        "kind": "scalar",
+                                        "type": "F64",
+                                        "ephemeral": True,
+                                    }
+                                ],
+                            },
+                            {
+                                "kind": "event",
+                                "name": "on_tick",
+                                "static": True,
+                                "ports": [
+                                    {
+                                        "name": "tick",
+                                        "access": "read",
+                                        "kind": "event_payload",
+                                        "type": "Unit",
+                                    },
+                                    {
+                                        "name": "out",
+                                        "access": "write",
+                                        "kind": "scalar",
+                                        "type": "F64",
+                                        "ephemeral": True,
+                                    },
+                                ],
+                            },
+                        ],
+                    )
+                ]
+            )
+        )
