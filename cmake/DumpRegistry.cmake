@@ -1,0 +1,8 @@
+cmake_path(GET OUTPUT PARENT_PATH directory)
+file(MAKE_DIRECTORY "${directory}")
+execute_process(COMMAND "${PROGRAM}" OUTPUT_FILE "${OUTPUT}.tmp" RESULT_VARIABLE status)
+if(NOT status STREQUAL "0")
+    file(REMOVE "${OUTPUT}.tmp")
+    message(FATAL_ERROR "${PROGRAM} failed to dump the registry: ${status}")
+endif()
+file(RENAME "${OUTPUT}.tmp" "${OUTPUT}")

@@ -147,17 +147,6 @@ endfunction()
 tapeout_test_node_library(tapeout_test_nodes nodes/basic.cpp nodes/structs.cpp)
 tapeout_test_node_library(tapeout_test_dup_nodes nodes/duplicate.cpp)
 
-# tapeout_dump_program(<name> [node library]) builds a dump program; tapeout_expect_output(<name> <args>) runs it
-# through expect_program_output.cmake.
-function(tapeout_dump_program name)
-    add_executable(${name})
-    target_link_libraries(${name} PRIVATE tapeout_dump_registry_main)
-    if(ARGN)
-        target_link_libraries(${name} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${ARGN}>")
-    endif()
-    tapeout_test_target(${name})
-endfunction()
-
 function(tapeout_expect_output name)
     add_test(NAME ${name}
         COMMAND ${CMAKE_COMMAND} "-DPROGRAM=$<TARGET_FILE:${name}>" ${ARGN}

@@ -24,6 +24,28 @@ Tests use the checked-in example registry by default. To use a fresh dump, run
 `build/cpp/tests/dump_test_registry > build/nodes.json`
 and set `TAPEOUT_TEST_REGISTRY=build/nodes.json`.
 
+## Building a node library in another project
+
+Add Tapeout before the directory that defines your nodes. Tapeout's own tests are on by default
+only in a top-level build. Only `TAPEOUT_BUILD_TESTS` needs doctest. A registry-only build
+with tests off doesn't need Python.
+
+```cmake
+add_subdirectory(tapeout)
+tapeout_add_node_library(
+    TARGET my_nodes
+    SOURCES nodes/basic.cpp nodes/structs.cpp
+    REGISTRY generated/nodes.json
+    PYTHON_MODULE generated/my_nodes.py)
+target_include_directories(my_nodes PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+```
+
+`my_nodes` is a position-independent static library. The default build (or `--target my_nodes_generate`)
+links the whole archive into a dump program and writes the v2 registry and Python module.
+Output paths are absolute or relative to the calling directory's build directory. Omit
+`PYTHON_MODULE` for a registry-only build. Otherwise, set `Python3_EXECUTABLE` to a Python 3.12+
+interpreter with the dependencies in `pyproject.toml`. The generator runs from this checkout.
+
 ## Declaring and registering C++ nodes
 
 Include `<tapeout/node.hpp>` in the public header. Inside a node, list its methods in call-table order:
