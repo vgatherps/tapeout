@@ -9,12 +9,12 @@ from dataclasses import dataclass
 from tapeout.sort._event_index import _FramePathIndex
 from tapeout.sort.live_tracker import LiveVariableTracker
 from tapeout.sort.scheduler import (
-    _DEFAULT_HEADROOM_CONFIG,
-    FscHeadroomScheduler,
-    HeadroomConfig,
+    _DEFAULT_WAVEFRONT_CONFIG,
     Scheduler,
     SchedulerFactory,
     SortView,
+    WavefrontConfig,
+    WavefrontScheduler,
 )
 from tapeout.sort.types import (
     CutContinuation,
@@ -65,26 +65,8 @@ class SortStats:
     maintenance_edge_ops: int = 0
 
 
-<<<<<<< HEAD
 def _validate_nodes_and_deps(graph: ExecutionGraph) -> None:
     """Verify node/node_types parity and that every dependency target exists."""
-=======
-def validate_graph(graph: ExecutionGraph) -> None:
-    """Validate structural graph invariants before sorting.
-
-    Enforces all pre-sort checks:
-    1. Every node in `graph.nodes` has an entry in `graph.node_types` (and vice versa),
-       and every dependency references an existing node in `graph.nodes`.
-    2. Every `EventHandler`'s event exists in `graph.events` or `graph.external_events`.
-    3. Every triggered event on any node exists in `graph.events` or `graph.external_events`.
-    4. Every registered internal event's producer exists in `graph.nodes`, actually
-       triggers that event, and is not also registered as an external event.
-    5. Every `ExecutionHints.weight` is a non-negative `int` (excluding `bool`).
-    6. All keys in `graph.node_outputs` and `graph.edge_consumers` exist in `graph.nodes`,
-       and each `EdgeId` is produced by at most one `NodeId`.
-    """
-    # 1. Node dependencies and node_types coverage.
->>>>>>> 9eea59b (feat(sort): add O(1) LiveVariableTracker and session-isolated FscHeadroomScheduler)
     for node_id, deps in graph.nodes.items():
         if node_id not in graph.node_types:
             raise SortError(f"Node {node_id} is missing from node_types")
@@ -138,13 +120,8 @@ def _validate_hints_and_edges(graph: ExecutionGraph) -> None:
                 "(must be a non-negative int)"
             )
 
-<<<<<<< HEAD
-    for node_id in graph.node_outputs:
-=======
-    # 6. Data-edge metadata keys belong to graph.nodes; each EdgeId has <= 1 producer.
     edge_producer: dict[EdgeId, NodeId] = {}
     for node_id, outputs in graph.node_outputs.items():
->>>>>>> 9eea59b (feat(sort): add O(1) LiveVariableTracker and session-isolated FscHeadroomScheduler)
         if node_id not in graph.nodes:
             raise SortError(f"Node {node_id} in node_outputs is missing from nodes")
         for edge_id in outputs:
@@ -318,6 +295,9 @@ class _SortView:
     def cut_epoch(self) -> int:
         return self._cut_tracker.cut_epoch
 
+    def weight_since_last_cut(self) -> int:
+        return self._cut_tracker.weight_since_last_cut
+
     def live_count(self) -> int:
         return self._live_tracker.count_live()
 
@@ -327,11 +307,17 @@ class _SortView:
     def compute_delta(self, node: NodeId) -> int:
         return self._live_tracker.compute_delta(node)
 
+    def storage_frontier_delta(self, node: NodeId) -> int:
+        return self._live_tracker.storage_frontier_delta(node)
+
     def consumes_live(self, node: NodeId) -> bool:
         return self._live_tracker.consumes_live(node)
 
     def is_retiring_or_consumes_live(self, node: NodeId) -> bool:
         return self._live_tracker.is_retiring_or_consumes_live(node)
+
+    def drain_dirty_nodes(self) -> tuple[NodeId, ...]:
+        return self._live_tracker.drain_dirty_nodes()
 
 
 class _ActiveFrame:
@@ -697,21 +683,21 @@ class _SortEngine:
 
 def _resolve_scheduler(
     scheduler: Scheduler | SchedulerFactory | None,
-    headroom_config: HeadroomConfig = _DEFAULT_HEADROOM_CONFIG,
+    wavefront_config: WavefrontConfig = _DEFAULT_WAVEFRONT_CONFIG,
 ) -> Scheduler:
     if scheduler is None:
-        resolved: Scheduler = FscHeadroomScheduler(config=headroom_config)
+        resolved: Scheduler = WavefrontScheduler(config=wavefront_config)
     elif callable(scheduler):
         resolved = scheduler()
     else:
         resolved = scheduler
 
-    if isinstance(resolved, FscHeadroomScheduler):
+    if isinstance(resolved, WavefrontScheduler):
         if resolved._bound_to_sort:
             raise SortError(
                 f"{resolved.name} instances are single-use and cannot be reused across "
-                "sorts; pass FscHeadroomPolicy(...) or a zero-argument SchedulerFactory "
-                "(e.g. lambda: FscHeadroomScheduler(...)) instead"
+                "sorts; pass WavefrontPolicy(...) or a zero-argument SchedulerFactory "
+                "(e.g. lambda: WavefrontScheduler(...)) instead"
             )
         resolved._bound_to_sort = True
     return resolved
@@ -731,13 +717,13 @@ def topological_sort(
     *,
     scheduler: Scheduler | SchedulerFactory | None = None,
     cut_config: CutConfig = _DEFAULT_CUT_CONFIG,
-    headroom_config: HeadroomConfig = _DEFAULT_HEADROOM_CONFIG,
+    wavefront_config: WavefrontConfig = _DEFAULT_WAVEFRONT_CONFIG,
     validate: bool = True,
 ) -> ExecutionPlan:
-    """Sort `graph` with `scheduler` (default `FscHeadroomScheduler`) and optionally validate."""
+    """Sort `graph` with `scheduler` (default `WavefrontScheduler`) and optionally validate."""
     validate_graph(graph)
     engine = _SortEngine(graph, cut_config=cut_config)
-    root = engine.run(_resolve_scheduler(scheduler, headroom_config))
+    root = engine.run(_resolve_scheduler(scheduler, wavefront_config))
     plan = _build_plan(graph, root)
     if validate:
         validate_plan(plan, graph)
@@ -802,7 +788,7 @@ def _sort_with_stats(
     *,
     scheduler: Scheduler | SchedulerFactory | None = None,
     cut_config: CutConfig = _DEFAULT_CUT_CONFIG,
-    headroom_config: HeadroomConfig = _DEFAULT_HEADROOM_CONFIG,
+    wavefront_config: WavefrontConfig = _DEFAULT_WAVEFRONT_CONFIG,
     validate: bool = True,
     track_event: EventId | None = None,
 ) -> tuple[ExecutionPlan, SortStats]:
@@ -815,7 +801,7 @@ def _sort_with_stats(
         else -1
     )
     probe = _StatsProbeScheduler(
-        _resolve_scheduler(scheduler, headroom_config), engine._event_index, tracked_idx
+        _resolve_scheduler(scheduler, wavefront_config), engine._event_index, tracked_idx
     )
     root = engine.run(probe)
     plan = _build_plan(graph, root)

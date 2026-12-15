@@ -12,12 +12,12 @@ from tapeout.sort.live_tracker import LiveVariableTracker
 from tapeout.sort.reachability import ReachabilityIndex, forward_closure, restrict_to
 from tapeout.sort.scheduler import (
     FifoScheduler,
-    FscHeadroomPolicy,
-    FscHeadroomScheduler,
-    HeadroomConfig,
     Scheduler,
     SchedulerFactory,
     SortView,
+    WavefrontConfig,
+    WavefrontPolicy,
+    WavefrontScheduler,
 )
 from tapeout.sort.types import (
     CutContinuation,
@@ -52,9 +52,6 @@ __all__ = [
     "ExecutionItem",
     "ExecutionPlan",
     "FifoScheduler",
-    "FscHeadroomPolicy",
-    "FscHeadroomScheduler",
-    "HeadroomConfig",
     "LiveVariableTracker",
     "NodeId",
     "NodeItem",
@@ -67,6 +64,9 @@ __all__ = [
     "SchedulerFactory",
     "SortError",
     "SortView",
+    "WavefrontConfig",
+    "WavefrontPolicy",
+    "WavefrontScheduler",
     "forward_closure",
     "nodes_in_execution_order",
     "restrict_to",

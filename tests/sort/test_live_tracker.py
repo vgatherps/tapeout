@@ -408,6 +408,11 @@ def _assert_tracker_equal(
             step_label,
             nid,
         )
+        assert actual.storage_frontier_delta(nid) == ref.storage_frontier_delta(nid), (
+            seed,
+            step_label,
+            nid,
+        )
         assert actual.compute_delta(nid) == ref.compute_delta(nid), (
             seed,
             step_label,
@@ -415,10 +420,41 @@ def _assert_tracker_equal(
         )
 
 
+def test_live_tracker_dirty_nodes_on_fanout_and_clear_all() -> None:
+    """XOR transition 2->1 and clear_all() must report exactly the affected sole consumer."""
+    tracker = LiveVariableTracker(
+        node_outputs={n(1): {edge(10)}},
+        edge_consumers={n(2): {edge(10)}, n(3): {edge(10)}},
+        execution_hints={
+            n(1): ExecutionHints.inline(),
+            n(2): ExecutionHints.inline(),
+            n(3): ExecutionHints.inline(),
+        },
+    )
+    assert tracker.drain_dirty_nodes() == ()
+
+    # Producer activates edge(10) with 2 consumers -> neither is sole yet.
+    tracker.mark_node_scheduled(n(1))
+    assert tracker.drain_dirty_nodes() == ()
+
+    # First consumer drops remaining 2 -> 1 -> n(3) becomes dirty sole consumer.
+    tracker.mark_node_scheduled(n(2))
+    assert tracker.drain_dirty_nodes() == (n(3),)
+    assert tracker.drain_dirty_nodes() == ()
+    assert tracker.compute_delta(n(3)) == -1
+    assert tracker.storage_frontier_delta(n(3)) == -1
+
+    # clear_all() drops edge(10) from live (keeping frontier) -> n(3) is dirty again.
+    tracker.clear_all()
+    assert tracker.drain_dirty_nodes() == (n(3),)
+    assert tracker.compute_delta(n(3)) == 0
+    assert tracker.storage_frontier_delta(n(3)) == -1
+
+
 def test_200_seeded_randomized_live_tracker_parity_with_set_reference() -> None:
     """Exercise every incremental counter transition under the single-writer-per-EdgeId
     contract (including self-consumed edges with 1 or 2+ consumers, out-of-order consumers,
-    clear_all, and repeated marks) against `RefLiveTracker` across 200 random seeds."""
+    clear_all, dirty-node notifications, and repeated marks) against `RefLiveTracker`."""
     for seed in range(200):
         rng = random.Random(70_000 + seed)
         num_nodes = rng.randint(4, 14)
@@ -449,16 +485,29 @@ def test_200_seeded_randomized_live_tracker_parity_with_set_reference() -> None:
         _assert_tracker_equal(actual, ref, nodes, seed, "init")
         order = list(nodes)
         rng.shuffle(order)
+        scheduled: set[NodeId] = set()
         for step_i, nid in enumerate(order):
             actual.mark_node_scheduled(nid)
             ref.mark_node_scheduled(nid)
+            scheduled.add(nid)
             _assert_tracker_equal(actual, ref, nodes, seed, f"mark-{step_i}-{nid}")
+            # Every unscheduled node whose relevant delta changed must appear in dirty_nodes.
+            actual_dirty = set(actual.drain_dirty_nodes())
+            ref_dirty = set(ref.drain_dirty_nodes()) - scheduled
+            assert ref_dirty <= actual_dirty, (seed, step_i, ref_dirty - actual_dirty)
+
             if rng.random() < 0.25:
                 actual.clear_all()
                 ref.clear_all()
                 _assert_tracker_equal(actual, ref, nodes, seed, f"clear-{step_i}")
+                actual_dirty = set(actual.drain_dirty_nodes())
+                ref_dirty = set(ref.drain_dirty_nodes()) - scheduled
+                assert ref_dirty <= actual_dirty, (seed, step_i, ref_dirty - actual_dirty)
             if rng.random() < 0.2:
                 extra = rng.choice(nodes)
                 actual.mark_node_scheduled(extra)
                 ref.mark_node_scheduled(extra)
+                scheduled.add(extra)
                 _assert_tracker_equal(actual, ref, nodes, seed, f"remark-{step_i}-{extra}")
+                actual.drain_dirty_nodes()
+                ref.drain_dirty_nodes()

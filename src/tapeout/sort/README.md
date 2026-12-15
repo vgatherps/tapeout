@@ -75,8 +75,8 @@ excessive candidate state if cached independently for every suspended stack fram
 
 - **Producer frame still open**: An event `E` produced in an open frame `F` can only be
   entered from `F` itself (never from a deeper child frame), and `F` cannot exit while `E`
-  has ready handlers. `E` is pushed directly into `F`'s dedicated `_UniqueMinHeap` in
-  O(log E) time with O(1) lookup at `F`.
+  has ready handlers. `E` is stored in `F`'s `SortedSet` (`sortedcontainers`) with O(log E)
+  insert/remove and O(1) minimum lookup at `F`.
 - **Producer frame already closed**: Every frame instance is interned into a canonical
   **path trie** keyed by `(parent_path_id, event_idx)` (physical ancestry and depth live
   solely on the trie, never duplicated per frame opening). Active closed events are grouped
@@ -91,14 +91,16 @@ excessive candidate state if cached independently for every suspended stack fram
     closed paths succeed in O(1) with zero parent walks.
 - **Single globally cached `_OpenFrameQueryState`**: When an open non-root frame `F` finds
   at least one compatible closed path, `_FramePathIndex` caches a single
-  `_OpenFrameQueryState` globally (containing `match_memo`, `compat_heap`, and a monotonic
-  `log_cursor` into `closed_push_log`). Returning from child frames that find zero compatible
-  closed paths preserves `F`'s cache; when another frame finds compatible closed paths, it
-  replaces the single cache immediately, and exiting the cached frame clears it.
+  `_OpenFrameQueryState` globally (containing `match_memo`, `compat_events` `SortedSet`, and
+  a monotonic `log_cursor` into `closed_push_log`). Returning from child frames that find
+  zero compatible closed paths preserves `F`'s cache; when another frame finds compatible
+  closed paths, it replaces the single cache immediately, and exiting the cached frame
+  clears it.
 
 **Complexity bounds**:
-- **Retained state**: Strictly bounded by O(N + E) across all heaps and active-frame state
-  (at most one cached candidate heap globally, never Θ(d²) across suspended stack frames).
+- **Retained state**: Strictly bounded by O(N + E) across all event sets and active-frame
+  state (at most one cached candidate set globally, never Θ(d²) across suspended stack
+  frames).
 - **Common regimes**: O(log E) per event for root frames, open-frame producers, and
   direct-parent unwinds; O(touched trie nodes) per frame build via `match_memo`.
 - **Worst-case time**: Because at most one active-frame cache is kept at a time, if deeply
@@ -144,48 +146,52 @@ distinguishes two lifetimes for every data edge that has at least one consumer:
 
 Query and maintenance costs are cleanly separated:
 
-- **O(1) candidate-loop burst queries**: `count_live`, `count_storage_frontier`,
-  `consumes_live`, and `is_retiring_or_consumes_live` execute in strictly **O(1)** time
-  with zero edge scans using three incremental per-node counters (`_live_input_count`,
-  `_retiring_frontier`, `_retiring_live`) backed by `remaining_xor[e]` (bitwise XOR of
-  unscheduled consumer indices, identifying the sole remaining consumer in O(1) when
-  `remaining[e] == 1`).
-- **Per-selected-call cut transition checks**: `compute_delta(node)` and
-  `storage_delta(node)` (called only for the single selected node on cut evaluation, never
-  inside candidate scan loops) read `retired` in O(1) from `_retiring_live` /
-  `_retiring_frontier` and compute `created` directly over `node`'s own outputs in
-  `O(out_degree(node))` (accurately handling self-consumed sole and shared edges).
+- **O(1) incremental counters & dirty-node notifications**: `count_live`,
+  `count_storage_frontier`, `consumes_live`, and `is_retiring_or_consumes_live` execute in
+  strictly **O(1)** time using per-node counters (`_live_input_count`, `_retiring_frontier`,
+  `_retiring_live`) backed by `remaining_xor[e]` (bitwise XOR of unscheduled consumer
+  indices, identifying the sole remaining consumer in O(1) when `remaining[e] == 1`).
+  Whenever a node's retiring count changes (on `remaining: 2 -> 1`, single-consumer output
+  activation, or `clear_all()`), that node is added to `_dirty_nodes` and drained via
+  `drain_dirty_nodes()`.
+- **Delta queries**: `compute_delta(node)` and `storage_frontier_delta(node)` read `retired`
+  in O(1) from `_retiring_live` / `_retiring_frontier` and compute `created` directly over
+  `node`'s own outputs in `O(out_degree(node))` (accurately handling self-consumed sole and
+  shared edges).
 - **Unconditionally linear maintenance**: Because each `EdgeId` has at most one producer,
   each edge enters and leaves `live_edges` at most once per sort, bounding total edge-incidence
   maintenance across `mark_node_scheduled` and `clear_all` to `O(V + ∑ deg(e))`.
 
-## Frontier / Stack-Cut Headroom Scheduler (`FscHeadroomScheduler` & `FscHeadroomPolicy`)
+## Dial-Bucket Wavefront Scheduler (`WavefrontScheduler` & `WavefrontPolicy`)
 
-`FscHeadroomScheduler` (`scheduler.py`, default scheduler for `topological_sort`) balances
-register locality against storage-frontier growth using two signals — the storage
-**F**rontier and **S**tack-**C**ut (`cut_epoch`) boundaries:
+`WavefrontScheduler` (`scheduler.py`, default scheduler for `topological_sort`) balances
+instruction-level parallelism (interleaving independent signal chains in registers) against
+register pressure, opaque clobbers, and clean zero-spill cut boundaries in strict `O(V + E)`:
 
-- **Sticky cohorts**: Ready arrivals are grouped into fixed-size batches (`cohort_n`,
-  default 16) split into `inline` and `opaque` FIFO deques. By default the scheduler stays
-  sticky to the active `ExecutionClass` within the newest cohort.
-- **Two-tier headroom widening**: While in inline mode and both register pressure
-  (`live_count < n_headroom`, default 10) and storage pressure
-  (`storage_frontier_count < frontier_cap`, default 32) stay below cap, the scheduler
-  reaches back up to `reach` older cohorts to widen inline runs before taking an opaque
-  clobber.
-- **Cut-epoch flip**: Seeing a new `cut_epoch` switches to opaque mode immediately, since
-  registers are already cold at a chunk boundary.
-- **Burst break**: During long opaque runs (`opaque_run >= break_burst`, default 4) under
-  an elevated storage frontier (`storage_frontier_count >= n_headroom`), if at least
-  `break_chunk` (default 4) reachable inline nodes satisfy
-  `view.is_retiring_or_consumes_live(node)`, the scheduler interleaves the first such
-  inline node from the newest qualifying cohort to drain the frontier.
-- **Clean separation between `Scheduler` queue and reusable factory**: `FscHeadroomScheduler`
-  implements the `Scheduler` protocol directly (`add_ready`, `next_node`), so subclassing
-  and overriding queue methods works cleanly; instances are single-use across sorts (reusing
-  an already-bound `FscHeadroomScheduler` raises `SortError`). For repeated sorts, pass the
-  stateless frozen factory `FscHeadroomPolicy(config)` (or any zero-argument
-  `SchedulerFactory = Callable[[], Scheduler]`).
+- **9 Dial buckets (`[-4, +4]`)**: Ready nodes are placed in FIFO ordered-set buckets
+  (`dict[NodeId, None]`, supporting O(1) head pop, tail append, and arbitrary delete):
+  - `inline` buckets are indexed by clamped register-live delta (`compute_delta`).
+  - `opaque` buckets are indexed by clamped storage-frontier delta (`storage_frontier_delta`).
+  - `drain_dirty_nodes()` repositions only the O(1) nodes whose retiring count changed.
+- **Expand → Cruise → Drain wavefront**:
+  1. **Retire first** (`delta < 0`): Always pop strictly retiring inline nodes to shrink
+     register pressure.
+  2. **Expand to `w_low`** (`live < w_low` and not draining): Pop from `delta > 0` to open
+     parallel signal chains up to the target register width (`w_low`, default 6).
+  3. **Cruise round-robin** (`delta == 0`): FIFO pops inside bucket `0` naturally interleave
+     up to `w_low..w_high` independent chains in lockstep without growing live state.
+  4. **Drain before cuts / opaque swaps / frame end**: Once `live >= w_high` (default 10),
+     `weight_since_last_cut >= drain_weight` (default 20), opaque calls are waiting with
+     `weight_since_last_cut >= opaque_drain_weight` (default 10), or remaining ready inline
+     nodes `<= live`, expansion stops so live state drains cleanly to `0` before a cut or
+     opaque boundary.
+- **Clean inline ↔ opaque transitions**: Opaque calls run when `live_count() == 0` (so an
+  active inline register wavefront is never clobbered mid-flight), unless `storage_frontier`
+  reaches `frontier_cap` (default 32) and a retiring inline node is ready to shrink it.
+- **Reusable factory vs. single-use queue**: `WavefrontScheduler` implements `Scheduler`
+  directly (subclassable, single-use across sorts — reusing a bound instance raises
+  `SortError`). For repeated sorts, pass the stateless frozen `WavefrontPolicy(config)` or
+  any zero-argument `SchedulerFactory`.
 
 ## Module Layout
 
@@ -195,7 +201,7 @@ register locality against storage-frontier growth using two signals — the stor
 | `validation.py` | Independent single-pass R1–R5 plan verifier (`validate_plan`) |
 | `guards.py` | Event-chain lineage (`EventChains`) and guard bitset computation (`PlanGuards`) |
 | `reachability.py` | Reachability queries (`ReachabilityIndex`, `forward_closure`, `restrict_to`) |
-| `_event_index.py` | `_UniqueMinHeap` and `_FramePathIndex` (frame tree, path trie, closed-path cache) |
-| `live_tracker.py` | Single-writer refcounted `LiveVariableTracker` (register-live vs. storage-frontier) |
-| `scheduler.py` | `SortView`, `Scheduler`, `SchedulerFactory`, `FifoScheduler`, `HeadroomConfig`, `FscHeadroomScheduler`, `FscHeadroomPolicy` |
+| `_event_index.py` | `sortedcontainers`-backed `_FramePathIndex` (frame tree, path trie, closed-path cache) |
+| `live_tracker.py` | Single-writer refcounted `LiveVariableTracker` (register-live vs. storage-frontier + O(1) dirty notifications) |
+| `scheduler.py` | `SortView`, `Scheduler`, `SchedulerFactory`, `FifoScheduler`, `WavefrontConfig`, `WavefrontScheduler`, `WavefrontPolicy` |
 | `engine.py` | `validate_graph`, `_IndexedGraph`, `_CutTracker`, `_SortView`, `_SortEngine`, `topological_sort` |
