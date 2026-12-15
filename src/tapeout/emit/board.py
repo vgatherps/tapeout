@@ -3,11 +3,12 @@
 from collections.abc import Iterator
 from itertools import batched
 
-from tapeout.codegen.registry import RegistrySpec
+from tapeout.emit._cpp import cpp_type
 from tapeout.emit.abi import abi_files
 from tapeout.emit.bindings import BoardSpec, Method
-from tapeout.emit.render import Render, cpp_type, require_header
+from tapeout.emit.render import Render
 from tapeout.emit.storage import Chunk
+from tapeout.registry import RegistrySpec
 
 
 def _includes(headers: set[str]) -> list[str]:
@@ -78,9 +79,7 @@ def _initializers(render: Render) -> Iterator[str]:
 def _init(render: Render, namespace: str) -> str:
     nodes = render.bound.nodes
     states = [i for i, node in nodes.items() if node.has_state]
-    node_headers = {
-        require_header(node.cpp_header, f"node '{node.name}'") for node in nodes.values()
-    }
+    node_headers = set(render.node_headers.values())
     lines = [
         '#include "params.hpp"',
         "#include <tapeout/detail/chunk.hpp>",
@@ -154,8 +153,7 @@ def _chunk_file(
             for call in chunk.calls:
                 op = render.spec.calls[call]
                 if isinstance(op, Method):
-                    node = render.bound.nodes[op.instance]
-                    headers.add(require_header(node.cpp_header, f"node '{node.name}'"))
+                    headers.add(render.node_headers[op.instance])
                 lines.append(f"        {render.invoke(call, i)}")
             lines.append("    }")
         if chunk.event is not None:

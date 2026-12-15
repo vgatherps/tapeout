@@ -2,7 +2,6 @@
 
 from pathlib import Path
 
-from tapeout.codegen import load_registry
 from tapeout.emit import (
     BoardSpec,
     Buffer,
@@ -16,6 +15,7 @@ from tapeout.emit import (
     emit_board,
 )
 from tapeout.ir.refs import ExternalRef, OutputRef
+from tapeout.registry import load_registry_schema
 from tapeout.sort.types import CutContinuation, ExecutionPlan, NodeId, NodeItem, PlainNode
 from tests.emit import compile_cpp, dump_registry
 
@@ -42,7 +42,7 @@ struct Step {
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Step, compute)>;
 };
 """)
-    registry = load_registry({
+    registry = load_registry_schema({
         "schema_version": 2,
         "types": [{"name": "Payload", "cpp_type": "Payload", "cpp_header": "step.hpp",
                    "kind": "opaque", "copy_assignable": True}],
@@ -143,7 +143,7 @@ struct Pair {
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Pair, compute)>;
 };
 """)
-    registry = load_registry({
+    registry = load_registry_schema({
         "schema_version": 2,
         "types": [
             {"name": "Block", "cpp_type": "Block", "cpp_header": "sizes.hpp",
@@ -237,7 +237,7 @@ template<> struct tapeout::ValueSpec<Element> {
     static bool is_valid(const Element&) noexcept { return false; }
 };
 """)
-    registry = load_registry({
+    registry = load_registry_schema({
         "schema_version": 2,
         "types": [{"name": "Element", "cpp_type": "Element", "cpp_header": "tracked.hpp",
                    "kind": "opaque", "copy_assignable": False}],
@@ -297,4 +297,4 @@ int main() {
     assert(*static_cast<const float*>(a.output("7").data) == 7 && value(a.output("9")) == 4);
     assert(*static_cast<const float*>(b.output("7").data) == 2 && value(b.output("9")) == 9);
 }
-""", board=emit_board(load_registry(registry), spec, shared=False))
+""", board=emit_board(load_registry_schema(registry), spec, shared=False))

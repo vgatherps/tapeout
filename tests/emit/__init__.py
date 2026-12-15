@@ -58,7 +58,12 @@ def _reflectcpp_include() -> Path:
 
 def dump_registry(tmp_path: Path, source: str) -> Path:
     unit = tmp_path / "dump.cpp"
-    unit.write_text(source, encoding="utf-8")
+    unit.write_text(
+        "#if !__has_include(<rfl/field_names_t.hpp>)\n"
+        '#error "Configure CMake or set TAPEOUT_REFLECTCPP_INCLUDE to reflect-cpp/include"\n'
+        "#endif\n" + source,
+        encoding="utf-8",
+    )
     exe = tmp_path / "dump"
     subprocess.run([
         *_compiler(), f"-I{_CPP / 'include'}", f"-I{_CPP / 'tests'}",

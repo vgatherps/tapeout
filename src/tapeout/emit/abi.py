@@ -3,8 +3,9 @@
 from collections.abc import Sequence
 from itertools import batched
 
+from tapeout.emit._cpp import cpp_type, field_name, is_builtin_cpp_type, require_header
 from tapeout.emit.bindings import Buffer, BufferRef, Ref
-from tapeout.emit.render import Render, cpp_type, require_header
+from tapeout.emit.render import Render
 from tapeout.ir.refs import ExternalRef
 
 
@@ -43,15 +44,15 @@ def _collect_param_loaders(
         schema = node.params
         if schema is None:
             continue
-        if schema.cpp_header is not None:
-            headers.add(schema.cpp_header)
-        elif schema.cpp_type == "std::string":
-            headers.add("string")
-        elif schema.cpp_type in ("std::int64_t", "std::uint64_t"):
-            headers.add("cstdint")
-        elif schema.cpp_type not in ("double", "float", "bool"):
-            headers.add(require_header(node.cpp_header, f"node '{node.name}'"))
         t = cpp_type(schema.cpp_type)
+        if schema.is_struct:
+            headers.add(require_header(schema.cpp_header, f"param struct {schema.cpp_type!r}"))
+        elif t == "::std::string":
+            headers.add("string")
+        elif t in ("::std::int64_t", "::std::uint64_t"):
+            headers.add("cstdint")
+        elif not is_builtin_cpp_type(t):
+            headers.add(render.node_headers[key])
         keys.append(key)
         members.append(f"    union {{ {t} p{key}; }};")
         if not schema.is_struct:
@@ -67,7 +68,7 @@ def _collect_param_loaders(
             f"        ::new (std::addressof(config.p{key})) {t}{{",
         ]
         for field in schema.fields:
-            name = field.name
+            name = field_name(field.name, f"param struct {schema.cpp_type!r}")
             block.append(
                 f'            .{name} = p.field("{name}")'
                 f'.scalar<decltype({t}::{name}), "{field.type}">(),'
@@ -105,9 +106,7 @@ def _render_params_header(ns: str, headers: set[str], members: list[str]) -> str
     return "\n".join(lines)
 
 
-def _render_create_cpp(
-    render: Render, ns: str, keys: list[int], members: list[str], loaders: list[list[str]]
-) -> str:
+def _render_create_cpp(render: Render, ns: str, keys: list[int], loaders: list[list[str]]) -> str:
     """Render `create.cpp` with cold batched JSON parameter deserialization and board setup."""
     spec = render.spec
     create = [
@@ -115,13 +114,13 @@ def _render_create_cpp(
         "#include <tapeout/detail/chunk.hpp>",
         "#include <tapeout/detail/params.hpp>",
         "#include <memory>",
-        *(["#include <new>"] if members else []),
+        *(["#include <new>"] if keys else []),
         f"namespace {ns} {{",
     ]
 
     # 1. Emit cold Params ctor/dtor and 128-entry loader batches to avoid giant frames.
     batch_calls: list[str] = []
-    if members:
+    if keys:
         create.extend([
             "TAPEOUT_INIT Params::Params() {}",
             "TAPEOUT_INIT Params::~Params() {",
@@ -150,7 +149,7 @@ def _render_create_cpp(
         create.append("    };")
     names = "names" if spec.unique_names else "{}"
     create.append(f"    tapeout::detail::Parameters input(json, size, {names});")
-    if members:
+    if keys:
         create.append("    auto config = std::make_unique<Params>();")
         create.extend(batch_calls)
     if spec.dead_params:
@@ -160,7 +159,7 @@ def _render_create_cpp(
         [
             f"    input.finish({'dead' if spec.dead_params else '{}'});",
             "    auto b = std::make_unique<Board>();",
-            f"    initialize(b.get(), {'*config' if members else '{}'});",
+            f"    initialize(b.get(), {'*config' if keys else '{}'});",
             "    return b.release();",
             "}",
             "}",
@@ -174,7 +173,7 @@ def _configuration(render: Render, ns: str) -> dict[str, str]:
     headers, keys, members, loaders = _collect_param_loaders(render)
     return {
         "params.hpp": _render_params_header(ns, headers, members),
-        "create.cpp": _render_create_cpp(render, ns, keys, members, loaders),
+        "create.cpp": _render_create_cpp(render, ns, keys, loaders),
     }
 
 

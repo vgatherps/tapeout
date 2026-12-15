@@ -1,6 +1,6 @@
 # Generate a board
 
-[`emit_board(registry, spec, name="prices")`](board.py) returns a mapping of filenames to C++20 sources and linker export files. Write each board to its own directory. The registry comes from `tapeout.codegen.load_registry`; [binding a board](BINDINGS.md) covers construction order, propagation and runtime groups.
+[`emit_board(registry, spec, name="prices")`](board.py) returns a mapping of filenames to C++20 sources and linker export files. Write each board to its own directory. Load the registry with `tapeout.registry.load_registry_schema`. [Binding a board](BINDINGS.md) covers construction order, propagation and runtime groups.
 
 Register `tapeout::RuntimeConstantF32` or `tapeout::RuntimeConstantF64` from `<tapeout/constant.hpp>` for a `value` parameter and an `output` initialized at creation. `StructuralConstant` fixes the value at generation instead. It has no parameter or mutable storage.
 
@@ -8,7 +8,9 @@ Register `tapeout::RuntimeConstantF32` or `tapeout::RuntimeConstantF64` from `<t
 
 Use the same compiler, target, include roots and `NDEBUG` setting for the whole bundle and any out-of-line methods. Use `-std=c++20 -fPIC -fvisibility=hidden -fvisibility-inlines-hidden -fno-lto`. Add the Tapeout, node and nlohmann/json include roots with `-I`. Generated sibling headers use quoted includes. Compile `create.cpp` at `-O0` and all other sources at `-O2`, including `init.cpp` so its copies of node methods are optimized too. The chunk files can compile in parallel. `chunks_per_tu` defaults to 16; the compiler must support `musttail`.
 
-For struct parameters, make the header named by `TAPEOUT_TYPE` available even if the node header only forward-declares the struct. Generated boards do not need reflect-cpp.
+Every node, graph value type and parameter struct used by the board needs a `cpp_header` relative to an include root. Even arithmetic graph values need the header that provides `ValueSpec`. Use public C++ names or aliases for `cpp_type`, not template expressions. A custom scalar parameter alias must be available from the node header. A struct parameter needs its own header even if the node header declares it. See the [native registry checks](../../../tests/emit/test_registry.py).
+
+Generated boards do not need reflect-cpp. Tests that dump a registry do: [configure CMake](../../../CONTRIBUTING.md#build-and-test) or set `TAPEOUT_REFLECTCPP_INCLUDE` to the directory containing `rfl/field_names_t.hpp`.
 
 - For a shared library, use `-Wl,-exported_symbols_list,exports.list` on macOS or `-Wl,--version-script=exports.map` on ELF. With GCC 15 or 16 on macOS, also pass `-nodefaultexport` when linking to avoid exporting GCC runtime helpers. When supported, compile with `-fno-gnu-unique` so a library can unload. Look up `tapeout_board_v1` after loading.
 - For an ordinary link, pass `shared=False` and distinct board names. Compile the source from `emit_catalog(names)` once and link it with the boards. Find each descriptor by name in `tapeout_boards`.

@@ -2,7 +2,6 @@
 
 from pathlib import Path
 
-from tapeout.codegen import load_registry
 from tapeout.emit import (
     BoardSpec,
     Buffer,
@@ -15,6 +14,7 @@ from tapeout.emit import (
     emit_board,
 )
 from tapeout.ir.refs import ExternalRef, OutputRef
+from tapeout.registry import load_registry_schema
 from tapeout.sort.types import ExecutionPlan, NodeId, NodeItem, PlainNode
 from tests.emit import compile_cpp
 
@@ -38,7 +38,7 @@ struct Tick {
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, Tick, init)>;
 };
 """)
-    registry = load_registry({
+    registry = load_registry_schema({
         "schema_version": 2,
         "types": [],
         "nodes": [{
@@ -89,7 +89,7 @@ template<> struct tapeout::ValueSpec<Price> {
     static bool is_valid(const Price& p) noexcept { return p.value >= 0; }
 };
 """)
-    registry = load_registry({
+    registry = load_registry_schema({
         "schema_version": 2,
         "types": [{
             "name": "Price", "cpp_type": "Price", "cpp_header": "board_layout.hpp",
@@ -166,7 +166,7 @@ struct Seed {
 """)
     output = {"name": "value", "kind": "scalar", "type": "F64", "access": "write"}
     compute = {"kind": "compute", "name": "compute", "static": False, "ports": [output]}
-    registry = load_registry({
+    registry = load_registry_schema({
         "schema_version": 2,
         "types": [{"name": "F64", "cpp_type": "double", "cpp_header": "tapeout/value.hpp",
                    "kind": "builtin", "copy_assignable": True}],

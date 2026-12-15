@@ -3,9 +3,9 @@
 import json
 from pathlib import Path
 
-from tapeout.codegen import RegistrySpec, load_registry
 from tapeout.emit import BoardSpec, Entry, Instance, Method, Ref, emit_board
 from tapeout.ir.refs import ExternalRef, OutputRef
+from tapeout.registry import RegistrySpec, load_registry_schema
 from tapeout.sort import (
     CutContinuation,
     EventHandler,
@@ -48,7 +48,7 @@ def _with_point_writer(tmp_path: Path) -> RegistrySpec:
             ],
         }],
     })
-    return load_registry(registry)
+    return load_registry_schema(registry)
 
 
 def test_cross_type_cuts_local_group_and_held_input(tmp_path: Path) -> None:

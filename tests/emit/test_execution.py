@@ -3,7 +3,6 @@
 import json
 from pathlib import Path
 
-from tapeout.codegen import load_registry
 from tapeout.emit import (
     BoardSpec,
     Buffer,
@@ -13,10 +12,10 @@ from tapeout.emit import (
     Instance,
     Method,
     Ref,
-    ViewRef,
     emit_board,
 )
 from tapeout.ir.refs import ExternalRef, OutputRef
+from tapeout.registry import load_registry_schema
 from tapeout.sort import (
     CutContinuation,
     EventHandler,
@@ -114,7 +113,7 @@ def test_alert_logs_price_and_samples_counter(tmp_path: Path) -> None:
             "ticks only": Entry(plan(restrict_to(graph, {inc}), ticks), ("tick",)),
         },
     )
-    files = emit_board(load_registry(REGISTRY_PATH), spec, shared=False, chunks_per_tu=1)
+    files = emit_board(load_registry_schema(REGISTRY_PATH), spec, shared=False, chunks_per_tu=1)
     compile_cpp(tmp_path, r"""
         #include <host.hpp>
         #include <cmath>
@@ -240,13 +239,13 @@ def test_throwing_producer_does_not_replay_its_trigger(tmp_path: Path) -> None:
             1: Instance("EventLogger", {"log": Ref(edge)}),
         },
         externals={"x": "F64"}, buffers={cells: Buffer("Cell", 2)},
-        aliases={OutputRef(0, "sample"): Ref(cells, 0)},
+        in_place={OutputRef(0, "sample"): Ref(cells, 0)},
         calls={fire: Method(0, "compute"), log: Method(1, "on_log")},
         events={event: edge}, entries={"all": Entry(main, ("x",))}, propagation=main,
         outputs={"last": Ref(OutputRef(1, "last")), "cells": Ref(cells)},
         output_events={"last": edge},
     )
-    files = emit_board(load_registry(raw), spec, shared=False, chunks_per_tu=1)
+    files = emit_board(load_registry_schema(raw), spec, shared=False, chunks_per_tu=1)
     compile_cpp(tmp_path, """
         #include <host.hpp>
         #include <signal.hpp>
@@ -299,14 +298,14 @@ def test_strided_books_nested_prices_and_in_place_sum(tmp_path: Path) -> None:
         },
         events={update: source},
         outputs={
-            "books": Ref(books), "view": Ref(ViewRef(0)), "bid": bid,
+            "books": Ref(books), "view": Ref(books), "bid": bid,
             "sums": Ref(sums), "sum": Ref(result),
         },
-        aliases={result: Ref(sums, 1), ViewRef(0): Ref(books)},
+        in_place={result: Ref(sums, 1)},
         entries={"all": Entry(main, ("feed",))},
         propagation=main,
     )
-    files = emit_board(load_registry(REGISTRY_PATH), spec, shared=False)
+    files = emit_board(load_registry_schema(REGISTRY_PATH), spec, shared=False)
     compile_cpp(tmp_path, """
         #include <host.hpp>
         #include <nodes/structs.hpp>

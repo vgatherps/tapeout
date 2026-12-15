@@ -11,7 +11,6 @@ from tapeout.emit.bindings import (
     Method,
     Ref,
     StructuralConstant,
-    ViewRef,
 )
 from tapeout.emit.board import emit_board
 
@@ -25,7 +24,6 @@ __all__ = [
     "Method",
     "Ref",
     "StructuralConstant",
-    "ViewRef",
     "emit_board",
     "emit_catalog",
 ]

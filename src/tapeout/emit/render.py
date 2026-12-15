@@ -3,7 +3,7 @@
 import struct
 from collections.abc import Mapping
 
-from tapeout.codegen.registry import MethodSpec, RegistrySpec, is_builtin_cpp_type
+from tapeout.emit._cpp import cpp_type, field_name, node_header, value_header
 from tapeout.emit.bindings import (
     BoardSpec,
     Buffer,
@@ -13,26 +13,14 @@ from tapeout.emit.bindings import (
     Method,
     Ref,
     StructuralConstant,
-    ViewRef,
     check_board,
 )
 from tapeout.emit.storage import Chunk, plan_storage
 from tapeout.ir.refs import ExternalRef, OutputRef
+from tapeout.registry import MethodSpec, RegistrySpec
 from tapeout.sort.types import NodeId
 
-type Root = ExternalRef | OutputRef | BufferRef | ViewRef
-
-
-def cpp_type(name: str) -> str:
-    """Registry names are global. Board and Params can shadow a node's own types."""
-    return name if name.startswith("::") or is_builtin_cpp_type(name) else f"::{name}"
-
-
-def require_header(header: str | None, context: str) -> str:
-    """Require a non-null C++ include path when emitting C++20 board code."""
-    if header is None:
-        raise ValueError(f"{context} is missing required cpp_header for C++ emission")
-    return header
+type Root = ExternalRef | OutputRef | BufferRef
 
 
 def _constant(constant: StructuralConstant) -> str:
@@ -68,18 +56,29 @@ class Render:
     def __init__(self, registry: RegistrySpec, spec: BoardSpec, reuse: bool) -> None:
         self.spec = spec
         self.bound = bound = check_board(registry, spec)
-        self.types = registry.type_map()
+        self.node_headers = {i: node_header(node) for i, node in bound.nodes.items()}
+        self.headers = {self.node_headers[i] for i, node in bound.nodes.items() if node.has_state}
+
+        # A field can reach a port without ever having its own storage root.
+        used = set(bound.types.values())
+        used.update(bound.type_of(ref) for ref in spec.outputs.values() if ref.fields)
+        used.update(
+            port.type
+            for node in bound.nodes.values()
+            for method in node.methods
+            for port in method.ports
+            if not port.is_param
+        )
+        self.types: dict[str, str] = {}
+        for value in registry.types:
+            if value.name in used:
+                self.headers.add(value_header(value))
+                self.types[value.name] = cpp_type(value.cpp_type)
+        self.cpp = {root: self.types[t] for root, t in bound.types.items()}
         self.layout = plan_storage(
             [e.plan for e in spec.entries.values()], bound.access, bound.candidates if reuse else {}
         )
-        self.cpp = {root: cpp_type(self.types[t].cpp_type) for root, t in bound.types.items()}
         self.flags: dict[ExternalRef | OutputRef, int] = self._init_flags()
-
-        self.headers: set[str] = {
-            require_header(node.cpp_header, f"node '{node.name}'")
-            for node in bound.nodes.values()
-            if node.has_state
-        }
         self.members: list[str] = ["std::int32_t pending = -1;"]
         if self.flags:
             self.members.append(f"bool flags[{len(self.flags)}] = {{}};")
@@ -104,16 +103,13 @@ class Render:
         return flags
 
     def _init_storage_members(self) -> None:
-        """Partition non-alias storage roots into constants, temps, scalars, and buffers."""
+        """Partition storage roots into constants, temps, scalars, and buffers."""
         spec = self.spec
         scalars: list[str] = []
         buffers: list[str] = []
-        for index, (root, logical) in enumerate(self.bound.types.items()):
-            if root in spec.aliases:
+        for index, (root, t) in enumerate(self.cpp.items()):
+            if root in spec.in_place:
                 continue
-            t_spec = self.types[logical]
-            self.headers.add(require_header(t_spec.cpp_header, f"type '{t_spec.name}'"))
-            t = self.cpp[root]
             name = f"v{index}"
             if isinstance(root, OutputRef):
                 source = spec.instances[root.node_id]
@@ -221,7 +217,9 @@ class Render:
         if ref.index is not None:
             offset = f" + i * {step}" if step else ""
             expr += f"[{ref.index}{offset}]"
-        return expr + "".join(f".{name}" for name in ref.fields)
+        for name in ref.fields:
+            expr += "." + field_name(name, f"type {self.bound.types[ref.base]!r}")
+        return expr
 
     def _call(self, i: int, method: MethodSpec, entry: int | None) -> str:
         instance = self.spec.instances[i]
@@ -243,7 +241,7 @@ class Render:
                     wrapper = "EphemeralOut" if port.ephemeral else "Out"
             else:
                 wrapper = "EventIn" if port.kind == "event_payload" else "In"
-                t = cpp_type(self.types[port.type].cpp_type)
+                t = self.types[port.type]
                 value = self.value(instance.reads[port.name], entry)
             args.append(f'tapeout::{wrapper}<{t}, "{port.name}">{{{value}}}')
         index = node.methods.index(method)

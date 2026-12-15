@@ -4,15 +4,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-from tapeout.codegen import load_registry
 from tapeout.emit import BoardSpec, Entry, Instance, Method, Ref, StructuralConstant, emit_board
 from tapeout.ir.refs import ExternalRef, OutputRef
+from tapeout.registry import load_registry_schema
 from tapeout.sort import ExecutionGraph, NodeId, NodeItem
 from tests.emit import REGISTRY_PATH, compile_cpp, dump_registry, plan
 
 
 def test_load_two_versions_and_reload_while_the_other_is_live(tmp_path: Path) -> None:
-    registry = load_registry(REGISTRY_PATH)
+    registry = load_registry_schema(REGISTRY_PATH)
     add = NodeId(0)
     graph = ExecutionGraph()
     graph.add_node(add)
@@ -111,7 +111,7 @@ def test_external_only_value_uses_exported_provider_header(tmp_path: Path) -> No
         outputs={"total": Ref(ExternalRef("count"))},
         entries={"all": Entry(empty, ("count",))}, propagation=empty,
     )
-    board = emit_board(load_registry(registry), spec, shared=False)
+    board = emit_board(load_registry_schema(registry), spec, shared=False)
     compile_cpp(tmp_path, """
         #include <host.hpp>
         #include <nodes/count.hpp>
