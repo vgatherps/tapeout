@@ -126,31 +126,14 @@ def _remap_node(
     raise TypeError(f"unsupported GraphNode: {node!r}")
 
 
-def eliminate_dead_nodes(
-    validated: ValidatedGraph,
-    *,
-    extra_roots: Collection[int] = (),
-) -> CompactedGraph:
-    """Prune nodes unreachable from outputs, ``always_live`` NodeCalls, and ``extra_roots``.
-
-    Follows only wires belonging to active methods on each live ``NodeCall`` (``init``,
-    ``compute``, ``cleanup``, and wired ``event`` handlers), strips inactive-only wires
-    from surviving ``NodeCall``s while preserving ``params``/``nttp_args``/``map_variant``
-    via ``dataclasses.replace``, preserves all declared ``externals``, ``trigger_groups``,
-    and remapped ``node_output_types``, and compacts live nodes in ascending original
-    node-ID order to dense ``0..M-1``.
-    """
-    snapshot = validated.snapshot
-    registry = validated.registry
+def _collect_visibility_roots(
+    snapshot: GraphSnapshot,
+    registry: NodeRegistry,
+    extra_roots: Collection[int],
+) -> list[int]:
+    """Collect initial live root node IDs from extra_roots, outputs, and always_live nodes."""
     num_nodes = len(snapshot.nodes)
-
-    live: set[int] = set()
-    worklist: list[int] = []
-
-    def mark_live(node_id: int) -> None:
-        if node_id not in live:
-            live.add(node_id)
-            worklist.append(node_id)
+    roots: list[int] = []
 
     for root_id in extra_roots:
         if isinstance(root_id, bool) or not isinstance(root_id, int):
@@ -160,16 +143,32 @@ def eliminate_dead_nodes(
                 f"extra_roots node_id {root_id} out of range (0..{num_nodes - 1})",
                 node_id=root_id,
             )
-        mark_live(root_id)
+        roots.append(root_id)
 
     for out_decl in snapshot.outputs:
         for ep in iter_link_endpoints(out_decl.ref):
             if isinstance(ep, OutputRef):
-                mark_live(ep.node_id)
+                roots.append(ep.node_id)
 
     for nid, node in enumerate(snapshot.nodes):
         if isinstance(node, NodeCall) and registry.nodes[node.definition].always_live:
-            mark_live(nid)
+            roots.append(nid)
+
+    return roots
+
+
+def _trace_live_subgraph(
+    snapshot: GraphSnapshot,
+    registry: NodeRegistry,
+    initial_roots: list[int],
+) -> tuple[set[int], dict[int, frozenset[str]]]:
+    """Backward-traverse active-method links from roots to find all live nodes."""
+    live: set[int] = set()
+    worklist: list[int] = []
+    for root_id in initial_roots:
+        if root_id not in live:
+            live.add(root_id)
+            worklist.append(root_id)
 
     active_reads_by_old_id: dict[int, frozenset[str]] = {}
     while worklist:
@@ -181,9 +180,20 @@ def eliminate_dead_nodes(
             active_reads_by_old_id[cur_id] = reads
         for link in iter_node_links(cur_node, allowed_ports=reads):
             for ep in iter_link_endpoints(link):
-                if isinstance(ep, OutputRef):
-                    mark_live(ep.node_id)
+                if isinstance(ep, OutputRef) and ep.node_id not in live:
+                    live.add(ep.node_id)
+                    worklist.append(ep.node_id)
 
+    return live, active_reads_by_old_id
+
+
+def _compact_validated_graph(
+    validated: ValidatedGraph,
+    live: set[int],
+    active_reads_by_old_id: Mapping[int, frozenset[str]],
+) -> CompactedGraph:
+    """Remap surviving nodes, outputs, field resolutions, and output types to dense 0..M-1."""
+    snapshot = validated.snapshot
     new_to_old = tuple(sorted(live))
     old_to_new = {old_id: new_id for new_id, old_id in enumerate(new_to_old)}
 
@@ -229,9 +239,30 @@ def eliminate_dead_nodes(
 
     return CompactedGraph(
         snapshot=compacted_snapshot,
-        registry=registry,
+        registry=validated.registry,
         field_resolutions=compacted_fields,
         old_to_new=old_to_new,
         new_to_old=new_to_old,
         node_output_types=compacted_outputs,
     )
+
+
+def eliminate_dead_nodes(
+    validated: ValidatedGraph,
+    *,
+    extra_roots: Collection[int] = (),
+) -> CompactedGraph:
+    """Prune nodes unreachable from outputs, ``always_live`` NodeCalls, and ``extra_roots``.
+
+    Follows only wires belonging to active methods on each live ``NodeCall`` (``init``,
+    ``compute``, ``cleanup``, and wired ``event`` handlers), strips inactive-only wires
+    from surviving ``NodeCall``s while preserving ``params``/``nttp_args``/``map_variant``
+    via ``dataclasses.replace``, preserves all declared ``externals``, ``trigger_groups``,
+    and remapped ``node_output_types``, and compacts live nodes in ascending original
+    node-ID order to dense ``0..M-1``.
+    """
+    roots = _collect_visibility_roots(validated.snapshot, validated.registry, extra_roots)
+    live, active_reads_by_old_id = _trace_live_subgraph(
+        validated.snapshot, validated.registry, roots
+    )
+    return _compact_validated_graph(validated, live, active_reads_by_old_id)
