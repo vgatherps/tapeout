@@ -319,6 +319,20 @@ def _method_writes(
     return tuple(writes), tuple(event_writes)
 
 
+def _wired_event_trigger(
+    port_maps: NodeCallPortMaps, method: MethodSpec
+) -> tuple[str | None, Endpoint | None]:
+    """Return `(event_port, trigger_event)` for an event method, or `(None, None)`."""
+    if method.kind != "event" or method.event_port is None:
+        return None, None
+    ev_port = method.event_port
+    wired_ev = port_maps.events.get(ev_port)
+    if wired_ev is None:
+        wired_tev = port_maps.tensor_events.get(ev_port)
+        wired_ev = wired_tev.ref if wired_tev is not None else None
+    return ev_port, (wired_ev.trigger if wired_ev is not None else None)
+
+
 def _emit_node_calls(
     compacted: CompactedGraph,
     resolver: _TransparentResolver,
@@ -348,19 +362,10 @@ def _emit_node_calls(
         emitted = sorted(active_methods(node_def, node), key=lambda m: kind_order[m.kind])
 
         for method in emitted:
+            # 1. Resolve upstream reads/triggers, writes, and event trigger endpoint.
             upstream_reads, read_triggers = resolver.resolve_method(port_maps, method)
             writes, event_writes = _method_writes(nid, method)
-
-            trigger_event: Endpoint | None = None
-            ev_port: str | None = None
-            if method.kind == "event" and method.event_port is not None:
-                ev_port = method.event_port
-                wired_ev = port_maps.events.get(ev_port)
-                if wired_ev is None:
-                    wired_tev = port_maps.tensor_events.get(ev_port)
-                    wired_ev = wired_tev.ref if wired_tev is not None else None
-                if wired_ev is not None:
-                    trigger_event = wired_ev.trigger
+            ev_port, trigger_event = _wired_event_trigger(port_maps, method)
 
             cid = _emit_call(
                 calls,
@@ -374,6 +379,7 @@ def _emit_node_calls(
                 trigger_event=trigger_event,
             )
 
+            # 2. Index runtime writers, read triggers, and per-node handler lists.
             if method.kind in ("compute", "event"):
                 if read_triggers:
                     call_read_triggers[cid] = read_triggers
@@ -519,6 +525,62 @@ def _synthesize_trigger_handlers(
     return external_handler_calls, event_handler_calls, syn_ev_deps
 
 
+def _compute_runtime_call_deps(
+    call: MethodAccess,
+    state: _EmittedCallsState,
+    event_producers: Mapping[OutputRef, CallId],
+    external_handler_calls: Mapping[ExternalRef, CallId],
+    event_handler_calls: Mapping[OutputRef, CallId],
+    ext_decl_order: Mapping[str, int],
+) -> tuple[CallId, ...]:
+    """Compute sorted scheduling dependencies for one non-synthetic COMPUTE/EVENT_HANDLER call."""
+    deps: set[CallId] = set()
+
+    # 1. Data-read dependencies on all runtime writers of each upstream OutputRef.
+    for ep in call.upstream_reads:
+        if isinstance(ep, OutputRef):
+            deps.update(state.runtime_data_writers.get(ep, ()))
+
+    # 2. Synthetic marker dependencies for consumed externals and read-side triggers.
+    ext_markers, ev_markers = _consumed_external_and_event_markers(
+        call, state.call_read_triggers.get(call.call_id, ())
+    )
+    for ext_ref in ext_markers:
+        deps.add(external_handler_calls[ext_ref])
+    for ev_ref in ev_markers:
+        deps.add(event_handler_calls[ev_ref])
+
+    # 3. Internal event trigger producer dependency.
+    if isinstance(call.trigger_event, OutputRef):
+        producer_id = event_producers.get(call.trigger_event)
+        if producer_id is None:
+            raise GraphValidationError(
+                f"EVENT_HANDLER {call.method_name!r} is triggered by internal event "
+                f"({call.trigger_event.node_id}, {call.trigger_event.port!r}) which has "
+                f"no active runtime event producer",
+                node_id=call.graph_node_id,
+                port=call.event_port,
+            )
+        deps.add(producer_id)
+
+    # 4. Same-node ordering: external handler declaration order + handlers-before-compute.
+    if (
+        call.kind == CallKind.EVENT_HANDLER
+        and call.graph_node_id is not None
+        and isinstance(call.trigger_event, ExternalRef)
+    ):
+        my_order = ext_decl_order[call.trigger_event.name]
+        for earlier_order, earlier_cid in state.node_external_handlers.get(call.graph_node_id, ()):
+            if earlier_order < my_order:
+                deps.add(earlier_cid)
+
+    if call.kind == CallKind.COMPUTE and call.graph_node_id is not None:
+        deps.update(state.node_handler_ids.get(call.graph_node_id, ()))
+
+    deps.discard(call.call_id)
+    return tuple(sorted(deps))
+
+
 def _build_call_deps(
     access_table: AccessTable,
     state: _EmittedCallsState,
@@ -534,61 +596,19 @@ def _build_call_deps(
     for call in access_table.runtime_calls():
         if call.kind == CallKind.SYNTHETIC_EVENT_JOIN:
             call_deps[call.call_id] = join_deps[call.call_id]
-            continue
-        if call.kind == CallKind.SYNTHETIC_EXTERNAL_HANDLER:
+        elif call.kind == CallKind.SYNTHETIC_EXTERNAL_HANDLER:
             call_deps[call.call_id] = ()
-            continue
-        if call.kind == CallKind.SYNTHETIC_EVENT_HANDLER:
+        elif call.kind == CallKind.SYNTHETIC_EVENT_HANDLER:
             call_deps[call.call_id] = syn_ev_deps[call.call_id]
-            continue
-
-        deps: set[CallId] = set()
-
-        for ep in call.upstream_reads:
-            if isinstance(ep, OutputRef):
-                deps.update(state.runtime_data_writers.get(ep, ()))
-
-        ext_markers, ev_markers = _consumed_external_and_event_markers(
-            call, state.call_read_triggers.get(call.call_id, ())
-        )
-        for ext_ref in ext_markers:
-            deps.add(external_handler_calls[ext_ref])
-        for ev_ref in ev_markers:
-            deps.add(event_handler_calls[ev_ref])
-
-        if isinstance(call.trigger_event, OutputRef):
-            producer_id = event_producers.get(call.trigger_event)
-            if producer_id is None:
-                raise GraphValidationError(
-                    f"EVENT_HANDLER {call.method_name!r} is triggered by internal event "
-                    f"({call.trigger_event.node_id}, {call.trigger_event.port!r}) which has "
-                    f"no active runtime event producer",
-                    node_id=call.graph_node_id,
-                    port=call.event_port,
-                )
-            deps.add(producer_id)
-
-        # Declaration-order edges between handlers on distinct externals on the same node
-        # (matching Breadboard builder.rs:1169-1185).
-        if (
-            call.kind == CallKind.EVENT_HANDLER
-            and call.graph_node_id is not None
-            and isinstance(call.trigger_event, ExternalRef)
-        ):
-            my_order = ext_decl_order[call.trigger_event.name]
-            for earlier_order, earlier_cid in state.node_external_handlers.get(
-                call.graph_node_id, ()
-            ):
-                if earlier_order < my_order:
-                    deps.add(earlier_cid)
-
-        # Strong handler-before-compute invariant on the same graph node.
-        if call.kind == CallKind.COMPUTE and call.graph_node_id is not None:
-            deps.update(state.node_handler_ids.get(call.graph_node_id, ()))
-
-        deps.discard(call.call_id)
-        call_deps[call.call_id] = tuple(sorted(deps))
-
+        else:
+            call_deps[call.call_id] = _compute_runtime_call_deps(
+                call,
+                state,
+                event_producers,
+                external_handler_calls,
+                event_handler_calls,
+                ext_decl_order,
+            )
     return call_deps
 
 
