@@ -5,7 +5,8 @@
 namespace tapeout_test {
 
 struct Add {
-    static void compute(tapeout::In<double, "a"> a, tapeout::In<double, "b"> b, tapeout::Out<double, "output"> output) {
+    static void compute(tapeout::In<double, "a"> a, tapeout::In<double, "b"> b,
+                        tapeout::EphemeralOut<double, "output"> output) {
         if (a.is_valid() && b.is_valid()) {
             output.set(*a + *b);
         } else {
@@ -13,7 +14,7 @@ struct Add {
         }
     }
 
-    using tapeout_methods = tapeout::methods<tapeout::compute<&Add::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Add, compute)>;
 };
 
 struct ConstantInit {
@@ -26,7 +27,7 @@ struct Constant {
         return {};
     }
 
-    using tapeout_methods = tapeout::methods<tapeout::init<&Constant::init>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, Constant, init)>;
 };
 
 struct Counter {
@@ -49,8 +50,8 @@ struct Counter {
         }
     }
 
-    using tapeout_methods = tapeout::methods<tapeout::init<&Counter::init>, tapeout::event<&Counter::on_increment>,
-                                             tapeout::event<&Counter::on_reset>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, Counter, init), TAPEOUT_METHOD(event, Counter, on_increment),
+                                             TAPEOUT_METHOD(event, Counter, on_reset)>;
 };
 
 struct ThresholdAlert {
@@ -63,7 +64,7 @@ struct ThresholdAlert {
         }
     }
 
-    using tapeout_methods = tapeout::methods<tapeout::compute<&ThresholdAlert::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ThresholdAlert, compute)>;
 };
 
 struct Interleaved {
@@ -73,7 +74,7 @@ struct Interleaved {
         doubled.set(2.0 * *input);
     }
 
-    using tapeout_methods = tapeout::methods<tapeout::compute<&Interleaved::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Interleaved, compute)>;
 };
 
 struct Pulse {
@@ -83,7 +84,7 @@ struct Pulse {
         }
     }
 
-    using tapeout_methods = tapeout::methods<tapeout::compute<&Pulse::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Pulse, compute)>;
 };
 
 struct EventLogger {
@@ -99,7 +100,16 @@ struct EventLogger {
         last.set(last_value);
     }
 
-    using tapeout_methods = tapeout::methods<tapeout::init<&EventLogger::init>, tapeout::event<&EventLogger::on_log>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, EventLogger, init), TAPEOUT_METHOD(event, EventLogger, on_log)>;
 };
 
 }  // namespace tapeout_test
+
+TAPEOUT_TYPE(tapeout_test::Add, "nodes/basic.hpp");
+TAPEOUT_TYPE(tapeout_test::Constant, "nodes/basic.hpp");
+TAPEOUT_TYPE(tapeout_test::Counter, "nodes/basic.hpp");
+TAPEOUT_TYPE(tapeout_test::ThresholdAlert, "nodes/basic.hpp");
+TAPEOUT_TYPE(tapeout_test::EventLogger, "nodes/basic.hpp");
+TAPEOUT_TYPE(tapeout_test::Interleaved, "nodes/basic.hpp");
+TAPEOUT_TYPE(tapeout_test::Pulse, "nodes/basic.hpp");
+TAPEOUT_TYPE(tapeout_test::ConstantInit, "nodes/basic.hpp");

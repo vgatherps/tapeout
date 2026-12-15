@@ -22,16 +22,21 @@ struct tapeout::ValueSpec<cf::Cup> {
     static bool is_valid(const cf::Cup&) noexcept { return true; }
 };
 
-template <>
-struct tapeout::Fields<cf::Cup> : std::true_type {};
+#ifdef TAPEOUT_CF_CONTROL
+TAPEOUT_TYPE(cf::Cup, "fixture.hpp", TAPEOUT_FIELD(cf::Cup, cafe));
+#else
+TAPEOUT_TYPE(cf::Cup, "fixture.hpp", TAPEOUT_FIELD(cf::Cup, café));
+#endif
 
 namespace cf {
 
 struct Node {
     static void compute(tapeout::Out<Cup, "cup">);
-    using tapeout_methods = tapeout::methods<tapeout::compute<&Node::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Node, compute)>;
 };
 
 }  // namespace cf
+
+TAPEOUT_TYPE(cf::Node, "fixture.hpp");
 
 static_assert(tapeout::check_node<cf::Node>());

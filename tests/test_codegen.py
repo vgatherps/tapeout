@@ -28,6 +28,8 @@ BASIC_REGISTRY_PATH = (
     Path(__file__).resolve().parent.parent / "cpp" / "tests" / "golden" / "basic_registry.json"
 )
 
+_F64 = {"name": "F64", "cpp_type": "double", "kind": "builtin"}
+
 
 def _import_module_from_path(name: str, path: Path) -> Any:
     spec = importlib.util.spec_from_file_location(name, path)
@@ -39,6 +41,311 @@ def _import_module_from_path(name: str, path: Path) -> Any:
     finally:
         sys.modules.pop(name, None)
     return mod
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {}, {"config": {}}, {"types": []}, {"nodes": []},
+        {"types": [], "nodes": []},
+        {"schema_version": 1, "types": [], "nodes": []},
+        {"schema_version": True, "types": [], "nodes": []},
+        {"schema_version": 2, "types": None, "nodes": []},
+        {"schema_version": 2, "types": [], "nodes": {}},
+    ],
+)
+def test_registry_requires_v2_schema_and_types_nodes_arrays(data: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="registry"):
+        load_registry(data)
+
+
+def test_registry_rejects_duplicate_keys_before_json_can_drop_them(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="duplicate.*types"):
+        load_registry('{"schema_version": 2, "types": [null], "types": [], "nodes": []}')
+    path = tmp_path / "registry.json"
+    path.write_text(
+        '{"schema_version": 2, "types": [], "nodes": [{"name": "Old", "name": "New", '
+        '"cpp_type": "New", "cpp_header": "new.hpp"}]}'
+    )
+    with pytest.raises(ValueError, match="duplicate.*name"):
+        load_registry(path)
+
+
+def test_registry_identifies_headers_and_write_only_outputs() -> None:
+    registry = load_registry(BASIC_REGISTRY_PATH)
+    types = registry.type_map()
+    assert types["F64"].cpp_header == "tapeout/value.hpp"
+    assert types["F64"].copy_assignable
+    assert types["Level"].cpp_header == "nodes/structs.hpp"
+    nodes = {node.name: node for node in registry.nodes}
+    assert nodes["Add"].cpp_header == "nodes/basic.hpp"
+    assert nodes["MidPrice"].cpp_header == "nodes/structs.hpp"
+    assert [p.name for p in nodes["Add"].methods[0].ports if p.ephemeral] == ["output"]
+    assert not any(p.ephemeral for m in nodes["Counter"].methods for p in m.ports)
+
+
+_COMPUTE = {"kind": "compute", "name": "run"}
+_INIT = {"kind": "init", "name": "setup"}
+_NODE = {"name": "Read", "cpp_type": "Read", "methods": [_COMPUTE]}
+_CONFIG = {"cpp_type": "Config", "type": "struct", "fields": [{"name": "x", "type": "i64"}]}
+_PARAM_INIT = {
+    **_INIT, "ports": [{"name": "cfg", "access": "read", "kind": "param", "type": "struct"}],
+}
+_PAYLOAD = {"name": "tick", "kind": "event_payload", "access": "read", "type": "F64"}
+_EVENT = {"kind": "event", "name": "on_tick", "ports": [_PAYLOAD]}
+
+
+def test_python_registry_uses_shared_defaults_without_headers() -> None:
+    node = {**_NODE, "params": _CONFIG, "methods": [_PARAM_INIT, _EVENT]}
+    registry = load_registry(
+        {
+            "schema_version": 2,
+            "types": [{**_F64, "fields": None}],
+            "nodes": [node],
+            "other": [],
+        }
+    )
+    value = registry.types[0]
+    assert value.cpp_header is None and value.copy_assignable and not value.fields
+    read = registry.nodes[0]
+    assert read.cpp_header is None
+    assert read.params is not None and read.params.cpp_header is None
+    assert read.methods[1].event_port == "tick"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"fields": "ab"}, {"doc": 123}, {"name": 1},
+        {"cpp_type": ""}, {"cpp_type": None}, {"cpp_type": 123},
+        {"copy_assignable": None}, {"copy_assignable": "false"}, {"copy_assignable": 1},
+    ],
+)
+def test_malformed_value_descriptors(bad: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match=next(iter(bad))):
+        load_registry({"schema_version": 2, "types": [{**_F64, **bad}], "nodes": []})
+
+
+@pytest.mark.parametrize(
+    ("name", "error"),
+    [(None, r"fields\.0\.name"), ("lambda", "invalid Python identifier 'lambda'")],
+)
+def test_value_and_param_fields_require_python_names(name: str | None, error: str) -> None:
+    quote = {
+        "name": "Quote",
+        "cpp_type": "Quote",
+        "kind": "struct",
+        "fields": [{"name": name, "type": "F64"}],
+    }
+    with pytest.raises(ValueError, match=error):
+        load_registry({"schema_version": 2, "types": [_F64, quote], "nodes": []})
+
+    params = {**_CONFIG, "fields": [{"name": name, "type": "i64"}]}
+    node = {**_NODE, "params": params, "methods": [_PARAM_INIT]}
+    with pytest.raises(ValueError, match=error):
+        load_registry({"schema_version": 2, "types": [], "nodes": [node]})
+
+
+def test_duplicate_cpp_value_type() -> None:
+    with pytest.raises(ValueError, match="share C\\+\\+ type 'double'"):
+        load_registry(
+            {"schema_version": 2, "types": [_F64, {**_F64, "name": "Other"}], "nodes": []}
+        )
+
+
+@pytest.mark.parametrize(
+    ("bad", "error"),
+    [
+        ({"doc": 123}, "doc"),
+        ({"cpp_type": None}, "cpp_type"),
+        ({"cpp_type": 123}, "cpp_type"),
+        ({"cpp_type": ""}, "cpp_type"),
+        ({"has_state": "false"}, "has_state"),
+        ({"params": {**_CONFIG, "cpp_type": None}}, "cpp_type"),
+        ({"params": {**_CONFIG, "cpp_type": 123}}, "cpp_type"),
+        ({"params": {**_CONFIG, "cpp_type": ""}}, "cpp_type"),
+        ({"params": "f64"}, "params"),
+        ({"params": {"type": "f64", "cpp_type": "double", "cpp_header": "x"}}, "scalar params"),
+        (
+            {"params": {**_CONFIG, "cpp_header": "cfg//unsafe.hpp"}, "methods": [_PARAM_INIT]},
+            "Config.*invalid cpp_header",
+        ),
+        (
+            {
+                "params": {**_CONFIG, "cpp_header": "cfg.hpp", "fields": [0]},
+                "methods": [_PARAM_INIT],
+            },
+            "fields",
+        ),
+        (
+            {
+                "params": {
+                    **_CONFIG,
+                    "cpp_header": "cfg.hpp",
+                    "fields": [{"name": "x", "type": "f64", "doc": 1}],
+                },
+                "methods": [_PARAM_INIT],
+            },
+            "doc",
+        ),
+        ({"methods": None}, "methods"),
+        ({"methods": []}, "non-empty list"),
+        ({"methods": [None]}, "methods"),
+        ({"methods": [{**_COMPUTE, "ports": [None]}]}, "ports"),
+        ({"methods": [{**_COMPUTE, "static": "false"}]}, "static"),
+        ({"methods": [{**_COMPUTE, "static": False}]}, "stateless"),
+        ({"methods": [{**_INIT, "static": False}], "has_state": True}, "static"),
+        ({"methods": [{**_COMPUTE, "name": ""}]}, "name"),
+        ({"methods": [_INIT, {**_COMPUTE, "name": "setup"}]}, "duplicate method"),
+        ({"methods": [_INIT, {**_INIT, "name": "again"}]}, "multiple 'init'"),
+        ({"methods": [_COMPUTE, {**_COMPUTE, "name": "again"}]}, "multiple 'compute'"),
+        ({"methods": [{**_EVENT, "event_port": "other"}]}, "event_port"),
+        ({"methods": [{**_EVENT, "ports": []}]}, "exactly 1 event read port"),
+        ({"methods": [_EVENT, {**_EVENT, "name": "again"}]}, "multiple handlers"),
+        ({"methods": [{**_COMPUTE, "ports": [_PAYLOAD]}]}, "event read port"),
+    ],
+)
+def test_invalid_node_descriptors(bad: dict[str, Any], error: str) -> None:
+    with pytest.raises(ValueError, match=error):
+        load_registry({"schema_version": 2, "types": [_F64], "nodes": [{**_NODE, **bad}]})
+
+
+def test_only_init_may_read_params_even_if_the_same_port_is_reused() -> None:
+    param = {"name": "initial", "access": "read", "kind": "param", "type": "f64"}
+    node = {
+        **_NODE, "params": {"type": "f64", "cpp_type": "double"},
+        "methods": [{**_INIT, "ports": [param]}, {**_COMPUTE, "ports": [param]}],
+    }
+    with pytest.raises(ValueError, match="non-init.*initial"):
+        load_registry({"schema_version": 2, "types": [], "nodes": [node]})
+
+
+def test_only_ordinary_ports_can_repeat_and_only_across_methods() -> None:
+    from tapeout.codegen import resolve_node_ports
+
+    source = {"name": "x", "access": "read", "kind": "scalar", "type": "F64"}
+    output: dict[str, Any] = {**source, "name": "result", "access": "write"}
+    ports = [source, output]
+    node = {**_NODE, "methods": [{**_INIT, "ports": ports}, {**_COMPUTE, "ports": ports}]}
+    data = {"schema_version": 2, "types": [_F64], "nodes": [node]}
+    registry = load_registry(data)
+    resolved = resolve_node_ports(registry.nodes[0], {"F64"})
+    assert [p.name for p in resolved.scalar_inputs] == ["x"]
+    assert [p.name for p in resolved.outputs] == ["result"]
+
+    output["ephemeral"] = True
+    with pytest.raises(ValueError, match="result.*one writer"):
+        load_registry(data)
+    ports[:] = [source, source]
+    with pytest.raises(ValueError, match="duplicate port.*x"):
+        load_registry(data)
+
+
+def test_param_struct_requires_fields() -> None:
+    node = {
+        "name": "Read", "cpp_type": "Read", "cpp_header": "read.hpp",
+        "params": {"cpp_type": "Config", "cpp_header": "cfg.hpp", "type": "struct", "fields": []},
+        "methods": [_PARAM_INIT],
+    }
+    with pytest.raises(ValueError, match="Config.*non-empty list"):
+        load_registry({"schema_version": 2, "types": [], "nodes": [node]})
+
+
+def test_public_aliases_and_method_order_survive_loading() -> None:
+    node = {
+        "name": "Scale",
+        "cpp_type": "::user::ScaleAlias",
+        "cpp_header": "user/scale.hpp",
+        "has_state": True,
+        "params": {
+            "cpp_type": "user::ConfigAlias", "cpp_header": "user/config.hpp", "type": "struct",
+            "fields": [{"name": "factor", "type": "f64"}],
+        },
+        "methods": [
+            {
+                "kind": "init", "name": "setup", "static": True,
+                "ports": [{"name": "cfg", "access": "read", "kind": "param", "type": "struct"}],
+            },
+            {"kind": "compute", "name": "apply", "static": False},
+        ],
+    }
+    scale = load_registry({"schema_version": 2, "types": [], "nodes": [node]}).nodes[0]
+    assert scale.cpp_type == "::user::ScaleAlias"
+    assert scale.params is not None and scale.params.cpp_type == "user::ConfigAlias"
+    assert scale.params.cpp_header == "user/config.hpp"
+    assert [(m.name, m.is_static) for m in scale.methods] == [("setup", True), ("apply", False)]
+
+
+@pytest.mark.parametrize(
+    ("access", "kind"),
+    [("read", "scalar"), ("read", "param"), ("read", "event_payload"), ("write", "event")],
+)
+def test_only_scalar_writes_can_be_ephemeral(access: str, kind: str) -> None:
+    data = json.loads(BASIC_REGISTRY_PATH.read_text())
+    port = next(
+        p for node in data["nodes"] for m in node["methods"] for p in m["ports"]
+        if p["access"] == access and p["kind"] == kind
+    )
+    port["ephemeral"] = True
+    with pytest.raises(ValueError, match="cannot be ephemeral"):
+        load_registry(data)
+
+
+@pytest.mark.parametrize("marker", [1, "false", None])
+def test_ephemeral_is_a_boolean(marker: object) -> None:
+    data = json.loads(BASIC_REGISTRY_PATH.read_text())
+    add = next(node for node in data["nodes"] if node["name"] == "Add")
+    add["methods"][0]["ports"][-1]["ephemeral"] = marker
+    with pytest.raises(ValueError, match="ephemeral.*boolean|bool_type"):
+        load_registry(data)
+
+
+def test_ephemeral_writers_must_agree_even_in_init() -> None:
+    data = json.loads(BASIC_REGISTRY_PATH.read_text())
+    counter = next(node for node in data["nodes"] if node["name"] == "Counter")
+    init = next(m for m in counter["methods"] if m["kind"] == "init")
+    next(p for p in init["ports"] if p["access"] == "write")["ephemeral"] = True
+    with pytest.raises(ValueError, match="Counter.*value.*conflicts across methods"):
+        load_registry(data)
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_graph_int_does_not_shadow_param_types(tmp_path: Path, split: bool) -> None:
+    from typing import get_type_hints
+
+    value = {**_F64, "name": "int", "cpp_type": "int"}
+    param = {"name": "cfg", "access": "read", "kind": "param", "type": "struct"}
+    output = {"name": "out", "access": "write", "kind": "scalar", "type": "int"}
+    node: dict[str, Any] = {
+        **_NODE,
+        "params": _CONFIG,
+        "methods": [{**_INIT, "ports": [param, output]}],
+    }
+    other = {
+        "name": "Limit", "cpp_type": "Limit",
+        "params": {"type": "u64", "cpp_type": "std::uint64_t", "fields": []},
+        "methods": [{**_INIT, "ports": [{**param, "type": "u64"}, output]}],
+    }
+    data = {"schema_version": 2, "types": [value], "nodes": [node, other]}
+    scalar = load_registry(data).nodes[1].params
+    assert scalar is not None and scalar.cpp_header is None and not scalar.fields
+
+    source = tmp_path / "registry.json"
+    source.write_text(json.dumps(data))
+    target = tmp_path / ("ints" if split else "ints.py")
+    codegen_cli([str(source), "--split-dir" if split else "-o", str(target)])
+    name = "_tapeout_test_ints"
+    try:
+        m = _import_module_from_path(name, target / "__init__.py" if split else target)
+        assert get_type_hints(m.Limit)["cfg"] is int
+        assert get_type_hints(m.Limit)["return"] is m.int
+        with Graph() as graph:
+            assert type(m.Read(m.Config(x=-3))) is m.int
+            assert type(m.Limit(4)) is m.int
+        assert [n["params"] for n in json.loads(graph.to_json())["nodes"]] == [{"x": -3}, 4]
+    finally:
+        for child in ("types", "params", "nodes"):
+            sys.modules.pop(f"{name}.{child}", None)
 
 
 def test_generate_bundle_from_real_cpp_basic_registry(tmp_path: Path) -> None:
@@ -163,7 +470,7 @@ def test_generated_bundle_split_empty_and_shadowing_pass_strict_mypy_and_ruff(
     empty_bundle.write_text(generate_bundle(empty_reg), encoding="utf-8")
 
     # 4. Adversarial registry: user types named Event/Scalar/Graph/BaseModel/ConfigDict,
-    #    node named NodeCall, param struct, input port named `params` & `output_scalar`,
+    #    node named NodeCall, input ports named `params` & `output_scalar`,
     #    and nasty docstrings with triple quotes & backslashes!
     shadow_reg = {
         "schema_version": 2,
@@ -174,10 +481,12 @@ def test_generated_bundle_split_empty_and_shadowing_pass_strict_mypy_and_ruff(
                 "kind": "opaque",
                 "doc": 'Has """ triple quotes, \\backslash, and trailing "',
             },
-            {"name": "Scalar", "cpp_type": "user::Scalar", "kind": "builtin"},
-            {"name": "Graph", "cpp_type": "user::Graph", "kind": "builtin"},
-            {"name": "BaseModel", "cpp_type": "user::BaseModel", "kind": "builtin"},
-            {"name": "ConfigDict", "cpp_type": "user::ConfigDict", "kind": "builtin"},
+            *(
+                {
+                    "name": name, "cpp_type": f"user::{name}", "kind": "builtin",
+                }
+                for name in ("Scalar", "Graph", "BaseModel", "ConfigDict")
+            ),
         ],
         "nodes": [
             {
@@ -185,9 +494,9 @@ def test_generated_bundle_split_empty_and_shadowing_pass_strict_mypy_and_ruff(
                 "cpp_type": "user::NodeCall",
                 "has_state": False,
                 "params": {
-                    "cpp_type": "user::EmptyCfg",
+                    "cpp_type": "user::UserCfg",
                     "type": "struct",
-                    "fields": [{"name": "v", "type": "f64"}],
+                    "fields": [{"name": "enabled", "type": "bool"}],
                 },
                 "methods": [
                     {
@@ -256,10 +565,10 @@ from basic_pkg import (
 )
 from shadow_bundle import (
     BaseModel as UserBaseModel,
-    EmptyCfg,
     Event as UserEvent,
     NodeCall as UserNode,
     Scalar as UserScalar,
+    UserCfg,
 )
 from tapeout import Event, External, Graph, Tensor2D, Value
 
@@ -295,7 +604,7 @@ def build() -> Graph:
 
         ue = g.add_external("ue", UserEvent)
         ub = g.add_external("ub", UserBaseModel)
-        us = UserNode(output_scalar=ue, params=ub, cfg=EmptyCfg(v=1.0))
+        us = UserNode(output_scalar=ue, params=ub, cfg=UserCfg(enabled=True))
         assert_type(us, UserScalar[Value])
     return g
 """,
@@ -334,10 +643,15 @@ def test_open_set_custom_struct_types_overflow_and_sink(tmp_path: Path) -> None:
     custom_registry = {
         "schema_version": 2,
         "types": [
-            {"name": "trading::Price", "cpp_type": "trading::Price", "kind": "opaque"},
+            {
+                "name": "trading::Price", "cpp_type": "trading::Price", "kind": "opaque",
+                "cpp_header": "trading/price.hpp", "copy_assignable": True,
+            },
             {
                 "name": "trading::Quote",
                 "cpp_type": "trading::Quote",
+                "cpp_header": "trading/quote.hpp",
+                "copy_assignable": True,
                 "kind": "struct",
                 "fields": [
                     {"name": "bid", "type": "trading::Price"},
@@ -349,9 +663,11 @@ def test_open_set_custom_struct_types_overflow_and_sink(tmp_path: Path) -> None:
             {
                 "name": "Pulse",
                 "cpp_type": "trading::Pulse",
+                "cpp_header": "trading/nodes.hpp",
                 "has_state": False,
                 "params": {
                     "cpp_type": "trading::PulseCfg",
+                    "cpp_header": "trading/config.hpp",
                     "type": "struct",
                     "fields": [
                         {"name": "count", "type": "u64"},
@@ -399,6 +715,7 @@ def test_open_set_custom_struct_types_overflow_and_sink(tmp_path: Path) -> None:
             {
                 "name": "AuditSink",
                 "cpp_type": "trading::AuditSink",
+                "cpp_header": "trading/nodes.hpp",
                 "has_state": True,
                 "methods": [
                     {
@@ -449,14 +766,10 @@ def test_open_set_custom_struct_types_overflow_and_sink(tmp_path: Path) -> None:
         m.PulseCfg(count=1, delta=0, scale=1.0, enabled=1, label="x")
 
 
-def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> None:
+def test_registry_validation_rejects_collisions_templates_and_invalid_ports() -> None:
     assert unqualified_cpp_name("ns::Config<std::string>") == "Config<std::string>"
 
-    with pytest.raises(ValueError, match="schema_version"):
-        load_registry({"schema_version": 1, "types": [], "nodes": []})
-
     # Template specialization node name rejected with clear message
-    dummy_compute = [{"kind": "compute", "name": "compute", "static": True, "ports": []}]
     with pytest.raises(ValueError, match="template specialization"):
         load_registry(
             {
@@ -466,8 +779,9 @@ def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> N
                     {
                         "name": "EMA<double>",
                         "cpp_type": "ns::EMA<double>",
+                        "cpp_header": "nodes.hpp",
                         "has_state": True,
-                        "methods": dummy_compute,
+                        "methods": [_COMPUTE],
                     }
                 ],
             }
@@ -480,9 +794,7 @@ def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> N
                 "schema_version": 2,
                 "types": [
                     {
-                        "name": "F64",
-                        "cpp_type": "double",
-                        "kind": "builtin",
+                        **_F64,
                         "fields": [{"name": "x", "type": "F64"}],
                     }
                 ],
@@ -496,10 +808,12 @@ def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> N
             {
                 "schema_version": 2,
                 "types": [
-                    {"name": "F64", "cpp_type": "double", "kind": "builtin"},
+                    _F64,
                     {
                         "name": "BadStruct",
                         "cpp_type": "BadStruct",
+                        "cpp_header": "bad.hpp",
+                        "copy_assignable": True,
                         "kind": "struct",
                         "fields": [{"name": "_graph", "type": "F64"}],
                     },
@@ -516,11 +830,12 @@ def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> N
         load_registry(
             {
                 "schema_version": 2,
-                "types": [{"name": "F64", "cpp_type": "double", "kind": "builtin"}],
+                "types": [_F64],
                 "nodes": [
                     {
                         "name": "Alert",
                         "cpp_type": "Alert",
+                        "cpp_header": "nodes.hpp",
                         "has_state": False,
                         "methods": [
                             {
@@ -536,8 +851,9 @@ def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> N
                     {
                         "name": "AlertOutputs",
                         "cpp_type": "AlertOutputs",
+                        "cpp_header": "nodes.hpp",
                         "has_state": False,
-                        "methods": dummy_compute,
+                        "methods": [{"kind": "compute", "name": "run"}],
                     },
                 ],
             }
@@ -553,11 +869,13 @@ def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> N
                     {
                         "name": "First",
                         "cpp_type": "First",
+                        "cpp_header": "nodes.hpp",
                         "has_state": False,
                         "params": {
                             "cpp_type": "ns::Foo",
+                            "cpp_header": "foo.hpp",
                             "type": "struct",
-                            "fields": [{"name": "v", "type": "f64"}],
+                            "fields": [{"name": "enabled", "type": "bool"}],
                         },
                         "methods": [
                             {
@@ -570,8 +888,8 @@ def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> N
                     {
                         "name": "Foo",
                         "cpp_type": "ns::FooNode",
-                        "has_state": False,
-                        "methods": dummy_compute,
+                        "cpp_header": "nodes.hpp",
+                        "methods": [_COMPUTE],
                     },
                 ],
             }
@@ -587,9 +905,11 @@ def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> N
                     {
                         "name": "BadParam",
                         "cpp_type": "BadParam",
+                        "cpp_header": "nodes.hpp",
                         "has_state": False,
                         "params": {
                             "cpp_type": "ns::BadCfg",
+                            "cpp_header": "config.hpp",
                             "type": "struct",
                             "fields": [{"name": "model_config", "type": "f64"}],
                         },
@@ -615,9 +935,10 @@ def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> N
                     {
                         "name": "MissingParamPort",
                         "cpp_type": "MissingParamPort",
+                        "cpp_header": "nodes.hpp",
                         "has_state": False,
                         "params": {"cpp_type": "double", "type": "f64"},
-                        "methods": dummy_compute,
+                        "methods": [{"kind": "init", "name": "init"}],
                     }
                 ],
             }
@@ -633,6 +954,7 @@ def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> N
                     {
                         "name": "StrayParamPort",
                         "cpp_type": "StrayParamPort",
+                        "cpp_header": "nodes.hpp",
                         "has_state": False,
                         "methods": [
                             {
@@ -647,15 +969,16 @@ def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> N
         )
 
     # param port colliding with scalar input port rejected
-    with pytest.raises(ValueError, match="collides with an input port"):
+    with pytest.raises(ValueError, match="DupParamInput.*x.*collides"):
         load_registry(
             {
                 "schema_version": 2,
-                "types": [{"name": "F64", "cpp_type": "double", "kind": "builtin"}],
+                "types": [_F64],
                 "nodes": [
                     {
                         "name": "DupParamInput",
                         "cpp_type": "DupParamInput",
+                        "cpp_header": "nodes.hpp",
                         "has_state": False,
                         "params": {"cpp_type": "double", "type": "f64"},
                         "methods": [
@@ -680,11 +1003,12 @@ def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> N
         load_registry(
             {
                 "schema_version": 2,
-                "types": [{"name": "F64", "cpp_type": "double", "kind": "builtin"}],
+                "types": [_F64],
                 "nodes": [
                     {
                         "name": "BadPort",
                         "cpp_type": "BadPort",
+                        "cpp_header": "nodes.hpp",
                         "has_state": False,
                         "methods": [
                             {
@@ -703,20 +1027,23 @@ def test_registry_validation_rejects_collisions_templates_and_bad_schemas() -> N
         load_registry(
             {
                 "schema_version": 2,
-                "types": [{"name": "F64", "cpp_type": "double", "kind": "builtin"}],
+                "types": [_F64],
                 "nodes": [
                     {
                         "name": "InOut",
                         "cpp_type": "InOut",
+                        "cpp_header": "nodes.hpp",
                         "has_state": False,
                         "methods": [
                             {
                                 "kind": "compute",
                                 "name": "compute",
-                                "ports": [
-                                    _port("x", "read", "scalar", "F64"),
-                                    _port("x", "write", "scalar", "F64"),
-                                ],
+                                "ports": [_port("x", "read", "scalar", "F64")],
+                            },
+                            {
+                                "kind": "init",
+                                "name": "init",
+                                "ports": [_port("x", "write", "scalar", "F64")],
                             }
                         ],
                     }

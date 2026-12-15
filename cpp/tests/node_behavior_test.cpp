@@ -25,7 +25,8 @@ TEST_CASE("Add sums valid inputs") {
     const double a = 1.5;
     const double b = 2.0;
     double output = 0.0;
-    Add::compute(tapeout::In<double, "a">{a}, tapeout::In<double, "b">{b}, tapeout::Out<double, "output">{output});
+    Add::compute(tapeout::In<double, "a">{a}, tapeout::In<double, "b">{b},
+                 tapeout::EphemeralOut<double, "output">{output});
     CHECK(output == 3.5);
 }
 
@@ -34,11 +35,11 @@ TEST_CASE("Add with one invalid input gives an invalid output") {
     const double invalid = nan_value;
     double output = 0.0;
     Add::compute(tapeout::In<double, "a">{invalid}, tapeout::In<double, "b">{valid},
-                 tapeout::Out<double, "output">{output});
+                 tapeout::EphemeralOut<double, "output">{output});
     CHECK(std::isnan(output));
     output = 0.0;
     Add::compute(tapeout::In<double, "a">{valid}, tapeout::In<double, "b">{invalid},
-                 tapeout::Out<double, "output">{output});
+                 tapeout::EphemeralOut<double, "output">{output});
     CHECK(std::isnan(output));
 }
 

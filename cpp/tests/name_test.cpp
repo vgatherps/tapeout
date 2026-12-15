@@ -9,29 +9,29 @@
 #include <string>
 #include <string_view>
 
-namespace name_fixture {
-struct Outer {
-    struct Settings {};
-};
-}  // namespace name_fixture
-
-template <>
-inline constexpr std::string_view tapeout::cpp_name<unsigned int> = "std::uint32_t";
-
-TEST_CASE("ordinary types use their qualified C++ spelling without a declaration") {
-    CHECK(tapeout::cpp_name<name_fixture::Outer> == "name_fixture::Outer");
-    CHECK(tapeout::cpp_name<name_fixture::Outer::Settings> == "name_fixture::Outer::Settings");
-    CHECK(tapeout::cpp_name<tapeout::Unit> == "tapeout::Unit");
-    CHECK(tapeout::cpp_name<bool> == "bool");
-    CHECK(tapeout::cpp_name<double> == "double");
-    CHECK(tapeout::cpp_name<float> == "float");
+TEST_CASE("builtin graph values have portable C++ spellings") {
+    CHECK(tapeout::CppType<tapeout::Unit>::name == "tapeout::Unit");
+    CHECK(tapeout::CppType<double>::name == "double");
+    CHECK(tapeout::CppType<float>::name == "float");
 }
 
-TEST_CASE("aliases keep their portable spellings instead of the underlying type") {
-    CHECK(tapeout::cpp_name<std::int64_t> == "std::int64_t");
-    CHECK(tapeout::cpp_name<std::uint64_t> == "std::uint64_t");
-    CHECK(tapeout::cpp_name<std::string> == "std::string");
-    CHECK(tapeout::cpp_name<unsigned int> == "std::uint32_t");
+TEST_CASE("qualified names are identifiers joined by ::") {
+    using tapeout::detail::is_qualified_name;
+    CHECK(is_qualified_name("Add"));
+    CHECK(is_qualified_name("ns::inner::Add"));
+    CHECK(is_qualified_name("_x::y1"));
+    CHECK_FALSE(is_qualified_name("ns::Box<int>"));
+    CHECK_FALSE(is_qualified_name("(anonymous namespace)::N"));
+    CHECK_FALSE(is_qualified_name("operator[]"));
+    CHECK_FALSE(is_qualified_name("__elems_[0]"));
+    CHECK_FALSE(is_qualified_name("my Counter"));
+    CHECK_FALSE(is_qualified_name(""));
+    CHECK_FALSE(is_qualified_name("ns::"));
+    CHECK(is_qualified_name("::ns"));
+    CHECK_FALSE(is_qualified_name("::::ns"));
+    CHECK_FALSE(is_qualified_name("ns::struct"));
+    CHECK_FALSE(is_qualified_name("ns:::X"));
+    CHECK_FALSE(is_qualified_name("1st"));
 }
 
 TEST_CASE("every Python 3.12 hard keyword is detected") {

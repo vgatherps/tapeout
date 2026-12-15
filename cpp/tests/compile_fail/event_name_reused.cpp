@@ -10,9 +10,11 @@ struct Node {
 #else
     void on_add(tapeout::EventIn<double, "set">, tapeout::Out<double, "value">);
 #endif
-    using tapeout_methods = tapeout::methods<tapeout::event<&Node::on_set>, tapeout::event<&Node::on_add>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, Node, on_set), TAPEOUT_METHOD(event, Node, on_add)>;
 };
 
 }  // namespace cf
+
+TAPEOUT_TYPE(cf::Node, "fixture.hpp");
 
 static_assert(tapeout::check_node<cf::Node>());

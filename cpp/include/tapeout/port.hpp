@@ -3,8 +3,10 @@
 #include <tapeout/name.hpp>
 #include <tapeout/value.hpp>
 
+#include <cassert>
 #include <concepts>
 #include <cstddef>
+#include <exception>
 #include <optional>
 #include <string_view>
 #include <type_traits>
@@ -13,17 +15,6 @@
 namespace tapeout {
 
 namespace detail {
-
-template <std::size_t N>
-struct FixedString {
-    char data[N];
-
-    constexpr FixedString(const char (&literal)[N]) {
-        for (std::size_t i = 0; i < N; ++i) {
-            data[i] = literal[i];
-        }
-    }
-};
 
 template <FixedString Name>
 consteval bool check_port_name() {
@@ -164,6 +155,56 @@ class Out : public detail::WritePort<T> {
 public:
     static constexpr std::string_view port_name{Name.data, sizeof(Name.data) - 1};
     using detail::WritePort<T>::WritePort;
+};
+
+// Storage may be uninitialized. Every invocation that returns normally must set, emplace or invalidate
+// the entire output exactly once. Never read prior contents or retain a port or storage reference.
+template <class T, detail::FixedString Name>
+class
+#if __has_cpp_attribute(clang::trivial_abi)
+    [[clang::trivial_abi]]
+#endif
+    EphemeralOut {
+    static_assert(detail::check_port_name<Name>());
+    static_assert(ValueType<T>,
+                  "tapeout: a port value type needs a ValueSpec specialization (see tapeout::ValueType in value.hpp)");
+    static_assert(!std::is_empty_v<T>,
+                  "tapeout: an empty value type carries no data and can only be an event payload (EventIn, EventOut)");
+    static_assert(std::is_trivially_default_constructible_v<T> && std::is_trivially_copyable_v<T> &&
+                      std::is_trivially_copy_assignable_v<T>,
+                  "tapeout: EphemeralOut requires trivial default construction, copying and assignment; use Out otherwise");
+
+public:
+    static constexpr std::string_view port_name{Name.data, sizeof(Name.data) - 1};
+    template <std::same_as<T> U>
+    explicit EphemeralOut(U& storage) noexcept : ptr_(__builtin_addressof(storage)) {}
+    EphemeralOut(const EphemeralOut&) = delete;
+    EphemeralOut& operator=(const EphemeralOut&) = delete;
+#ifndef NDEBUG
+    ~EphemeralOut() {
+        assert((ptr_ == nullptr || std::uncaught_exceptions() > 0) && "EphemeralOut must be set or invalidated");
+    }
+#endif
+
+    void set(const T& v) noexcept { write(v); }
+    void invalidate() noexcept { write(Value<T>::invalid()); }
+
+    template <class... Args>
+        requires std::constructible_from<T, Args...>
+    T& emplace(Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...>) {
+        return write(T(std::forward<Args>(args)...));
+    }
+
+private:
+    // Deleting every copy and move constructor would force indirect passing even with trivial_abi.
+    EphemeralOut(EphemeralOut&&) = default;
+
+    T& write(const T& value) noexcept {
+        assert(ptr_ != nullptr && "EphemeralOut is written once per call");
+        return *std::exchange(ptr_, nullptr) = value;
+    }
+
+    T* ptr_;
 };
 
 template <class T, detail::FixedString Name>

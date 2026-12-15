@@ -29,7 +29,7 @@ class ResolvedArgTypes:
     def predicate(self, var: str) -> str:
         all_types = (*self.tapeout_py_names, *self.builtin_names)
         cls_expr = all_types[0] if len(all_types) == 1 else f"({', '.join(all_types)})"
-        return f"isinstance({var}, {cls_expr})"
+        return f"_to_b.isinstance({var}, {cls_expr})"
 
 
 @dataclass(frozen=True)
@@ -122,8 +122,8 @@ def resolve_magic_spec(registry: RegistrySpec, magic: MagicSpec) -> ResolvedMagi
                     tapeout_py: list[str] = []
                     builtins: list[str] = []
                     for tname in arg_tuple:
-                        if tname in BUILTIN_ARG_TYPES:
-                            builtins.append(tname)
+                        if ov.args and tname in BUILTIN_ARG_TYPES:
+                            builtins.append(f"_to_b.{tname}")
                         elif tname in type_map:
                             tapeout_py.append(type_py_names[tname])
                         else:
@@ -294,7 +294,7 @@ def _render_method(
             lines.append("")
 
         ret_union = " | ".join(_unique_ordered([ov.return_hint for ov in overloads]))
-        impl_parts = ["self", *(f"{p}: object" for p in params)]
+        impl_parts = ["self", *(f"{p}: _to_b.object" for p in params)]
         impl_sig = f"    def {name}({', '.join(impl_parts)}) -> {ret_union}:"
         if len(impl_sig) <= 100:
             lines.append(impl_sig)
@@ -308,6 +308,8 @@ def _render_method(
             )
         if doc:
             lines.append(f"        {docstring_literal(doc)}")
+        if returns_not_implemented:
+            lines.append("        from builtins import NotImplemented as _to_NotImplemented")
         for idx, ov in enumerate(overloads):
             lines.extend(
                 _render_overload_branch(
@@ -342,6 +344,7 @@ def _render_method(
             lines.extend(_render_call(ov, arg_exprs, "        ", target_override=target_override))
             return "\n".join(lines)
 
+        lines.append("        from builtins import NotImplemented as _to_NotImplemented")
         lines.extend(
             _render_overload_branch(
                 ov,
@@ -352,16 +355,16 @@ def _render_method(
         )
 
     if returns_not_implemented:
-        lines.append("        return NotImplemented")
+        lines.append("        return _to_NotImplemented")
     else:
-        type_exprs = [f"type({p}).__name__" for p in params]
+        type_exprs = [f"_to_b.type({p}).__name__" for p in params]
         lines.extend(
             [
-                "        raise TypeError(",
+                "        raise _to_b.TypeError(",
                 f'            "{name}: unsupported operand types "',
-                f"            + str(({', '.join(type_exprs)},))"
+                f"            + _to_b.str(({', '.join(type_exprs)},))"
                 if len(type_exprs) == 1
-                else f"            + str(({', '.join(type_exprs)}))",
+                else f"            + _to_b.str(({', '.join(type_exprs)}))",
                 "        )",
             ]
         )

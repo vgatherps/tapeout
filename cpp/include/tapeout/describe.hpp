@@ -3,7 +3,7 @@
 #include <tapeout/name.hpp>
 #include <tapeout/node_rules.hpp>
 #include <tapeout/port.hpp>
-#include <tapeout/reflect.hpp>
+#include <tapeout/type.hpp>
 #include <tapeout/value.hpp>
 
 #include <algorithm>
@@ -21,6 +21,7 @@ struct PortDesc {
     PortAccess access;
     PortKind kind;
     std::string type;
+    bool ephemeral = false;
 };
 
 struct MethodDesc {
@@ -38,6 +39,7 @@ struct ParamFieldDesc {
 
 struct ParamsDesc {
     std::string cpp_type;
+    std::string cpp_header;
     std::string type;
     std::vector<ParamFieldDesc> fields;
 };
@@ -52,6 +54,8 @@ struct TypeFieldDesc {
 struct TypeDesc {
     std::string name;
     std::string cpp_type;
+    std::string cpp_header;
+    bool copy_assignable;
     std::string kind;
     std::vector<TypeFieldDesc> fields;
 
@@ -61,6 +65,7 @@ struct TypeDesc {
 struct NodeDesc {
     std::string name;
     std::string cpp_type;
+    std::string cpp_header;
     bool has_state;
     std::optional<ParamsDesc> params;
     std::vector<MethodDesc> methods;
@@ -75,33 +80,36 @@ void add_value_type(NodeDesc& node, std::vector<const void*>& seen) {
         return;
     }
     seen.push_back(&type_tag<T>);
-    const std::string_view name = Value<T>::name;
+    TypeDesc type{std::string(Value<T>::name), std::string(CppType<T>::name), std::string(CppType<T>::header),
+                  std::is_copy_assignable_v<T>, Value<T>::has_fields ? "struct" : "opaque", {}};
     if constexpr (Value<T>::has_fields) {
-        TypeDesc type{std::string(name), std::string(cpp_name<T>), "struct", {}};
-        constexpr auto names = field_names<T>();
+        type.fields.reserve(field_count<T>);
         [&]<std::size_t... I>(std::index_sequence<I...>) {
-            (type.fields.push_back({std::string(names[I]), std::string(Value<field_type<I, T>>::name)}), ...);
+            (type.fields.push_back({std::string(CppType<T>::field_names[I]),
+                                    std::string(Value<field_type<I, T>>::name)}), ...);
         }(std::make_index_sequence<field_count<T>>{});
-        node.value_types.push_back(std::move(type));
+    }
+    node.value_types.push_back(std::move(type));
+    if constexpr (Value<T>::has_fields) {
         [&]<std::size_t... I>(std::index_sequence<I...>) {
             (add_value_type<field_type<I, T>>(node, seen), ...);
         }(std::make_index_sequence<field_count<T>>{});
-    } else {
-        node.value_types.push_back({std::string(name), std::string(cpp_name<T>), "opaque", {}});
     }
 }
 
 template <class T>
 ParamsDesc params_desc() {
-    constexpr auto scalar = param_scalar_name<T>();
-    ParamsDesc desc{std::string(cpp_name<T>), scalar.empty() ? "struct" : std::string(scalar), {}};
-    if constexpr (scalar.empty()) {
-        constexpr auto names = field_names<T>();
-        [&]<std::size_t... I>(std::index_sequence<I...>) {
-            (desc.fields.push_back({std::string(names[I]), std::string(param_scalar_name<field_type<I, T>>())}), ...);
-        }(std::make_index_sequence<field_count<T>>{});
+    constexpr auto scalar = param_scalar<T>();
+    if constexpr (!scalar.name.empty()) {
+        return {std::string(scalar.cpp_type), {}, std::string(scalar.name), {}};
+    } else {
+        ParamsDesc desc{std::string(CppType<T>::name), std::string(CppType<T>::header), "struct", {}};
+        desc.fields.reserve(param_fields<T>.size());
+        for (const auto& field : param_fields<T>) {
+            desc.fields.push_back({std::string(field.name), std::string(field.type)});
+        }
+        return desc;
     }
-    return desc;
 }
 
 template <class F>
@@ -113,7 +121,8 @@ void add_port(NodeDesc& node, MethodDesc& method, std::vector<const void*>& seen
         method.ports.push_back({std::string(name), info::access, info::kind, node.params->type});
     } else {
         using T = typename info::value;
-        method.ports.push_back({std::string(name), info::access, info::kind, std::string(Value<T>::name)});
+        method.ports.push_back(
+            {std::string(name), info::access, info::kind, std::string(Value<T>::name), info::ephemeral});
         if constexpr (info::kind == PortKind::event_payload) {
             method.event_port = name;
         }
@@ -123,9 +132,8 @@ void add_port(NodeDesc& node, MethodDesc& method, std::vector<const void*>& seen
 
 template <class Tag>
 void add_method(NodeDesc& node, std::vector<const void*>& seen) {
-    using tag = method_tag<Tag>;
-    using sig = method_signature<std::remove_cv_t<decltype(tag::pointer)>>;
-    MethodDesc method{tag::kind, std::string(member_name<tag::pointer>()), sig::is_static, {}, {}};
+    using sig = method_signature<std::remove_cv_t<decltype(Tag::pointer)>>;
+    MethodDesc method{Tag::kind, std::string(Tag::name), sig::is_static, {}, {}};
     [&]<class... Args>(PortList<Args...>) {
         method.ports.reserve(sizeof...(Args));
         (add_port<Args>(node, method, seen), ...);
@@ -138,9 +146,9 @@ void add_method(NodeDesc& node, std::vector<const void*>& seen) {
 template <class N>
 NodeDesc describe() {
     if constexpr (check_node<N>()) {
-        constexpr std::string_view cpp_type = cpp_name<N>;
-        NodeDesc node{
-            std::string(detail::unqualified(cpp_type)), std::string(cpp_type), !std::is_empty_v<N>, {}, {}, {}};
+        constexpr std::string_view cpp_type = CppType<N>::name;
+        NodeDesc node{std::string(detail::unqualified(cpp_type)), std::string(cpp_type),
+                      std::string(CppType<N>::header), !std::is_empty_v<N>, {}, {}, {}};
         std::vector<const void*> seen;
         [&]<class... Tags>(methods<Tags...>) {
             (detail::add_method<Tags>(node, seen), ...);

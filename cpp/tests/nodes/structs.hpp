@@ -5,7 +5,6 @@
 #include <cmath>
 #include <limits>
 #include <string_view>
-#include <type_traits>
 
 namespace tapeout_test {
 
@@ -40,8 +39,8 @@ struct tapeout::ValueSpec<tapeout_test::Point2D> {
     static bool is_valid(const tapeout_test::Point2D& p) noexcept { return !std::isnan(p.x) && !std::isnan(p.y); }
 };
 
-template <>
-struct tapeout::Fields<tapeout_test::Point2D> : std::true_type {};
+TAPEOUT_TYPE(tapeout_test::Point2D, "nodes/structs.hpp",
+             TAPEOUT_FIELD(tapeout_test::Point2D, x), TAPEOUT_FIELD(tapeout_test::Point2D, y));
 
 template <>
 struct tapeout::ValueSpec<tapeout_test::Level> {
@@ -52,8 +51,8 @@ struct tapeout::ValueSpec<tapeout_test::Level> {
     static bool is_valid(const tapeout_test::Level& l) noexcept { return !std::isnan(l.price) && !std::isnan(l.size); }
 };
 
-template <>
-struct tapeout::Fields<tapeout_test::Level> : std::true_type {};
+TAPEOUT_TYPE(tapeout_test::Level, "nodes/structs.hpp",
+             TAPEOUT_FIELD(tapeout_test::Level, price), TAPEOUT_FIELD(tapeout_test::Level, size));
 
 template <>
 struct tapeout::ValueSpec<tapeout_test::BBO> {
@@ -69,8 +68,8 @@ struct tapeout::ValueSpec<tapeout_test::BBO> {
     }
 };
 
-template <>
-struct tapeout::Fields<tapeout_test::BBO> : std::true_type {};
+TAPEOUT_TYPE(tapeout_test::BBO, "nodes/structs.hpp",
+             TAPEOUT_FIELD(tapeout_test::BBO, bid), TAPEOUT_FIELD(tapeout_test::BBO, ask));
 
 template <>
 struct tapeout::ValueSpec<tapeout_test::LabelledReading> {
@@ -88,7 +87,7 @@ namespace tapeout_test {
 struct PointProducer {
     static void compute(tapeout::Out<Point2D, "point"> point) { point.set({10.0, 20.0}); }
 
-    using tapeout_methods = tapeout::methods<tapeout::compute<&PointProducer::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, PointProducer, compute)>;
 };
 
 struct MidPrice {
@@ -100,7 +99,7 @@ struct MidPrice {
         }
     }
 
-    using tapeout_methods = tapeout::methods<tapeout::compute<&MidPrice::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, MidPrice, compute)>;
 };
 
 struct LabelledReadingProducer {
@@ -108,8 +107,13 @@ struct LabelledReadingProducer {
         reading.set({"inf", -std::numeric_limits<double>::infinity()});
     }
 
-    using tapeout_methods = tapeout::methods<tapeout::compute<&LabelledReadingProducer::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, LabelledReadingProducer, compute)>;
 };
 
 }  // namespace tapeout_test
+
+TAPEOUT_TYPE(tapeout_test::LabelledReading, "nodes/structs.hpp");
+TAPEOUT_TYPE(tapeout_test::PointProducer, "nodes/structs.hpp");
+TAPEOUT_TYPE(tapeout_test::MidPrice, "nodes/structs.hpp");
+TAPEOUT_TYPE(tapeout_test::LabelledReadingProducer, "nodes/structs.hpp");
 

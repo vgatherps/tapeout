@@ -29,6 +29,11 @@ Keeping wire declarations and C++ structural invariants here guarantees that `co
   raw `NaN`/`Infinity`, overflowing numeric literals, non-object roots, and `RecursionError`.
 - **Canonical data model & structural rules** (`schema.py`):
   - `schema_version == 2` and deterministic SHA-256 `fingerprint`.
+  - Value types, nodes and parameter structs may omit `cpp_header`. When supplied, use
+    a path relative to an include root, such as `nodes/basic.hpp`. Each `/`-separated
+    segment must match `[a-zA-Z0-9_.+-]+` and cannot be `.` or `..`.
+  - An `ephemeral` output requires a single writer and a copy-assignable value type.
+    `copy_assignable` defaults to `true`.
   - Unique value type `name` and unique value type `cpp_type`, non-empty struct value types,
     known field types, and acyclic struct type graphs.
   - Scalar and flat-struct `params` (no defaults, non-empty param structs matching
@@ -44,3 +49,5 @@ Keeping wire declarations and C++ structural invariants here guarantees that `co
   template-name, and `<Node>Outputs` collision checks.
 - **Planner indexes** (`tapeout.prep.registry`): builds precomputed read/write/method/field
   lookup tables directly over `RegistrySpec`.
+
+[Registry tests](../../../tests/test_registry.py) cover the C++ dump and hand-written registries.

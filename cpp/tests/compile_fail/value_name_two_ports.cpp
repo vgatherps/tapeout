@@ -5,9 +5,11 @@ namespace cf {
 struct Node {
     static void on_bid(tapeout::EventIn<double, "bid_price">, tapeout::Out<bid::Price, "bid">);
     static void on_ask(tapeout::EventIn<double, "ask_price">, tapeout::Out<ask::Price, "ask">);
-    using tapeout_methods = tapeout::methods<tapeout::event<&Node::on_bid>, tapeout::event<&Node::on_ask>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, Node, on_bid), TAPEOUT_METHOD(event, Node, on_ask)>;
 };
 
 }  // namespace cf
+
+TAPEOUT_TYPE(cf::Node, "fixture.hpp");
 
 static_assert(tapeout::check_node<cf::Node>());

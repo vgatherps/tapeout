@@ -81,6 +81,9 @@ struct PointerName {};
 struct BadOptIn {};
 struct FinalSpec {};
 struct ThrowingIsValid {};
+struct ThrowingDestructor {
+    ~ThrowingDestructor() noexcept(false) {}
+};
 struct WithoutInvalidate {};
 struct ByValueInvalidate {};
 
@@ -103,14 +106,15 @@ struct tapeout::ValueSpec<Quote> {
     static bool is_valid(const Quote& v) noexcept { return v.bid >= 0 && v.ask >= v.bid; }
 };
 
-template <>
-struct tapeout::Fields<Quote> : std::true_type {};
+TAPEOUT_TYPE(value_fixture::Reading, "value_test.cpp");
+TAPEOUT_TYPE(value_fixture::Quote, "value_test.cpp", TAPEOUT_FIELD(Quote, bid), TAPEOUT_FIELD(Quote, ask));
+
 template <>
 struct tapeout::AlwaysLoadable<Quote> : std::true_type {};
 template <>
 struct tapeout::PassByValue<Quote> : std::true_type {};
 
-TEST_CASE("validity alone defines an opaque value with the short name") {
+TEST_CASE("an opaque value defaults to the declared short name") {
     using Value = tapeout::Value<Reading>;
     CHECK(Value::name == "Reading");
     CHECK_FALSE(Value::always_loadable);
@@ -177,6 +181,9 @@ struct tapeout::ValueSpec<ThrowingIsValid> : ValidSpec<ThrowingIsValid> {
 };
 
 template <>
+struct tapeout::ValueSpec<ThrowingDestructor> : ValidSpec<ThrowingDestructor> {};
+
+template <>
 struct tapeout::ValueSpec<WithoutInvalidate> {
     static WithoutInvalidate invalid() noexcept { return {}; }
     static bool is_valid(const WithoutInvalidate&) noexcept { return true; }
@@ -187,6 +194,8 @@ struct tapeout::ValueSpec<ByValueInvalidate> : ValidSpec<ByValueInvalidate> {
     static void invalidate(ByValueInvalidate) noexcept {}
 };
 
+struct Incomplete;
+static_assert(!tapeout::ValueType<Incomplete>);
 static_assert(!tapeout::ValueType<int>);
 static_assert(!tapeout::ValueType<LargeByValue>);
 static_assert(!tapeout::ValueType<NonTrivialByValue>);
@@ -194,6 +203,7 @@ static_assert(std::is_trivially_copyable_v<MoveOnlyByValue>);
 static_assert(!tapeout::ValueType<MoveOnlyByValue>);
 static_assert(!tapeout::ValueType<WithoutInvalidate>);
 static_assert(!tapeout::ValueType<ThrowingIsValid>);
+static_assert(!tapeout::ValueType<ThrowingDestructor>);
 static_assert(!tapeout::ValueType<ByValueInvalidate>);
 static_assert(!tapeout::ValueType<RuntimeName>);
 static_assert(!tapeout::ValueType<PointerName>);

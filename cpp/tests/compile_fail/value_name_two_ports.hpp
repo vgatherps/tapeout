@@ -37,7 +37,5 @@ struct tapeout::ValueSpec<cf::ask::Price> : cf::PriceSpec<cf::ask::Price> {
 #endif
 };
 
-template <>
-struct tapeout::Fields<cf::bid::Price> : std::true_type {};
-template <>
-struct tapeout::Fields<cf::ask::Price> : std::true_type {};
+TAPEOUT_TYPE(cf::bid::Price, "fixture.hpp", TAPEOUT_FIELD(cf::bid::Price, value));
+TAPEOUT_TYPE(cf::ask::Price, "fixture.hpp", TAPEOUT_FIELD(cf::ask::Price, value));

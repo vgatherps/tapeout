@@ -40,7 +40,6 @@ def generate_bundle(
 
     has_types = bool(registry.types)
     has_nodes = bool(resolved)
-    has_param_fields = any(bool(s.fields) for s in param_structs)
     needs_data_of = any(bool(ports.scalar_inputs) for _, ports in resolved)
     needs_overload = resolved_magic is not None and resolved_magic.needs_overload
 
@@ -51,7 +50,9 @@ def generate_bundle(
     ]
 
     stdlib_imports: list[str] = []
-    if has_param_fields:
+    if has_types or any(node.params for node in registry.nodes):
+        stdlib_imports.append("import builtins as _to_b")
+    if param_structs:
         stdlib_imports.append("from typing import Any as _to_Any")
     if has_types:
         stdlib_imports.append("from typing import Generic as _to_Generic")
@@ -73,7 +74,7 @@ def generate_bundle(
     local_imports: list[str] = []
     if has_types or has_nodes:
         local_imports.append("import tapeout as _to")
-    if has_nodes or has_param_fields:
+    if has_nodes:
         local_imports.append("import tapeout.codegen.runtime as _to_rt")
     if needs_data_of:
         local_imports.append("from tapeout.ir.refs import data_of as _to_data_of")
@@ -116,15 +117,9 @@ def generate_bundle(
 
 def generate_split_init_code(registry: RegistrySpec) -> str:
     """Generate ``__init__.py`` re-exporting symbols from split types/params/nodes modules."""
-    def _imp_key(name: str) -> tuple[str, str]:
-        return (name.lower(), name)
-
     known_types = {t.name for t in registry.types}
-    type_names = sorted((t.python_name for t in registry.types), key=_imp_key)
-    param_names = sorted(
-        (s.python_struct_name for s in collect_param_structs(registry)),
-        key=_imp_key,
-    )
+    type_names = sorted(t.python_name for t in registry.types)
+    param_names = sorted(s.python_struct_name for s in collect_param_structs(registry))
 
     node_names: list[str] = []
     for node in registry.nodes:
@@ -132,7 +127,7 @@ def generate_split_init_code(registry: RegistrySpec) -> str:
         ports = resolve_node_ports(node, known_types)
         if len(ports.outputs) > 1:
             node_names.append(f"{node.name}Outputs")
-    node_names.sort(key=_imp_key)
+    node_names.sort()
 
     header = [
         '"""Generated Tapeout package exports — DO NOT EDIT."""',

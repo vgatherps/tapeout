@@ -2,9 +2,8 @@
 
 ## Build and test
 
-Needs CMake 3.24 or newer, Ninja, a C++20 Clang (Apple clang 17 and LLVM 21 are the tested ones), and three
-libraries installed where CMake can find them: Boost 1.84 or newer (only the header-only Boost.PFR is used),
-nlohmann_json, and doctest. With Homebrew: `brew install boost nlohmann-json doctest`.
+Needs CMake 3.24 or newer, Ninja, a C++20 Clang (Apple clang 17 and LLVM 21 are the tested ones),
+nlohmann_json and doctest. With Homebrew: `brew install nlohmann-json doctest`.
 
 ```
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
@@ -14,6 +13,46 @@ ctest --test-dir build --output-on-failure
 
 Add `-DTAPEOUT_SANITIZE=ON` to the configure line to build the tests with AddressSanitizer and
 UndefinedBehaviorSanitizer.
+CMake fetches [reflect-cpp](https://github.com/munich-data-engineering/reflect-cpp) headers for
+registration. For offline builds set `-DFETCHCONTENT_SOURCE_DIR_REFLECTCPP=/path/to/reflect-cpp`.
+
+## Declaring and registering C++ nodes
+
+Include `<tapeout/node.hpp>` in the public header. Inside a node, list its methods in call-table order:
+
+```cpp
+using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, Counter, init),
+                                         TAPEOUT_METHOD(event, Counter, on_increment),
+                                         TAPEOUT_METHOD(event, Counter, on_reset)>;
+```
+
+The registry's `methods` array and `Counter::tapeout_methods::pointer<I>` use that same order. For an
+overload, supply the exact pointer type with `TAPEOUT_OVERLOAD(kind, Owner, member, Signature)`.
+See the [overloaded node](cpp/tests/nodes/overloads.hpp) and [registry tests](cpp/tests/registry_test.cpp).
+
+At global scope in the header, declare each node, custom value and parameter struct once. Use a public
+alias for a template specialization. For a value, list only the fields Python may project, in any
+order. Omit the list to keep the value opaque. For a parameter struct, name its defining header.
+Registration reads every field in declaration order. Use an aggregate without bases. Scalar parameters need
+no declaration. See the [integer graph value](cpp/tests/nodes/count.hpp) for `ValueSpec` and `TAPEOUT_TYPE`.
+
+```cpp
+TAPEOUT_TYPE(tapeout_test::Counter, "nodes/basic.hpp");
+TAPEOUT_TYPE(tapeout_test::ConstantInit, "nodes/basic.hpp");
+```
+
+In [one source file](cpp/tests/nodes/basic.cpp), include `<tapeout/registry.hpp>` and instantiate
+`tapeout::Register<tapeout_test::Counter> counter{};`. Link the node library whole into the dump program.
+See [custom values](cpp/tests/nodes/structs.hpp) and [Registry and Python bindings](src/tapeout/codegen/README.md).
+
+Node and value destructors must not throw, including when a later initializer fails.
+
+Use `EphemeralOut` only when one method owns the output and writes it exactly once on every normal
+return. Call `set`, `invalidate` or `emplace`. Only `emplace` returns a reference to the initialized
+value. Never retain it after the call. Use `Out` if several methods write the same port.
+
+Compile the board and node library with matching `NDEBUG` settings. Debug builds check for double
+writes and for missed writes outside exception unwinding. Release ports are trivially destructible.
 
 ## Pull requests are small and stacked
 

@@ -11,14 +11,16 @@ struct Node {
     void on(Set, Value);
 #ifdef TAPEOUT_CF_CONTROL
     void on_reset(Reset, Value);
-    using tapeout_methods = tapeout::methods<tapeout::event<&Node::on>, tapeout::event<&Node::on_reset>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, Node, on), TAPEOUT_METHOD(event, Node, on_reset)>;
 #else
     void on(Reset, Value);
-    using tapeout_methods = tapeout::methods<tapeout::event<static_cast<void (Node::*)(Set, Value)>(&Node::on)>,
-                                             tapeout::event<static_cast<void (Node::*)(Reset, Value)>(&Node::on)>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_OVERLOAD(event, Node, on, void (Node::*)(Set, Value)),
+                                             TAPEOUT_OVERLOAD(event, Node, on, void (Node::*)(Reset, Value))>;
 #endif
 };
 
 }  // namespace cf
+
+TAPEOUT_TYPE(cf::Node, "fixture.hpp");
 
 static_assert(tapeout::check_node<cf::Node>());

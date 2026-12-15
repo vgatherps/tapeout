@@ -90,6 +90,7 @@ def test_real_cpp_basic_registry_matches_across_neutral_and_codegen() -> None:
     assert by_name["Constant"].params == ParamsSpec(
         cpp_type="tapeout_test::ConstantInit",
         type="struct",
+        cpp_header="nodes/basic.hpp",
         fields=(ParamFieldSpec(name="value", type="f64"),),
     )
     assert by_name["Counter"].params == ParamsSpec(cpp_type="double", type="f64")
@@ -139,7 +140,7 @@ def test_empty_param_struct_rejected_by_both_neutral_and_codegen() -> None:
                     }
                 ],
             )
-        ]
+        ],
     )
     with pytest.raises(RegistryError, match="non-empty list"):
         load_registry_schema(payload)
@@ -537,6 +538,31 @@ def test_node_method_port_tensor_and_ephemeral_rules() -> None:
     assert isinstance(rich.types[0], TypeSpec)
 
 
+@pytest.mark.parametrize(
+    "header",
+    [
+        1, "", ".", "/x", "C:/x", "a\\x", "../x", "a/../x", "./x", "a/./x", "a//x", "a/",
+        'x"y', "x>y", "x\n#include <y>", "x\0y", "x y", "café.hpp",
+    ],
+)
+@pytest.mark.parametrize("section", ["types", "nodes"])
+def test_supplied_headers_require_safe_relative_paths(section: str, header: object) -> None:
+    payload = _base_registry(nodes=[_minimal_node()])
+    payload[section][0]["cpp_header"] = header
+    with pytest.raises(RegistryError, match="cpp_header"):
+        load_registry_schema(payload)
+
+
+def test_nonassignable_type_allows_ordinary_but_not_ephemeral_output() -> None:
+    payload = _base_registry(nodes=[_minimal_node("Producer")])
+    payload["types"][0]["copy_assignable"] = False
+    assert not load_registry_schema(payload).types[0].copy_assignable
+
+    payload["nodes"][0]["methods"][0]["ports"][0]["ephemeral"] = True
+    with pytest.raises(RegistryError, match="Producer.*out.*copy-assignable.*F64"):
+        load_registry_schema(payload)
+
+
 def test_unified_v2_cpp_headers_copy_assignable_and_single_writer_ephemeral() -> None:
     payload = _base_registry(
         types=[
@@ -551,7 +577,7 @@ def test_unified_v2_cpp_headers_copy_assignable_and_single_writer_ephemeral() ->
                 "name": "Handle",
                 "cpp_type": "app::Handle",
                 "kind": "opaque",
-                "cpp_header": "app/handle.hpp",
+                "cpp_header": "app-v2/handle_impl.h++",
                 "copy_assignable": False,
             },
         ],
@@ -595,16 +621,10 @@ def test_unified_v2_cpp_headers_copy_assignable_and_single_writer_ephemeral() ->
     spec = load_registry_schema(payload)
     assert spec.types[0].cpp_header == "tapeout/types.hpp"
     assert spec.types[1].copy_assignable is False
+    assert spec.types[1].cpp_header == "app-v2/handle_impl.h++"
     assert spec.nodes[0].cpp_header == "app/producer.hpp"
     assert spec.nodes[0].params is not None
     assert spec.nodes[0].params.cpp_header == "app/producer_cfg.hpp"
-
-    # Relative header path validation rejects absolute paths and '..' traversal.
-    for bad_header in ("/etc/passwd", "../secret.hpp", 'bad"quote.hpp', "bad\\slash.hpp"):
-        with pytest.raises(RegistryError, match="invalid cpp_header"):
-            load_registry_schema(
-                _base_registry(nodes=[_minimal_node("BadHdr", cpp_header=bad_header)])
-            )
 
     # Scalar params must not declare cpp_header.
     with pytest.raises(RegistryError, match="scalar params must not declare cpp_header"):

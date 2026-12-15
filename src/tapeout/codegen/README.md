@@ -1,0 +1,11 @@
+# Python code generation
+
+[load_registry](registry.py) reads a C++ node library’s JSON before [generate_bundle](generate.py) creates Python value types, parameter models and node factories. Pass a `Path` or JSON string so the loader can detect duplicate keys before they disappear into a dictionary.
+
+[The shared registry loader](../registry/README.md) reads `schema_version: 2` and the `types` and `nodes` arrays. Python-only registries can omit `cpp_header`. Value types default to `copy_assignable: true`.
+
+`load_registry` checks that Python names are valid and don't collide with generated members. Graph types can share names with Python builtins: `int` as a graph value stays distinct from an integer parameter. Parameter fields follow C++ declaration order. Value fields are optional projections in any order.
+
+Keep methods in declaration order: their positions select the registered C++ function pointers. Only static `init` can take a parameter. An event method can omit `event_port` because its sole `event_payload` input identifies the trigger. Methods may share ordinary ports, but only one method may write an `ephemeral` output.
+
+[Codegen tests](../../../tests/test_codegen.py) cover the [C++ dump](../../../cpp/tests/golden/basic_registry.json), hand-written registries and generated factories. [Magic method tests](../../../tests/test_magic_spec.py) show how to add operators.

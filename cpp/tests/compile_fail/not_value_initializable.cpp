@@ -8,7 +8,7 @@ struct Node {
 #endif
     double total;
     void on_input(tapeout::EventIn<double, "input">, tapeout::Out<double, "output">);
-    using OnInput = tapeout::event<&Node::on_input>;
+    using OnInput = TAPEOUT_METHOD(event, Node, on_input);
 #ifdef TAPEOUT_CF_CONTROL
     using tapeout_methods = tapeout::methods<OnInput>;
 #else
@@ -18,5 +18,7 @@ struct Node {
 };
 
 }  // namespace cf
+
+TAPEOUT_TYPE(cf::Node, "fixture.hpp");
 
 static_assert(tapeout::check_node<cf::Node>());

@@ -53,6 +53,16 @@ struct Flags {
     bool verbose;
 };
 
+struct Checked {
+    double value;
+    Checked() = default;
+    explicit Checked(double v) : value(v) {
+        if (v < 0.0) {
+            throw v;
+        }
+    }
+};
+
 struct AddressHidden {
     double gain;
     const AddressHidden* operator&() const { return nullptr; }
@@ -70,12 +80,19 @@ struct tapeout::ValueSpec<port_fixture::Reading> {
 template <>
 struct tapeout::ValueSpec<port_fixture::SmallPoint> {
     static port_fixture::SmallPoint invalid() noexcept { return {-1.0, -1.0}; }
-    static void invalidate(port_fixture::SmallPoint& v) noexcept { v = invalid(); }
+    static void invalidate(port_fixture::SmallPoint& v) noexcept { v.x = -1.0; }
     static bool is_valid(const port_fixture::SmallPoint& p) noexcept { return p.x >= 0.0 && p.y >= 0.0; }
 };
 
 template <>
 struct tapeout::PassByValue<port_fixture::SmallPoint> : std::true_type {};
+
+template <>
+struct tapeout::ValueSpec<port_fixture::Checked> {
+    static port_fixture::Checked invalid() noexcept { return {}; }
+    static void invalidate(port_fixture::Checked& v) noexcept { v.value = 0.0; }
+    static bool is_valid(const port_fixture::Checked& v) noexcept { return v.value > 0.0; }
+};
 
 template <>
 struct tapeout::ValueSpec<port_fixture::HiddenAddress> {
@@ -120,11 +137,15 @@ using port_fixture::ThrowingCopy;
 template <class P>
 concept HasGet = requires(const P& p) { p.get(); };
 template <class P>
-concept HasDeref = requires(const P& p) { *p; };
+concept HasDeref = requires(P& p) { *p; };
 template <class P>
 concept HasValidCopy = requires(const P& p) { p.valid_copy(); };
 template <class P, class T>
 concept HasSet = requires(P& p, const T& v) { p.set(v); };
+template <class P, class T>
+concept HasEmplace = requires(P& p, const T& v) { p.emplace(v); };
+enum class Side { bid, ask };
+static_assert(!HasEmplace<tapeout::EphemeralOut<double, "price">, Side>);
 using port_fixture::Settings;
 
 static_assert(tapeout::In<double, "bid">::port_name == "bid");
@@ -146,6 +167,7 @@ static_assert(sizeof(tapeout::In<float, "input">) == sizeof(float));
 static_assert(sizeof(tapeout::In<SmallPoint, "point">) == sizeof(SmallPoint));
 static_assert(sizeof(tapeout::In<Reading, "input">) == sizeof(const Reading*));
 static_assert(sizeof(tapeout::Out<double, "output">) == sizeof(double*));
+static_assert(sizeof(tapeout::EphemeralOut<SmallPoint, "point">) == sizeof(SmallPoint*));
 static_assert(sizeof(tapeout::EventIn<double, "event">) == sizeof(double));
 static_assert(sizeof(tapeout::EventIn<SmallPoint, "event">) == sizeof(SmallPoint));
 static_assert(sizeof(tapeout::EventIn<Reading, "event">) == sizeof(const Reading*));
@@ -248,6 +270,53 @@ TEST_CASE("Out writes the storage it was built from and invalidate makes it inva
     CHECK_FALSE(tapeout::EventIn<double, "event_in">{storage}.is_valid());
     out.set(5.0);
     CHECK(tapeout::In<double, "input">{storage}.is_valid());
+}
+
+TEST_CASE("EphemeralOut replaces every field even when in-place invalidation would leave one untouched") {
+    using Output = tapeout::EphemeralOut<SmallPoint, "point">;
+    static_assert(!std::is_copy_constructible_v<Output>);
+    static_assert(!std::is_move_constructible_v<Output>);
+    static_assert(!HasDeref<Output>);
+    static_assert(!HasGet<Output>);
+    SmallPoint storage;
+    Output{storage}.set({3.0, 4.0});
+    CHECK(storage.x == 3.0);
+    CHECK(storage.y == 4.0);
+    Output{storage}.invalidate();
+    CHECK(storage.x == -1.0);
+    CHECK(storage.y == -1.0);
+}
+
+TEST_CASE("EphemeralOut emplace constructs the value and returns it for further writes") {
+    using Output = tapeout::EphemeralOut<SmallPoint, "point">;
+    SmallPoint storage{5.0, 6.0};
+    SmallPoint& point = Output{storage}.emplace(1.0, 2.0);
+    CHECK(&point == &storage);
+    point.y = 9.0;
+    CHECK(storage.x == 1.0);
+    CHECK(storage.y == 9.0);
+    Output{storage}.emplace();
+    CHECK(storage.x == 0.0);
+    CHECK(storage.y == 0.0);
+}
+
+TEST_CASE("EphemeralOut emplace leaves storage untouched when construction throws") {
+    using Output = tapeout::EphemeralOut<port_fixture::Checked, "checked">;
+    port_fixture::Checked storage{4.0};
+    auto write = [](Output out, double v) { out.emplace(v); };
+    CHECK_THROWS_AS(write(Output{storage}, -1.0), double);
+    CHECK(storage.value == 4.0);
+    write(Output{storage}, 2.0);
+    CHECK(storage.value == 2.0);
+}
+
+TEST_CASE("ephemeral writers can repeat the same value or leave by exception") {
+    using Output = tapeout::EphemeralOut<double, "value">;
+    double value = 7.0;
+    [](Output output) { output.set(7.0); }(Output{value});
+    CHECK(value == 7.0);
+    auto fail = [](Output) { throw 17; };
+    CHECK_THROWS_AS(fail(Output{value}), int);
 }
 
 TEST_CASE("Out invalidates float storage") {

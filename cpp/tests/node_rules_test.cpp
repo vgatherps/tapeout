@@ -56,8 +56,8 @@ struct tapeout::ValueSpec<unsigned int> {
 template <>
 struct tapeout::AlwaysLoadable<unsigned int> : std::true_type {};
 
-template <>
-inline constexpr std::string_view tapeout::cpp_name<unsigned int> = "std::uint32_t";
+TAPEOUT_TYPE(std::uint32_t, "node_rules_test.cpp");
+TAPEOUT_TYPE(int, "node_rules_test.cpp");
 
 namespace rules_fixture {
 
@@ -72,7 +72,7 @@ struct StatefulWithoutInit {
         total += *input;
         output.set(total);
     }
-    using tapeout_methods = tapeout::methods<tapeout::compute<&StatefulWithoutInit::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, StatefulWithoutInit, compute)>;
 };
 
 struct EmptyWithInit {
@@ -80,7 +80,7 @@ struct EmptyWithInit {
         output.set(0.0);
         return {};
     }
-    using tapeout_methods = tapeout::methods<tapeout::init<&EmptyWithInit::init>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, EmptyWithInit, init)>;
 };
 
 struct Qualified {
@@ -88,7 +88,7 @@ struct Qualified {
     void compute(In<double, "input"> input, Out<double, "output"> output) & { output.set(*input * gain); }
     void on_tick(EventIn<tapeout::Unit, "tick">, Out<double, "output"> output) const & noexcept { output.set(gain); }
     using tapeout_methods =
-        tapeout::methods<tapeout::compute<&Qualified::compute>, tapeout::event<&Qualified::on_tick>>;
+        tapeout::methods<TAPEOUT_METHOD(compute, Qualified, compute), TAPEOUT_METHOD(event, Qualified, on_tick)>;
 };
 
 struct ConstAndNoexcept {
@@ -96,12 +96,12 @@ struct ConstAndNoexcept {
     void compute(In<double, "input"> input, Out<double, "output"> output) const noexcept { output.set(*input * gain); }
     void on_tick(EventIn<tapeout::Unit, "tick">, Out<double, "output"> output) noexcept { output.set(gain); }
     using tapeout_methods =
-        tapeout::methods<tapeout::compute<&ConstAndNoexcept::compute>, tapeout::event<&ConstAndNoexcept::on_tick>>;
+        tapeout::methods<TAPEOUT_METHOD(compute, ConstAndNoexcept, compute), TAPEOUT_METHOD(event, ConstAndNoexcept, on_tick)>;
 };
 
 struct StaticNoexcept {
     static void compute(In<double, "input"> input, Out<double, "output"> output) noexcept { output.set(*input); }
-    using tapeout_methods = tapeout::methods<tapeout::compute<&StaticNoexcept::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, StaticNoexcept, compute)>;
 };
 
 struct InitialSide {
@@ -112,19 +112,19 @@ struct InitialSide {
         side.set(settings->quantity > 0 ? Side::buy : Side::sell);
         return {};
     }
-    using tapeout_methods = tapeout::methods<tapeout::init<&InitialSide::init>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, InitialSide, init)>;
 };
 
 struct IntAndUnion {
     static void compute(In<int, "count"> count, Out<Bits, "bits"> bits) {
         bits.set({.raw = static_cast<std::uint64_t>(*count)});
     }
-    using tapeout_methods = tapeout::methods<tapeout::compute<&IntAndUnion::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, IntAndUnion, compute)>;
 };
 
 struct UnsignedPort {
     static void compute(In<unsigned int, "count"> count, Out<double, "value"> value) { value.set(*count); }
-    using tapeout_methods = tapeout::methods<tapeout::compute<&UnsignedPort::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, UnsignedPort, compute)>;
 };
 
 struct ConstPorts {
@@ -132,13 +132,13 @@ struct ConstPorts {
         auto copy = output;
         copy.set(*input);
     }
-    using tapeout_methods = tapeout::methods<tapeout::compute<&ConstPorts::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ConstPorts, compute)>;
 };
 
 struct Counter {
     int count;
     void compute() { ++count; }
-    using tapeout_methods = tapeout::methods<tapeout::compute<&Counter::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Counter, compute)>;
 };
 
 struct ManyPorts {
@@ -176,10 +176,25 @@ struct ManyPorts {
         In<double, "in150">, In<double, "in151">, In<double, "in152">, In<double, "in153">, In<double, "in154">,
         In<double, "in155">, In<double, "in156">, In<double, "in157">, In<double, "in158">, In<double, "in159">,
         Out<double, "output">);
-    using tapeout_methods = tapeout::methods<tapeout::compute<&ManyPorts::compute>>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ManyPorts, compute)>;
 };
 
 }  // namespace rules_fixture
+
+TAPEOUT_TYPE(rules_fixture::StatefulWithoutInit, "node_rules_test.cpp");
+TAPEOUT_TYPE(rules_fixture::EmptyWithInit, "node_rules_test.cpp");
+TAPEOUT_TYPE(rules_fixture::Qualified, "node_rules_test.cpp");
+TAPEOUT_TYPE(rules_fixture::ConstAndNoexcept, "node_rules_test.cpp");
+TAPEOUT_TYPE(rules_fixture::StaticNoexcept, "node_rules_test.cpp");
+TAPEOUT_TYPE(rules_fixture::InitialSide, "node_rules_test.cpp");
+TAPEOUT_TYPE(rules_fixture::IntAndUnion, "node_rules_test.cpp");
+TAPEOUT_TYPE(rules_fixture::UnsignedPort, "node_rules_test.cpp");
+TAPEOUT_TYPE(rules_fixture::ConstPorts, "node_rules_test.cpp");
+TAPEOUT_TYPE(rules_fixture::Counter, "node_rules_test.cpp");
+TAPEOUT_TYPE(rules_fixture::ManyPorts, "node_rules_test.cpp");
+TAPEOUT_TYPE(rules_fixture::Side, "node_rules_test.cpp");
+TAPEOUT_TYPE(rules_fixture::Bits, "node_rules_test.cpp");
+TAPEOUT_TYPE(rules_fixture::InitialSide::Settings, "node_rules_test.cpp");
 
 using namespace rules_fixture;
 
@@ -212,28 +227,17 @@ TEST_CASE("a method with 161 ports stays within the constant-evaluation step lim
     CHECK(tapeout::check_node<ManyPorts>());
 }
 
-TEST_CASE("a node, nested params and an enum value need no name declarations") {
+TEST_CASE("a nested parameter and an enum retain their public names") {
     CHECK(tapeout::check_node<InitialSide>());
-    CHECK(tapeout::cpp_name<InitialSide> == "rules_fixture::InitialSide");
-    CHECK(tapeout::cpp_name<InitialSide::Settings> == "rules_fixture::InitialSide::Settings");
-    CHECK(tapeout::cpp_name<Side> == "rules_fixture::Side");
+    CHECK(tapeout::CppType<InitialSide>::name == "rules_fixture::InitialSide");
+    CHECK(tapeout::CppType<InitialSide::Settings>::name == "rules_fixture::InitialSide::Settings");
+    CHECK(tapeout::CppType<Side>::name == "rules_fixture::Side");
     CHECK(tapeout::Value<Side>::name == "Side");
 }
 
-TEST_CASE("int and union ports use their C++ names without declarations") {
+TEST_CASE("a fundamental and a union can be value types") {
     CHECK(tapeout::check_node<IntAndUnion>());
     CHECK(tapeout::Value<Bits>::name == "Bits");
-}
-
-TEST_CASE("only the author's own class, enum and union types are compared with the compiler's name") {
-    CHECK(tapeout::detail::compared_with_compiler_name<Bits>());
-    CHECK(tapeout::detail::compared_with_compiler_name<IntAndUnion>());
-    CHECK(tapeout::detail::compared_with_compiler_name<rules_fixture::Side>());
-    CHECK_FALSE(tapeout::detail::compared_with_compiler_name<int>());
-    CHECK_FALSE(tapeout::detail::compared_with_compiler_name<unsigned int>());
-    CHECK_FALSE(tapeout::detail::compared_with_compiler_name<double>());
-    CHECK_FALSE(tapeout::detail::compared_with_compiler_name<std::string>());
-    CHECK_FALSE(tapeout::detail::compared_with_compiler_name<std::array<double, 2>>());
 }
 
 TEST_CASE("a fundamental type may use a qualified alias instead of the compiler's spelling") {

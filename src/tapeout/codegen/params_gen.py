@@ -5,12 +5,12 @@ from __future__ import annotations
 from tapeout.codegen.registry import ParamsSpec, RegistrySpec, docstring_literal
 
 PARAM_PYTHON_TYPE: dict[str, str] = {
-    "f64": "float",
-    "f32": "float",
-    "i64": "int",
-    "u64": "int",
-    "bool": "bool",
-    "string": "str",
+    "f64": "_to_b.float",
+    "f32": "_to_b.float",
+    "i64": "_to_b.int",
+    "u64": "_to_b.int",
+    "bool": "_to_b.bool",
+    "string": "_to_b.str",
 }
 
 PARAM_VALIDATOR: dict[str, str] = {
@@ -43,9 +43,6 @@ def render_param_struct(spec: ParamsSpec) -> str:
         "",
         '    model_config = _to_pydantic.ConfigDict(frozen=True, extra="forbid")',
     ]
-    if not spec.fields:
-        return "\n".join(lines)
-
     lines.append("")
     for f in spec.fields:
         py_t = PARAM_PYTHON_TYPE[f.type]
@@ -58,7 +55,7 @@ def render_param_struct(spec: ParamsSpec) -> str:
             [
                 "",
                 f'    @_to_pydantic.field_validator({f.name!r}, mode="before")',
-                "    @classmethod",
+                "    @_to_b.classmethod",
                 f"    def _to_validate_{f.name}(cls, v: _to_Any) -> {py_t}:",
                 f"        return _to_rt.{validator}({f.name!r}, v, as_value_error=True)",
             ]
@@ -69,18 +66,15 @@ def render_param_struct(spec: ParamsSpec) -> str:
 def generate_params_code(registry: RegistrySpec) -> str:
     """Generate a standalone Python module defining all param structs in ``registry``."""
     structs = collect_param_structs(registry)
-    has_fields = any(bool(s.fields) for s in structs)
 
     header_lines = [
         '"""Generated Tapeout parameter structs — DO NOT EDIT."""',
         "",
         "from __future__ import annotations",
     ]
-    if has_fields:
-        header_lines.extend(["", "from typing import Any as _to_Any"])
     if structs:
+        header_lines.extend(["", "import builtins as _to_b", "from typing import Any as _to_Any"])
         header_lines.extend(["", "import pydantic as _to_pydantic"])
-    if has_fields:
         header_lines.extend(["", "import tapeout.codegen.runtime as _to_rt"])
 
     body_blocks = [f'REGISTRY_HASH = "{registry.fingerprint}"']

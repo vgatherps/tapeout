@@ -1,6 +1,6 @@
 #pragma once
 
-#include <tapeout/type_name.hpp>
+#include <tapeout/type.hpp>
 
 #include <cmath>
 #include <concepts>
@@ -18,21 +18,16 @@ namespace tapeout {
 struct Unit {};
 
 // Value<T> inherits its customizations, so leave them non-final. ValueSpec<T>::invalid() initializes storage,
-// invalidate(v) marks existing storage invalid and is_valid(v) tests it. All three must be noexcept.
+// invalidate(v) marks existing storage invalid and is_valid(v) tests it. All three and ~T() must be noexcept.
 // Only supply name if the registry name differs from the short C++ name.
 template <class T>
 struct ValueSpec;
 
 // Specialize any trait with std::true_type to opt in. AlwaysLoadable permits reads even when invalid.
-// Fields exposes a plain aggregate of values via Boost.PFR at registration. Avoid base classes,
-// reference members, bit-fields, C arrays and anonymous unions in reflected aggregates.
 // PassByValue stores a trivially copyable value (at most 16 bytes) directly inside read ports so out-of-line
 // calls pass it in registers (e.g. FP registers for double/float) instead of by reference.
 template <class T>
 struct AlwaysLoadable : std::false_type {};
-
-template <class T>
-struct Fields : std::false_type {};
 
 template <class T>
 struct PassByValue : std::false_type {};
@@ -55,7 +50,7 @@ concept ValidName = !requires { ValueSpec<T>::name; } || requires {
 }  // namespace detail
 
 template <class T>
-concept ValueType = detail::BooleanTrait<AlwaysLoadable<T>> && detail::BooleanTrait<Fields<T>> &&
+concept ValueType = detail::BooleanTrait<AlwaysLoadable<T>> &&
                     detail::BooleanTrait<PassByValue<T>> &&
                     (!PassByValue<T>::value ||
                      (std::is_trivially_copyable_v<T> && std::is_trivially_copy_constructible_v<T> &&
@@ -65,18 +60,19 @@ concept ValueType = detail::BooleanTrait<AlwaysLoadable<T>> && detail::BooleanTr
     requires std::same_as<decltype(&ValueSpec<T>::invalidate), void (*)(T&) noexcept>;
     { ValueSpec<T>::is_valid(cv) } noexcept -> std::same_as<bool>;
     requires (!std::is_final_v<ValueSpec<T>>);
+    requires std::is_nothrow_destructible_v<T>;
 };
 
 template <ValueType T>
-struct Value : ValueSpec<T>, AlwaysLoadable<T>, Fields<T>, PassByValue<T> {
+struct Value : ValueSpec<T>, AlwaysLoadable<T>, PassByValue<T> {
     static constexpr bool always_loadable = AlwaysLoadable<T>::value;
-    static constexpr bool has_fields = Fields<T>::value;
+    static constexpr bool has_fields = detail::field_count<T> != 0;
     static constexpr bool pass_by_value = PassByValue<T>::value;
     static constexpr std::string_view name = [] {
         if constexpr (requires { ValueSpec<T>::name; }) {
             return ValueSpec<T>::name;
         } else {
-            return detail::unqualified(cpp_name<T>);
+            return detail::unqualified(CppType<T>::name);
         }
     }();
 };
@@ -120,3 +116,5 @@ template <>
 struct AlwaysLoadable<Unit> : std::true_type {};
 
 }  // namespace tapeout
+
+TAPEOUT_TYPE(tapeout::Unit, "tapeout/value.hpp");

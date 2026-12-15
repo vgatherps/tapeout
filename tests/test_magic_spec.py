@@ -34,6 +34,7 @@ def _rich_registry_dict() -> dict[str, Any]:
         "types": [
             {"name": "F64", "cpp_type": "double", "kind": "builtin"},
             {"name": "F32", "cpp_type": "float", "kind": "builtin"},
+            {"name": "int", "cpp_type": "int", "kind": "builtin"},
             {"name": "Unit", "cpp_type": "tapeout::Unit", "kind": "builtin"},
             {"name": "FancyBool", "cpp_type": "tapeout::FancyBool", "kind": "builtin"},
             {"name": "trading::Price", "cpp_type": "trading::Price", "kind": "opaque"},
@@ -577,6 +578,7 @@ def build() -> Graph:
 
         # Commutative + dedups `px + 1.0` and `1.0 + px`
         assert (px + 1.0).ref == (1.0 + px).ref
+        assert (px + 1).ref == (px + 1.0).ref
 
         # Non-commutative reflected `-` swaps operands `(lhs, self)`
         d1 = px - 2.0
