@@ -28,6 +28,13 @@ def cpp_type(name: str) -> str:
     return name if name.startswith("::") or is_builtin_cpp_type(name) else f"::{name}"
 
 
+def require_header(header: str | None, context: str) -> str:
+    """Require a non-null C++ include path when emitting C++20 board code."""
+    if header is None:
+        raise ValueError(f"{context} is missing required cpp_header for C++ emission")
+    return header
+
+
 def _constant(constant: StructuralConstant) -> str:
     # Encode once at the target precision, preserving signed zero.
     scalar, fmt, width = ("float", ">f", 32) if constant.type == "F32" else ("double", ">d", 64)
@@ -66,16 +73,13 @@ class Render:
             [e.plan for e in spec.entries.values()], bound.access, bound.candidates if reuse else {}
         )
         self.cpp = {root: cpp_type(self.types[t].cpp_type) for root, t in bound.types.items()}
-        self.flags: dict[ExternalRef | OutputRef, int] = {
-            ExternalRef(name): i for i, name in enumerate(spec.externals)
-        }
-        for i, node in bound.nodes.items():
-            for method in node.methods:
-                for port in method.ports:
-                    if port.kind == "event":
-                        self.flags.setdefault(OutputRef(i, port.name), len(self.flags))
+        self.flags: dict[ExternalRef | OutputRef, int] = self._init_flags()
 
-        self.headers = {node.cpp_header for node in bound.nodes.values() if node.has_state}
+        self.headers: set[str] = {
+            require_header(node.cpp_header, f"node '{node.name}'")
+            for node in bound.nodes.values()
+            if node.has_state
+        }
         self.members: list[str] = ["std::int32_t pending = -1;"]
         if self.flags:
             self.members.append(f"bool flags[{len(self.flags)}] = {{}};")
@@ -85,12 +89,30 @@ class Render:
         self._values: dict[Root, str] = {}
         self._temps: dict[OutputRef, str] = {}
         self.init_members: list[str] = []
+        self._init_storage_members()
+
+    def _init_flags(self) -> dict[ExternalRef | OutputRef, int]:
+        """Assign contiguous flag indices to externals first, then internal event outputs."""
+        flags: dict[ExternalRef | OutputRef, int] = {
+            ExternalRef(name): i for i, name in enumerate(self.spec.externals)
+        }
+        for i, node in self.bound.nodes.items():
+            for method in node.methods:
+                for port in method.ports:
+                    if port.kind == "event":
+                        flags.setdefault(OutputRef(i, port.name), len(flags))
+        return flags
+
+    def _init_storage_members(self) -> None:
+        """Partition non-alias storage roots into constants, temps, scalars, and buffers."""
+        spec = self.spec
         scalars: list[str] = []
         buffers: list[str] = []
-        for index, (root, logical) in enumerate(bound.types.items()):
+        for index, (root, logical) in enumerate(self.bound.types.items()):
             if root in spec.aliases:
                 continue
-            self.headers.add(self.types[logical].cpp_header)
+            t_spec = self.types[logical]
+            self.headers.add(require_header(t_spec.cpp_header, f"type '{t_spec.name}'"))
             t = self.cpp[root]
             name = f"v{index}"
             if isinstance(root, OutputRef):

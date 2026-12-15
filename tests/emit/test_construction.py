@@ -39,6 +39,7 @@ struct Tick {
 };
 """)
     registry = load_registry({
+        "schema_version": 2,
         "types": [],
         "nodes": [{
             "name": "Tick",
@@ -89,6 +90,7 @@ template<> struct tapeout::ValueSpec<Price> {
 };
 """)
     registry = load_registry({
+        "schema_version": 2,
         "types": [{
             "name": "Price", "cpp_type": "Price", "cpp_header": "board_layout.hpp",
             "kind": "opaque", "copy_assignable": False,
@@ -165,6 +167,7 @@ struct Seed {
     output = {"name": "value", "kind": "scalar", "type": "F64", "access": "write"}
     compute = {"kind": "compute", "name": "compute", "static": False, "ports": [output]}
     registry = load_registry({
+        "schema_version": 2,
         "types": [{"name": "F64", "cpp_type": "double", "cpp_header": "tapeout/value.hpp",
                    "kind": "builtin", "copy_assignable": True}],
         "nodes": [

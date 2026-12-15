@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from itertools import batched
 
 from tapeout.emit.bindings import Buffer, BufferRef, Ref
-from tapeout.emit.render import Render, cpp_type
+from tapeout.emit.render import Render, cpp_type, require_header
 from tapeout.ir.refs import ExternalRef
 
 
@@ -31,12 +31,14 @@ def emit_catalog(names: Sequence[str]) -> str:
     return "\n".join(lines)
 
 
-def _configuration(render: Render, ns: str) -> dict[str, str]:
+def _collect_param_loaders(
+    render: Render,
+) -> tuple[set[str], list[int], list[str], list[list[str]]]:
+    """Collect parameter headers, placement-new union members, and per-node JSON loaders."""
     headers: set[str] = set()
-    members: list[str] = []
     keys: list[int] = []
+    members: list[str] = []
     loaders: list[list[str]] = []
-    spec = render.spec
     for key, node in render.bound.nodes.items():
         schema = node.params
         if schema is None:
@@ -48,7 +50,7 @@ def _configuration(render: Render, ns: str) -> dict[str, str]:
         elif schema.cpp_type in ("std::int64_t", "std::uint64_t"):
             headers.add("cstdint")
         elif schema.cpp_type not in ("double", "float", "bool"):
-            headers.add(node.cpp_header)  # User-defined scalar alias.
+            headers.add(require_header(node.cpp_header, f"node '{node.name}'"))
         t = cpp_type(schema.cpp_type)
         keys.append(key)
         members.append(f"    union {{ {t} p{key}; }};")
@@ -72,7 +74,12 @@ def _configuration(render: Render, ns: str) -> dict[str, str]:
             )
         block.extend(["        };", "        ++config.constructed;", "    }"])
         loaders.append(block)
-    params = [
+    return headers, keys, members, loaders
+
+
+def _render_params_header(ns: str, headers: set[str], members: list[str]) -> str:
+    """Render `params.hpp` with inactive union members for deferred placement-new."""
+    lines = [
         "#pragma once",
         '#include "board_layout.hpp"',
         *(f"#include <{h}>" for h in sorted(headers)),
@@ -95,6 +102,14 @@ def _configuration(render: Render, ns: str) -> dict[str, str]:
         "}",
         "",
     ]
+    return "\n".join(lines)
+
+
+def _render_create_cpp(
+    render: Render, ns: str, keys: list[int], members: list[str], loaders: list[list[str]]
+) -> str:
+    """Render `create.cpp` with cold batched JSON parameter deserialization and board setup."""
+    spec = render.spec
     create = [
         '#include "params.hpp"',
         "#include <tapeout/detail/chunk.hpp>",
@@ -103,6 +118,8 @@ def _configuration(render: Render, ns: str) -> dict[str, str]:
         *(["#include <new>"] if members else []),
         f"namespace {ns} {{",
     ]
+
+    # 1. Emit cold Params ctor/dtor and 128-entry loader batches to avoid giant frames.
     batch_calls: list[str] = []
     if members:
         create.extend([
@@ -123,6 +140,8 @@ def _configuration(render: Render, ns: str) -> dict[str, str]:
                 create.extend(block)
             create.append("}")
             batch_calls.append(f"    load_params_{i}(*config, input);")
+
+    # 2. Emit create_board() entrypoint parsing JSON, initializing the Board, and returning it.
     create.append("TAPEOUT_INIT Board* create_board(const char* json, std::size_t size) {")
     if spec.unique_names:
         create.append("    static constexpr tapeout::detail::Parameters::Name names[] = {")
@@ -148,7 +167,15 @@ def _configuration(render: Render, ns: str) -> dict[str, str]:
             "",
         ]
     )
-    return {"params.hpp": "\n".join(params), "create.cpp": "\n".join(create)}
+    return "\n".join(create)
+
+
+def _configuration(render: Render, ns: str) -> dict[str, str]:
+    headers, keys, members, loaders = _collect_param_loaders(render)
+    return {
+        "params.hpp": _render_params_header(ns, headers, members),
+        "create.cpp": _render_create_cpp(render, ns, keys, members, loaders),
+    }
 
 
 def _ports(render: Render, inputs: bool) -> list[str]:

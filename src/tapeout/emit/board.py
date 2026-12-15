@@ -6,7 +6,7 @@ from itertools import batched
 from tapeout.codegen.registry import RegistrySpec
 from tapeout.emit.abi import abi_files
 from tapeout.emit.bindings import BoardSpec, Method
-from tapeout.emit.render import Render, cpp_type
+from tapeout.emit.render import Render, cpp_type, require_header
 from tapeout.emit.storage import Chunk
 
 
@@ -78,12 +78,15 @@ def _initializers(render: Render) -> Iterator[str]:
 def _init(render: Render, namespace: str) -> str:
     nodes = render.bound.nodes
     states = [i for i, node in nodes.items() if node.has_state]
+    node_headers = {
+        require_header(node.cpp_header, f"node '{node.name}'") for node in nodes.values()
+    }
     lines = [
         '#include "params.hpp"',
         "#include <tapeout/detail/chunk.hpp>",
         "#include <memory>",
         "#include <new>",
-        *_includes({node.cpp_header for node in nodes.values()} - render.headers),
+        *_includes(node_headers - render.headers),
         "",
         f"namespace {namespace} {{",
         "TAPEOUT_INIT Board::Board() {}",
@@ -151,7 +154,8 @@ def _chunk_file(
             for call in chunk.calls:
                 op = render.spec.calls[call]
                 if isinstance(op, Method):
-                    headers.add(render.bound.nodes[op.instance].cpp_header)
+                    node = render.bound.nodes[op.instance]
+                    headers.add(require_header(node.cpp_header, f"node '{node.name}'"))
                 lines.append(f"        {render.invoke(call, i)}")
             lines.append("    }")
         if chunk.event is not None:

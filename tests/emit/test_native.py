@@ -43,6 +43,7 @@ struct Step {
 };
 """)
     registry = load_registry({
+        "schema_version": 2,
         "types": [{"name": "Payload", "cpp_type": "Payload", "cpp_header": "step.hpp",
                    "kind": "opaque", "copy_assignable": True}],
         "nodes": [{
@@ -143,6 +144,7 @@ struct Pair {
 };
 """)
     registry = load_registry({
+        "schema_version": 2,
         "types": [
             {"name": "Block", "cpp_type": "Block", "cpp_header": "sizes.hpp",
              "kind": "opaque", "copy_assignable": True},
@@ -236,6 +238,7 @@ template<> struct tapeout::ValueSpec<Element> {
 };
 """)
     registry = load_registry({
+        "schema_version": 2,
         "types": [{"name": "Element", "cpp_type": "Element", "cpp_header": "tracked.hpp",
                    "kind": "opaque", "copy_assignable": False}],
         "nodes": [{
