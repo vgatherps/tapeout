@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import random
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from typing import Literal
 
@@ -21,11 +21,11 @@ from tapeout.sort import (
     ExecutionItem,
     ExecutionPlan,
     FifoScheduler,
-    FscHeadroomPolicy,
-    HeadroomConfig,
     NodeId,
     NodeItem,
     PlainNode,
+    WavefrontConfig,
+    WavefrontPolicy,
     topological_sort,
     topological_sort_with_scheduler,
     validate_plan,
@@ -36,9 +36,8 @@ from tests.sort._helpers import e, edge, n
 class RefLiveTracker:
     """Independent pure-set reference live-variable & storage-frontier tracker.
 
-    Uses plain `dict[EdgeId, set[NodeId]]` directly mirroring Breadboard's
-    `live_tracker.rs` + Tapeout's `CutContinuation` clearing, with zero shared code
-    or incremental counters from `LiveVariableTracker`.
+    Uses plain `dict[EdgeId, set[NodeId]]` with zero shared code or incremental counters
+    from `LiveVariableTracker`, plus brute-force dirty-node snapshots for `WavefrontScheduler`.
     """
 
     def __init__(
@@ -58,15 +57,38 @@ class RefLiveTracker:
             for ed in edges:
                 self._remaining.setdefault(ed, set()).add(nid)
         self._hints = execution_hints
+        self._all_nodes: list[NodeId] = sorted(
+            set(node_outputs) | set(edge_consumers) | set(execution_hints)
+        )
         self._live: set[EdgeId] = set()
         self._frontier: set[EdgeId] = set()
         self._cut_epoch: int = 0
+        self._dirty: set[NodeId] = set()
 
     def _is_opaque(self, nid: NodeId) -> bool:
         hints = self._hints.get(nid)
         return hints is None or hints.execution_class is ExecutionClass.OPAQUE_CALL
 
+    def _snapshot_deltas(self) -> dict[NodeId, tuple[int, int]]:
+        return {
+            nid: (
+                0 if self._is_opaque(nid) else self.compute_delta(nid),
+                self.storage_frontier_delta(nid),
+            )
+            for nid in self._all_nodes
+        }
+
+    def _record_delta_changes(self, before: dict[NodeId, tuple[int, int]]) -> None:
+        for nid in self._all_nodes:
+            after = (
+                0 if self._is_opaque(nid) else self.compute_delta(nid),
+                self.storage_frontier_delta(nid),
+            )
+            if after != before[nid]:
+                self._dirty.add(nid)
+
     def mark_node_scheduled(self, nid: NodeId) -> None:
+        before = self._snapshot_deltas()
         for ed in self._consumed.get(nid, ()):
             rem = self._remaining.get(ed)
             if rem is not None:
@@ -81,9 +103,12 @@ class RefLiveTracker:
                 self._frontier.discard(ed)
         if self._is_opaque(nid):
             self._live.clear()
+        self._record_delta_changes(before)
 
     def clear_all(self) -> None:
+        before = self._snapshot_deltas()
         self._live.clear()
+        self._record_delta_changes(before)
 
     def notify_cut(self) -> None:
         self._cut_epoch += 1
@@ -134,8 +159,17 @@ class RefLiveTracker:
                 retired += 1
         return (created, retired)
 
+    def storage_frontier_delta(self, nid: NodeId) -> int:
+        created, retired = self.storage_delta(nid)
+        return created - retired
+
     def is_retiring_or_consumes_live(self, nid: NodeId) -> bool:
         return self.consumes_live(nid) or self.storage_delta(nid)[1] > 0
+
+    def drain_dirty_nodes(self) -> tuple[NodeId, ...]:
+        out = tuple(sorted(self._dirty))
+        self._dirty.clear()
+        return out
 
 
 class RefSortView:
@@ -145,9 +179,11 @@ class RefSortView:
         self,
         tracker: RefLiveTracker,
         hints: Mapping[NodeId, ExecutionHints],
+        weight_getter: Callable[[], int] | None = None,
     ) -> None:
         self._tracker = tracker
         self._hints = hints
+        self._weight_getter = weight_getter
 
     def execution_class(self, node: NodeId) -> ExecutionClass:
         hints = self._hints.get(node)
@@ -164,6 +200,9 @@ class RefSortView:
     def cut_epoch(self) -> int:
         return self._tracker.cut_epoch()
 
+    def weight_since_last_cut(self) -> int:
+        return 0 if self._weight_getter is None else self._weight_getter()
+
     def live_count(self) -> int:
         return self._tracker.count_live()
 
@@ -173,107 +212,143 @@ class RefSortView:
     def compute_delta(self, node: NodeId) -> int:
         return self._tracker.compute_delta(node)
 
+    def storage_frontier_delta(self, node: NodeId) -> int:
+        return self._tracker.storage_frontier_delta(node)
+
     def consumes_live(self, node: NodeId) -> bool:
         return self._tracker.consumes_live(node)
 
     def is_retiring_or_consumes_live(self, node: NodeId) -> bool:
         return self._tracker.is_retiring_or_consumes_live(node)
 
+    def drain_dirty_nodes(self) -> tuple[NodeId, ...]:
+        return self._tracker.drain_dirty_nodes()
 
-class RefHeadroomScheduler:
-    """Independent reference implementation of `FscHeadroomScheduler` using plain lists."""
 
-    def __init__(self, config: HeadroomConfig) -> None:
+def _ref_clamp(delta: int) -> int:
+    return max(-4, min(4, delta))
+
+
+class RefWavefrontScheduler:
+    """Independent plain-list reference implementation of `WavefrontScheduler`."""
+
+    def __init__(self, config: WavefrontConfig) -> None:
         self._cfg = config
-        self._cohorts: list[tuple[list[NodeId], list[NodeId]]] = []
-        self._is_inline = True
-        self._seen_epoch = 0
-        self._opaque_run = 0
+        self._inline: dict[int, list[NodeId]] = {d: [] for d in range(-4, 5)}
+        self._frontier_retiring_inline: list[NodeId] = []
+        self._opaque: dict[int, list[NodeId]] = {d: [] for d in range(-4, 5)}
+
+    def _find_and_move(
+        self,
+        buckets: dict[int, list[NodeId]],
+        nid: NodeId,
+        new_delta: int,
+    ) -> bool:
+        for d, items in buckets.items():
+            if nid in items:
+                if d != new_delta:
+                    items.remove(nid)
+                    buckets[new_delta].append(nid)
+                return True
+        return False
+
+    def _update_frontier_retiring(self, nid: NodeId, view: RefSortView) -> None:
+        if view.storage_frontier_delta(nid) < 0:
+            if nid not in self._frontier_retiring_inline:
+                self._frontier_retiring_inline.append(nid)
+        elif nid in self._frontier_retiring_inline:
+            self._frontier_retiring_inline.remove(nid)
+
+    def _sync(self, view: RefSortView) -> None:
+        for nid in view.drain_dirty_nodes():
+            if self._find_and_move(self._inline, nid, _ref_clamp(view.compute_delta(nid))):
+                self._update_frontier_retiring(nid, view)
+            else:
+                self._find_and_move(
+                    self._opaque, nid, _ref_clamp(view.storage_frontier_delta(nid))
+                )
+        # Verify every ready node is in its exact delta bucket after dirty-node sync.
+        for d, items in self._inline.items():
+            for nid in items:
+                assert _ref_clamp(view.compute_delta(nid)) == d
+                assert (view.storage_frontier_delta(nid) < 0) == (
+                    nid in self._frontier_retiring_inline
+                )
+        for d, items in self._opaque.items():
+            for nid in items:
+                assert _ref_clamp(view.storage_frontier_delta(nid)) == d
 
     def add_ready(self, nodes: Sequence[NodeId], view: RefSortView) -> None:
+        self._sync(view)
         for nid in nodes:
-            if not self._cohorts or (
-                len(self._cohorts[-1][0]) + len(self._cohorts[-1][1]) >= self._cfg.cohort_n
-            ):
-                self._cohorts.append(([], []))
             if view.execution_class(nid) is ExecutionClass.INLINE:
-                self._cohorts[-1][0].append(nid)
+                self._inline[_ref_clamp(view.compute_delta(nid))].append(nid)
+                self._update_frontier_retiring(nid, view)
             else:
-                self._cohorts[-1][1].append(nid)
+                self._opaque[_ref_clamp(view.storage_frontier_delta(nid))].append(nid)
+
+    def _pop_range(self, buckets: dict[int, list[NodeId]], deltas: range) -> NodeId | None:
+        for d in deltas:
+            if buckets[d]:
+                nid = buckets[d].pop(0)
+                if nid in self._frontier_retiring_inline:
+                    self._frontier_retiring_inline.remove(nid)
+                return nid
+        return None
 
     def next_node(self, view: RefSortView) -> NodeId | None:
-        if not self._cohorts:
+        self._sync(view)
+        inline_count = sum(len(v) for v in self._inline.values())
+        opaque_count = sum(len(v) for v in self._opaque.values())
+        if inline_count == 0 and opaque_count == 0:
             return None
-        epoch = view.cut_epoch()
-        if epoch != self._seen_epoch:
-            self._seen_epoch = epoch
-            self._is_inline = False
-            self._opaque_run = 0
 
-        newest = len(self._cohorts) - 1
-        lower = max(0, newest - self._cfg.reach)
+        has_retiring_opaque = any(self._opaque[d] for d in range(-4, 0))
+        drain_frontier_inline = (
+            view.storage_frontier_count() >= self._cfg.frontier_cap
+            and not has_retiring_opaque
+            and bool(self._frontier_retiring_inline)
+        )
+        pick_opaque = opaque_count > 0 and (
+            inline_count == 0
+            or (view.live_count() == 0 and not drain_frontier_inline)
+        )
+        if pick_opaque:
+            return self._pop_range(self._opaque, range(-4, 5))
 
-        if (
-            not self._is_inline
-            and self._opaque_run >= self._cfg.break_burst
-            and view.storage_frontier_count() >= self._cfg.n_headroom
-        ):
-            matches: list[tuple[int, int]] = []
-            for idx in range(newest, lower - 1, -1):
-                for pos, nid in enumerate(self._cohorts[idx][0]):
-                    if view.is_retiring_or_consumes_live(nid):
-                        matches.append((idx, pos))
-            if len(matches) >= self._cfg.break_chunk:
-                idx, pos = matches[0]
-                nid = self._cohorts[idx][0].pop(pos)
-                if not self._cohorts[idx][0] and not self._cohorts[idx][1]:
-                    del self._cohorts[idx]
-                self._is_inline = True
-                self._opaque_run = 0
-                return nid
+        if view.live_count() == 0 and opaque_count > 0 and drain_frontier_inline:
+            nid = self._frontier_retiring_inline.pop(0)
+            for items in self._inline.values():
+                if nid in items:
+                    items.remove(nid)
+                    break
+            return nid
 
-        if (
-            self._is_inline
-            and len(self._cohorts) > 1
-            and view.storage_frontier_count() < self._cfg.frontier_cap
-            and view.live_count() < self._cfg.n_headroom
-        ):
-            for idx in range(lower, newest):
-                if self._cohorts[idx][0]:
-                    nid = self._cohorts[idx][0].pop(0)
-                    if not self._cohorts[idx][0] and not self._cohorts[idx][1]:
-                        del self._cohorts[idx]
-                    self._opaque_run = 0
-                    return nid
-
-        tail_inline, tail_opaque = self._cohorts[-1]
-        if self._is_inline:
-            if tail_inline:
-                nid = tail_inline.pop(0)
-                self._opaque_run = 0
-            else:
-                nid = tail_opaque.pop(0)
-                self._is_inline = False
-                self._opaque_run = 1
-        elif tail_opaque:
-            nid = tail_opaque.pop(0)
-            self._opaque_run += 1
-        else:
-            nid = tail_inline.pop(0)
-            self._is_inline = True
-            self._opaque_run = 0
-
-        if not tail_inline and not tail_opaque:
-            self._cohorts.pop()
-        return nid
+        cfg = self._cfg
+        live = view.live_count()
+        w_acc = view.weight_since_last_cut()
+        draining = (
+            live >= cfg.w_high
+            or w_acc >= cfg.drain_weight
+            or (opaque_count > 0 and w_acc >= cfg.opaque_drain_weight)
+            or inline_count <= live
+        )
+        retiring = self._pop_range(self._inline, range(-4, 0))
+        if retiring is not None:
+            return retiring
+        if not draining and live < cfg.w_low:
+            expanding = self._pop_range(self._inline, range(1, 5))
+            if expanding is not None:
+                return expanding
+        return self._pop_range(self._inline, range(0, 5))
 
 
 def brute_force_breadboard_oracle(
     graph: ExecutionGraph,
     cut_config: CutConfig | None = None,
     *,
-    scheduler_kind: Literal["fifo", "headroom"] = "fifo",
-    headroom_config: HeadroomConfig | None = None,
+    scheduler_kind: Literal["fifo", "wavefront"] = "fifo",
+    wavefront_config: WavefrontConfig | None = None,
 ) -> ExecutionPlan:
     """Independent brute-force Breadboard sort oracle using `RefLiveTracker`.
 
@@ -291,12 +366,13 @@ def brute_force_breadboard_oracle(
     tracker = RefLiveTracker(
         graph.node_outputs, graph.edge_consumers, graph.execution_hints
     )
-    view = RefSortView(tracker, graph.execution_hints)
-    ref_headroom = (
-        RefHeadroomScheduler(
-            headroom_config if headroom_config is not None else HeadroomConfig()
+    weight_since_cut = 0
+    view = RefSortView(tracker, graph.execution_hints, lambda: weight_since_cut)
+    ref_wavefront = (
+        RefWavefrontScheduler(
+            wavefront_config if wavefront_config is not None else WavefrontConfig()
         )
-        if scheduler_kind == "headroom"
+        if scheduler_kind == "wavefront"
         else None
     )
     ref_fifo: deque[NodeId] = deque()
@@ -354,7 +430,6 @@ def brute_force_breadboard_oracle(
         hints = graph.execution_hints.get(nid)
         return True if hints is None else hints.materializes
 
-    weight_since_cut = 0
     prev_live = 0
 
     def run_frame(
@@ -375,8 +450,8 @@ def brute_force_breadboard_oracle(
                 else:
                     to_sched.append(nid)
             if to_sched:
-                if ref_headroom is not None:
-                    ref_headroom.add_ready(to_sched, view)
+                if ref_wavefront is not None:
+                    ref_wavefront.add_ready(to_sched, view)
                 else:
                     ref_fifo.extend(to_sched)
 
@@ -443,8 +518,8 @@ def brute_force_breadboard_oracle(
         while True:
             if ready_free:
                 nid: NodeId | None = ready_free.popleft()
-            elif ref_headroom is not None:
-                nid = ref_headroom.next_node(view)
+            elif ref_wavefront is not None:
+                nid = ref_wavefront.next_node(view)
             elif ref_fifo:
                 nid = ref_fifo.popleft()
             else:
@@ -608,15 +683,14 @@ def test_200_seeded_graphs_differential_against_bruteforce_oracle() -> None:
         accumulation_threshold=8,
         force_threshold=16,
     )
-    tight_headroom = HeadroomConfig(
-        cohort_n=4,
+    tight_wavefront = WavefrontConfig(
+        w_low=2,
+        w_high=4,
+        drain_weight=6,
+        opaque_drain_weight=3,
         frontier_cap=6,
-        n_headroom=3,
-        reach=2,
-        break_burst=2,
-        break_chunk=2,
     )
-    tight_policy = FscHeadroomPolicy(tight_headroom)
+    tight_policy = WavefrontPolicy(tight_wavefront)
 
     for seed in range(200):
         g = _make_seeded_differential_graph(seed)
@@ -631,23 +705,23 @@ def test_200_seeded_graphs_differential_against_bruteforce_oracle() -> None:
         validate_plan(expected_fifo, g)
         assert actual_fifo == expected_fifo, f"FIFO mismatch on seed {seed}"
 
-        # 2. FscHeadroomScheduler (default config) vs brute-force headroom oracle.
-        expected_headroom = brute_force_breadboard_oracle(
-            g, cut_config=cut_cfg, scheduler_kind="headroom"
+        # 2. WavefrontScheduler (default config) vs brute-force wavefront oracle.
+        expected_wavefront = brute_force_breadboard_oracle(
+            g, cut_config=cut_cfg, scheduler_kind="wavefront"
         )
-        actual_headroom = topological_sort(g, cut_config=cut_cfg)
-        validate_plan(expected_headroom, g)
-        assert actual_headroom == expected_headroom, f"Headroom mismatch on seed {seed}"
+        actual_wavefront = topological_sort(g, cut_config=cut_cfg)
+        validate_plan(expected_wavefront, g)
+        assert actual_wavefront == expected_wavefront, f"Wavefront mismatch on seed {seed}"
 
-        # 3. Tight HeadroomConfig reused across all 200 seeds (also exercises session isolation!).
+        # 3. Tight WavefrontConfig reused across all 200 seeds (also exercises session isolation!).
         expected_tight = brute_force_breadboard_oracle(
             g,
             cut_config=cut_cfg,
-            scheduler_kind="headroom",
-            headroom_config=tight_headroom,
+            scheduler_kind="wavefront",
+            wavefront_config=tight_wavefront,
         )
         actual_tight = topological_sort_with_scheduler(
             g, tight_policy, cut_config=cut_cfg
         )
         validate_plan(expected_tight, g)
-        assert actual_tight == expected_tight, f"Tight headroom mismatch on seed {seed}"
+        assert actual_tight == expected_tight, f"Tight wavefront mismatch on seed {seed}"

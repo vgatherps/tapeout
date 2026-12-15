@@ -1,26 +1,27 @@
-"""Tests for `FscHeadroomScheduler`, cut heuristics, burst-break scaling, and 10k-node graphs."""
+"""Tests for `WavefrontScheduler`, ILP interleaving, cut draining, and 10k-node scaling."""
 
 from __future__ import annotations
 
 import random
-from collections.abc import Sequence
 
 import pytest
 
 from tapeout.sort import (
+    CutConfig,
     CutContinuation,
     EventHandler,
     EventId,
     ExecutionGraph,
     ExecutionHints,
     FifoScheduler,
-    FscHeadroomPolicy,
-    FscHeadroomScheduler,
     NodeId,
     NodeItem,
     PlainNode,
     SortError,
     SortView,
+    WavefrontConfig,
+    WavefrontPolicy,
+    WavefrontScheduler,
     topological_sort,
     topological_sort_with_scheduler,
     validate_plan,
@@ -36,11 +37,22 @@ from tests.sort.test_differential_oracle import (
 # ===== Helpers =====
 
 
-def _build_inline_graph(node_ids: Sequence[int]) -> ExecutionGraph:
+def _build_parallel_signal_chains(num_chains: int, depth: int) -> ExecutionGraph:
+    """Build `num_chains` independent inline arithmetic pipelines of length `depth`."""
     g = ExecutionGraph()
-    for nid in node_ids:
-        g.add_node(n(nid))
-        g.set_hints(n(nid), ExecutionHints.inline())
+    next_edge = 1
+    for c in range(num_chains):
+        base = c * depth
+        for step in range(depth):
+            nid = n(base + step + 1)
+            deps = [n(base + step)] if step > 0 else []
+            g.add_node(nid, deps)
+            g.set_hints(nid, ExecutionHints.inline())
+            if step > 0:
+                g.add_consumed_edge(nid, edge(next_edge - 1))
+            if step < depth - 1:
+                g.add_output_edge(nid, edge(next_edge))
+                next_edge += 1
     return g
 
 
@@ -49,220 +61,185 @@ def _add_opaque(g: ExecutionGraph, nid: int) -> None:
     g.set_hints(n(nid), ExecutionHints())
 
 
-def _wire_live_drivers(g: ExecutionGraph, count: int) -> None:
-    # Declare sink node N899 explicitly so the graph satisfies validate_graph.
-    g.add_node(n(899))
-    g.set_hints(n(899), ExecutionHints())
-    for i in range(count):
-        prod = n(900 + i)
-        ed = edge(900 + i)
-        g.add_node(prod)
-        g.set_hints(prod, ExecutionHints.inline())
-        g.add_output_edge(prod, ed)
-        g.add_consumed_edge(n(899), ed)
+# ===== WavefrontScheduler Unit Tests =====
 
 
-def _drive_live(engine: _SortEngine, count: int) -> None:
-    for i in range(count):
-        engine._live_tracker.mark_node_scheduled(n(900 + i))
+def test_wavefront_expands_to_w_low_and_round_robins_parallel_chains() -> None:
+    """With 8 independent chains of depth 4 and w_low=4, the scheduler opens 4 chains
+    (delta=+1), interleaves them in lockstep FIFO order via bucket 0, and as soon as a
+    chain retires (delta=-1) immediately refills the freed slot with the next chain."""
+    g = _build_parallel_signal_chains(num_chains=8, depth=4)
+    cfg = WavefrontConfig(w_low=4, w_high=6, drain_weight=100, opaque_drain_weight=50)
+    plan = topological_sort(
+        g,
+        wavefront_config=cfg,
+        cut_config=CutConfig(
+            transition_threshold=100, accumulation_threshold=200, force_threshold=500
+        ),
+    )
+
+    order = [item.node_id for item in plan.root if isinstance(item, NodeItem)]
+    # Step 0 of first 4 chains opens live=4: N1, N5, N9, N13
+    assert order[:4] == [n(1), n(5), n(9), n(13)]
+    # Step 1 of those 4 chains cruises in bucket 0 FIFO round-robin: N2, N6, N10, N14
+    assert order[4:8] == [n(2), n(6), n(10), n(14)]
+    # Step 2 produces terminal sinks (delta=-1); each sink retires immediately and opens
+    # the next waiting chain to keep the 4-wide wavefront full without stalling:
+    assert order[8:14] == [n(3), n(4), n(17), n(7), n(8), n(21)]
 
 
-# ===== FscHeadroomScheduler Unit Tests =====
+def test_wavefront_drains_live_before_cut_for_zero_spill() -> None:
+    """When approaching `drain_weight`, the scheduler stops expanding new chains so
+    in-flight chains finish and hit `live == 0`, triggering a clean cut well before
+    `force_threshold`."""
+    g = _build_parallel_signal_chains(num_chains=20, depth=3)
+    cfg = WavefrontConfig(w_low=4, w_high=6, drain_weight=15, opaque_drain_weight=10)
+    cut_cfg = CutConfig(transition_threshold=10, accumulation_threshold=20, force_threshold=50)
+    plan = topological_sort(g, wavefront_config=cfg, cut_config=cut_cfg)
+
+    # Every chunk between cuts stays well below force_threshold=50 because live drains to 0.
+    chunk_len = 0
+    cuts = 0
+    for item in plan.root:
+        if isinstance(item, CutContinuation):
+            assert chunk_len < cut_cfg.force_threshold
+            chunk_len = 0
+            cuts += 1
+        elif isinstance(item, NodeItem):
+            chunk_len += 1
+    assert cuts >= 1
 
 
-def test_headroom_reaches_oldest_inline_within_reach_and_stops_beyond() -> None:
-    # 3 cohorts of 16 inline nodes (1..48): reach=2 reaches cohort 0 -> node 1.
-    g = _build_inline_graph(list(range(1, 49)))
+def test_wavefront_opaque_swap_only_at_live_zero_and_frontier_cap_retire() -> None:
+    """Opaque calls never clobber an active inline register wavefront, run once live==0,
+    and yield to retiring inline work when storage_frontier >= frontier_cap."""
+    g = ExecutionGraph()
+    # Producer N1 (inline) -> edge 10 -> consumer N2 (inline, delta=-1 once N1 runs).
+    g.add_node(n(1))
+    g.set_hints(n(1), ExecutionHints.inline())
+    g.add_output_edge(n(1), edge(10))
+    g.add_node(n(2), [n(1)])
+    g.set_hints(n(2), ExecutionHints.inline())
+    g.add_consumed_edge(n(2), edge(10))
+    # Independent opaque node N3.
+    _add_opaque(g, 3)
+
+    # Start with N1 running (live=1); N2 and N3 are both ready -> N2 MUST run before N3.
     engine = _SortEngine(g)
-    sched = FscHeadroomScheduler()
-    sched.add_ready([n(i) for i in range(1, 49)], engine._view)
-    assert sched.next_node(engine._view) == n(1)
+    sched = WavefrontScheduler()
+    engine._live_tracker.mark_node_scheduled(n(1))
+    assert engine._view.live_count() == 1
+    sched.add_ready([n(2), n(3)], engine._view)
+    assert sched.next_node(engine._view) == n(2)
+    assert sched.next_node(engine._view) == n(3)
 
-    # 4 cohorts: node 1 is inline in cohort 0, 2..48 opaque, 49 inline in cohort 3.
-    # Cohort 0 is beyond reach=2 from cohort 3, so newest cohort's node 49 is popped.
+    # At live==0 with low frontier, opaque runs ahead of inline.
     g2 = ExecutionGraph()
     g2.add_node(n(1))
     g2.set_hints(n(1), ExecutionHints.inline())
-    for nid in range(2, 49):
-        _add_opaque(g2, nid)
-    g2.add_node(n(49))
-    g2.set_hints(n(49), ExecutionHints.inline())
-
+    _add_opaque(g2, 2)
     engine2 = _SortEngine(g2)
-    sched2 = FscHeadroomScheduler()
-    sched2.add_ready([n(i) for i in range(1, 50)], engine2._view)
-    assert sched2.next_node(engine2._view) == n(49)
+    sched2 = WavefrontScheduler()
+    sched2.add_ready([n(1), n(2)], engine2._view)
+    assert sched2.next_node(engine2._view) == n(2)
+    assert sched2.next_node(engine2._view) == n(1)
+
+    # At live==0 with frontier >= frontier_cap and a retiring inline node, inline breaks in.
+    g3 = ExecutionGraph()
+    g3.add_node(n(1))
+    g3.set_hints(n(1), ExecutionHints())  # opaque producer -> frontier=1, live=0
+    g3.add_output_edge(n(1), edge(10))
+    g3.add_node(n(2), [n(1)])
+    g3.set_hints(n(2), ExecutionHints.inline())
+    g3.add_consumed_edge(n(2), edge(10))
+    g3.add_node(n(3), [n(1)])
+    g3.set_hints(n(3), ExecutionHints())
+
+    # Works identically under production `_SortView` and independent `RefSortView`.
+    for use_ref in (False, True):
+        if not use_ref:
+            eng = _SortEngine(g3)
+            eng._live_tracker.mark_node_scheduled(n(1))
+            view: SortView = eng._view
+        else:
+            rt = RefLiveTracker(g3.node_outputs, g3.edge_consumers, g3.execution_hints)
+            rt.mark_node_scheduled(n(1))
+            view = RefSortView(rt, g3.execution_hints)
+
+        assert view.live_count() == 0
+        assert view.storage_frontier_count() == 1
+        assert view.storage_frontier_delta(n(2)) == -1
+        sched3 = WavefrontScheduler(WavefrontConfig(frontier_cap=1))
+        sched3.add_ready([n(2), n(3)], view)
+        # N2 retires storage frontier while opaque N3 does not -> N2 breaks in first.
+        assert sched3.next_node(view) == n(2)
+        assert sched3.next_node(view) == n(3)
 
 
-def test_headroom_skips_old_opaque_and_handles_removed_middle() -> None:
-    # Cohort 0: opaque 1..16, Cohort 1: inline 17..32, Cohort 2: inline 33.
+def test_wavefront_dirty_reposition_on_fanout_2_to_1() -> None:
+    """When edge 10 drops from 2 consumers to 1, the surviving consumer is promoted in O(1)
+    from bucket 0 to bucket -1 and runs ahead of another bucket-0 inline node."""
     g = ExecutionGraph()
-    for nid in range(1, 17):
-        _add_opaque(g, nid)
-    for nid in range(17, 34):
-        g.add_node(n(nid))
-        g.set_hints(n(nid), ExecutionHints.inline())
+    g.add_node(n(1))
+    g.set_hints(n(1), ExecutionHints.inline())
+    g.add_output_edge(n(1), edge(10))
+    for cid in (2, 3, 4):
+        g.add_node(n(cid), [n(1)])
+        g.set_hints(n(cid), ExecutionHints.inline())
+    g.add_consumed_edge(n(2), edge(10))
+    g.add_consumed_edge(n(4), edge(10))
 
     engine = _SortEngine(g)
-    sched = FscHeadroomScheduler()
-    sched.add_ready([n(i) for i in range(1, 34)], engine._view)
-
-    for expected in range(17, 33):
-        assert sched.next_node(engine._view) == n(expected)
-    assert sched.next_node(engine._view) == n(33)
-    assert sched.next_node(engine._view) == n(1)
-
-
-def test_headroom_gates_storage_cap_live_cap_and_cut_epoch() -> None:
-    # Storage frontier at cap (32) closes widening -> pops newest cohort (node 17).
-    g = _build_inline_graph(list(range(1, 33)))
-    _wire_live_drivers(g, 32)
-    engine = _SortEngine(g)
-    _drive_live(engine, 32)
-    engine._live_tracker.mark_node_scheduled(n(9999))  # clear live, keep frontier=32
-    assert engine._view.live_count() == 0
-    assert engine._view.storage_frontier_count() == 32
-    sched = FscHeadroomScheduler()
-    sched.add_ready([n(i) for i in range(1, 33)], engine._view)
-    assert sched.next_node(engine._view) == n(17)
-
-    # Live count at cap (10) closes widening -> pops newest cohort (node 17).
-    g_live = _build_inline_graph(list(range(1, 33)))
-    _wire_live_drivers(g_live, 10)
-    engine_live = _SortEngine(g_live)
-    _drive_live(engine_live, 10)
-    assert engine_live._view.live_count() == 10
-    sched_live = FscHeadroomScheduler()
-    sched_live.add_ready([n(i) for i in range(1, 33)], engine_live._view)
-    assert sched_live.next_node(engine_live._view) == n(17)
-
-    # Cut epoch flips mode to opaque -> pops opaque node 4 ahead of inline 1..3.
-    g_cut = _build_inline_graph([1, 2, 3])
-    _add_opaque(g_cut, 4)
-    engine_cut = _SortEngine(g_cut)
-    sched_cut = FscHeadroomScheduler()
-    sched_cut.add_ready([n(1), n(2), n(3), n(4)], engine_cut._view)
-    engine_cut._cut_tracker.on_cut()
-    assert sched_cut.next_node(engine_cut._view) == n(4)
+    engine._live_tracker.mark_node_scheduled(n(1))
+    sched = WavefrontScheduler()
+    # Initially N2, N3, N4 all have compute_delta == 0 -> all in bucket 0.
+    sched.add_ready([n(2), n(3), n(4)], engine._view)
+    assert sched.next_node(engine._view) == n(2)
+    engine._live_tracker.mark_node_scheduled(n(2))
+    # N4 is now sole consumer of live edge 10 (delta=-1), so it overtakes N3 (delta=0).
+    assert sched.next_node(engine._view) == n(4)
+    assert sched.next_node(engine._view) == n(3)
 
 
-def test_headroom_burst_break_interleaves_retiring_inline_storage_only_and_set_view() -> None:
-    """Exercise burst-break under BOTH `_SortView` and an independent set-based `RefSortView`.
-
-    After 4 opaque pops clear register-live state to 0 while keeping storage_frontier == 32,
-    burst-break must rely strictly on the storage-retirement half of
-    `is_retiring_or_consumes_live`:
-    - Variant 1 (sole reader): picks node 17 (first retiring inline in newest eligible cohort).
-    - Variant 2 (node 18 shares edge 117): skips non-retiring 17 and picks node 18.
-    """
-
-    def _build_burst_graph(*, share_117_with_18: bool) -> ExecutionGraph:
-        g = _build_inline_graph(list(range(1, 33)))
-        for nid in range(33, 49):
-            _add_opaque(g, nid)
-        for nid in range(1, 33):
-            prod = n(100 + nid)
-            ed = edge(100 + nid)
-            g.add_node(prod)
-            g.set_hints(prod, ExecutionHints.inline())
-            g.add_output_edge(prod, ed)
-            g.add_consumed_edge(n(nid), ed)
-        if share_117_with_18:
-            g.add_consumed_edge(n(18), edge(117))
-        return g
-
-    for share_117_with_18, expected_target in ((False, n(17)), (True, n(18))):
-        g = _build_burst_graph(share_117_with_18=share_117_with_18)
-
-        # 1. Production `_SortView` backed by incremental O(1) `LiveVariableTracker`.
-        engine = _SortEngine(g)
-        for nid in range(1, 33):
-            engine._live_tracker.mark_node_scheduled(n(100 + nid))
-        assert engine._view.storage_frontier_count() == 32
-
-        sched = FscHeadroomScheduler()
-        sched.add_ready([n(i) for i in range(1, 49)], engine._view)
-        engine._live_tracker.clear_all()
-        engine._cut_tracker.on_cut()
-
-        for expected in range(33, 37):
-            picked = sched.next_node(engine._view)
-            assert picked == n(expected)
-            engine._live_tracker.mark_node_scheduled(picked)
-
-        assert engine._view.live_count() == 0
-        assert engine._view.storage_frontier_count() == 32
-        assert engine._view.consumes_live(n(17)) is False
-        assert engine._view.is_retiring_or_consumes_live(n(17)) is (not share_117_with_18)
-        assert sched.next_node(engine._view) == expected_target
-
-        # 2. Independent set-based `RefSortView` implementing `SortView`.
-        ref_tracker = RefLiveTracker(g.node_outputs, g.edge_consumers, g.execution_hints)
-        ref_view = RefSortView(ref_tracker, g.execution_hints)
-        for nid in range(1, 33):
-            ref_tracker.mark_node_scheduled(n(100 + nid))
-        sched_ref = FscHeadroomScheduler()
-        sched_ref.add_ready([n(i) for i in range(1, 49)], ref_view)
-        ref_tracker.clear_all()
-        ref_tracker.notify_cut()
-
-        for expected in range(33, 37):
-            picked = sched_ref.next_node(ref_view)
-            assert picked == n(expected)
-            ref_tracker.mark_node_scheduled(picked)
-
-        assert ref_view.live_count() == 0
-        assert ref_view.storage_frontier_count() == 32
-        assert ref_view.consumes_live(n(17)) is False
-        assert sched_ref.next_node(ref_view) == expected_target
-
-
-def test_headroom_policy_is_reusable_and_single_instance_reuse_is_rejected() -> None:
-    """PR #15 regression: two independent ready nodes (inline N1, opaque N2).
-
-    - Passing `FscHeadroomPolicy()` twice to `topological_sort_with_scheduler` produces
-      identical plans matching fresh default `topological_sort(g)` calls (N1 then N2).
-    - Reusing a single `FscHeadroomScheduler()` instance across two sorts is rejected
-      with `SortError` rather than silently leaking sticky-mode state.
-    """
+def test_wavefront_policy_reusable_and_single_instance_reuse_rejected() -> None:
+    """`WavefrontPolicy` is stateless and reusable; reusing a `WavefrontScheduler` fails."""
     g = ExecutionGraph()
     g.add_node(n(1))
     g.set_hints(n(1), ExecutionHints.inline())
     g.add_node(n(2))
     g.set_hints(n(2), ExecutionHints())
 
-    policy = FscHeadroomPolicy()
+    policy = WavefrontPolicy()
     reused_first = topological_sort_with_scheduler(g, policy)
     reused_second = topological_sort_with_scheduler(g, policy)
     fresh_first = topological_sort(g)
-    fresh_second = topological_sort(g)
 
-    assert render(reused_first.root) == "N1 N2"
-    assert reused_first == reused_second == fresh_first == fresh_second
+    assert reused_first == reused_second == fresh_first
 
-    single_use = FscHeadroomScheduler()
-    first = topological_sort_with_scheduler(g, single_use)
-    assert render(first.root) == "N1 N2"
-    with pytest.raises(SortError, match="FscHeadroomPolicy"):
+    single_use = WavefrontScheduler()
+    topological_sort_with_scheduler(g, single_use)
+    with pytest.raises(SortError, match="WavefrontPolicy"):
         topological_sort_with_scheduler(g, single_use)
 
 
-def test_subclassing_headroom_scheduler_override_add_ready_runs_directly() -> None:
-    """PR #15 regression: subclassing `FscHeadroomScheduler` and overriding `add_ready`
-    must be invoked directly by `_SortEngine` (both via factory and direct instance)."""
+def test_subclassing_wavefront_scheduler_override_add_ready_runs_directly() -> None:
+    """Subclassing `WavefrontScheduler` and overriding `add_ready` is invoked directly."""
 
-    class ReversingHeadroomScheduler(FscHeadroomScheduler):
+    class ReversingWavefrontScheduler(WavefrontScheduler):
         def add_ready(self, nodes: list[NodeId], view: SortView) -> None:
             super().add_ready(list(reversed(nodes)), view)
 
-    g = _build_inline_graph([1, 2])
+    g = ExecutionGraph()
+    for nid in (1, 2):
+        g.add_node(n(nid))
+        g.set_hints(n(nid), ExecutionHints.inline())
 
     plan_via_factory = topological_sort_with_scheduler(
-        g, lambda: ReversingHeadroomScheduler()
+        g, lambda: ReversingWavefrontScheduler()
     )
     assert render(plan_via_factory.root) == "N2 N1"
 
-    direct = ReversingHeadroomScheduler()
+    direct = ReversingWavefrontScheduler()
     plan_via_instance = topological_sort_with_scheduler(g, direct)
     assert render(plan_via_instance.root) == "N2 N1"
 
@@ -270,13 +247,9 @@ def test_subclassing_headroom_scheduler_override_add_ready_runs_directly() -> No
         topological_sort_with_scheduler(g, direct)
 
 
-def _build_adversarial_burst_break_graph(m: int) -> ExecutionGraph:
-    """PR #15 adversarial burst-break graph:
-    - 1 opaque producer P (node 1) with M outputs.
-    - 4 inline consumers (nodes 2..5) each reading all M outputs (so none retires any edge
-      while all 4 remain unscheduled, and registers are cold after opaque P).
-    - A chain of M opaque calls (nodes 100..100+M-1) with no edge accesses.
-    """
+def _build_adversarial_fanout_graph(m: int) -> ExecutionGraph:
+    """Adversarial fan-out graph: opaque producer P with M outputs, 4 inline readers
+    consuming all M outputs, plus a chain of M opaque nodes."""
     g = ExecutionGraph()
     g.add_node(n(1))
     g.set_hints(n(1), ExecutionHints())
@@ -298,17 +271,15 @@ def _build_adversarial_burst_break_graph(m: int) -> ExecutionGraph:
     return g
 
 
-def test_adversarial_burst_break_scales_linearly_and_matches_reference_oracle() -> None:
+def test_adversarial_fanout_scales_linearly_and_matches_reference_oracle() -> None:
     ops_by_m: dict[int, int] = {}
     for m in (100, 200, 400):
-        g = _build_adversarial_burst_break_graph(m)
+        g = _build_adversarial_fanout_graph(m)
         plan, stats = _sort_with_stats(g)
-        expected = brute_force_breadboard_oracle(g, scheduler_kind="headroom")
+        expected = brute_force_breadboard_oracle(g, scheduler_kind="wavefront")
         assert plan == expected
         ops_by_m[m] = stats.maintenance_edge_ops
 
-    # With O(1) incremental counters, burst-break performs zero input-edge scans and
-    # total edge maintenance work scales strictly linearly with M (~2x per doubling).
     assert ops_by_m[200] <= 2.1 * ops_by_m[100]
     assert ops_by_m[400] <= 2.1 * ops_by_m[200]
 
@@ -524,7 +495,7 @@ def test_10k_nodes_1k_internal_events_correctness_determinism_and_validate_flag(
     g = _build_10k_benchmark_graph()
 
     plan1 = topological_sort(g, validate=True)
-    plan2 = topological_sort_with_scheduler(g, FscHeadroomScheduler())
+    plan2 = topological_sort_with_scheduler(g, WavefrontScheduler())
     plan_unchecked = topological_sort(g, validate=False)
 
     validate_plan(plan1, g)
