@@ -1,4 +1,4 @@
-"""Per-method AccessTable and runtime CallGraph lowering over a CompactedGraph."""
+"""Per-method AccessTable and runtime CallGraph lowering over a ValidatedGraph."""
 
 from __future__ import annotations
 
@@ -10,21 +10,20 @@ from tapeout.ir.nodes import GraphNode, NodeCall, TensorGather, TensorIndex
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link, OutputRef, data_of
 from tapeout.prep._ir_walk import (
     NodeCallPortMaps,
-    active_methods,
     iter_node_links,
     node_call_port_maps,
 )
 from tapeout.prep.access_table import AccessTable, CallId, CallKind, MethodAccess
-from tapeout.prep.dce import CompactedGraph
 from tapeout.prep.errors import GraphValidationError
 from tapeout.prep.registry import MethodSpec
+from tapeout.prep.validator import ValidatedGraph
 
 
 @dataclass(frozen=True, slots=True)
 class PreparedGraph:
     """Fully prepared graph with dense AccessTable, runtime call DAG, and event metadata."""
 
-    compacted: CompactedGraph
+    validated: ValidatedGraph
     access_table: AccessTable
     call_deps: Mapping[CallId, tuple[CallId, ...]]
     event_producers: Mapping[OutputRef, CallId]
@@ -121,7 +120,7 @@ class _TransparentResolver:
     - Flattening happens lazily once per consuming method via an iterative visited-id DFS.
     """
 
-    def __init__(self, nodes: tuple[GraphNode, ...]) -> None:
+    def __init__(self, nodes: Mapping[int, GraphNode]) -> None:
         self._nodes = nodes
         self._memo: dict[int, _ResolvedLinks] = {}
         self.resolve_visits: int = 0
@@ -334,7 +333,7 @@ def _wired_event_trigger(
 
 
 def _emit_node_calls(
-    compacted: CompactedGraph,
+    validated: ValidatedGraph,
     resolver: _TransparentResolver,
     ext_decl_order: Mapping[str, int],
 ) -> _EmittedCallsState:
@@ -354,12 +353,12 @@ def _emit_node_calls(
         "cleanup": CallKind.CLEANUP,
     }
 
-    for nid, node in enumerate(compacted.snapshot.nodes):
+    for nid, node in validated.snapshot.nodes.items():
         if not isinstance(node, NodeCall):
             continue
-        node_def = compacted.registry.nodes[node.definition]
+        node_def = validated.registry.nodes[node.definition]
         port_maps = node_call_port_maps(node)
-        emitted = sorted(active_methods(node_def, node), key=lambda m: kind_order[m.kind])
+        emitted = sorted(node_def.methods, key=lambda m: kind_order[m.kind])
 
         for method in emitted:
             # 1. Resolve upstream reads/triggers, writes, and event trigger endpoint.
@@ -462,7 +461,7 @@ def _consumed_external_and_event_markers(
 
 
 def _synthesize_trigger_handlers(
-    compacted: CompactedGraph,
+    validated: ValidatedGraph,
     state: _EmittedCallsState,
     event_producers: Mapping[OutputRef, CallId],
 ) -> tuple[dict[ExternalRef, CallId], dict[OutputRef, CallId], dict[CallId, tuple[CallId, ...]]]:
@@ -480,7 +479,7 @@ def _synthesize_trigger_handlers(
         needed_internal_events.update(evs)
 
     external_handler_calls: dict[ExternalRef, CallId] = {}
-    for ext in compacted.snapshot.externals:
+    for ext in validated.snapshot.externals:
         if ext.name not in needed_externals:
             continue
         ext_ref = ExternalRef(ext.name)
@@ -613,7 +612,7 @@ def _build_call_deps(
 
 
 def _collect_external_events(
-    compacted: CompactedGraph,
+    validated: ValidatedGraph,
     access_table: AccessTable,
     external_handler_calls: Mapping[ExternalRef, CallId],
 ) -> tuple[frozenset[ExternalRef], dict[str, tuple[ExternalRef, ...]]]:
@@ -622,16 +621,16 @@ def _collect_external_events(
     for call in access_table:
         if isinstance(call.trigger_event, ExternalRef):
             external_events.add(call.trigger_event)
-    for node in compacted.snapshot.nodes:
+    for node in validated.snapshot.nodes.values():
         for link in iter_node_links(node):
             if isinstance(link, EventRef) and isinstance(link.trigger, ExternalRef):
                 external_events.add(link.trigger)
-    for out_decl in compacted.snapshot.outputs:
+    for out_decl in validated.snapshot.outputs:
         if isinstance(out_decl.ref, EventRef) and isinstance(out_decl.ref.trigger, ExternalRef):
             external_events.add(out_decl.ref.trigger)
 
     trigger_group_seeds: dict[str, tuple[ExternalRef, ...]] = {}
-    for group_name, ext_names in compacted.snapshot.trigger_groups:
+    for group_name, ext_names in validated.snapshot.trigger_groups:
         seeds = tuple(ExternalRef(ext_name) for ext_name in ext_names)
         trigger_group_seeds[group_name] = seeds
         external_events.update(seeds)
@@ -639,15 +638,15 @@ def _collect_external_events(
     return frozenset(external_events), trigger_group_seeds
 
 
-def build_access_table_and_call_graph(compacted: CompactedGraph) -> PreparedGraph:
-    """Lower a ``CompactedGraph`` into a per-method ``AccessTable`` and runtime call DAG."""
-    resolver = _TransparentResolver(compacted.snapshot.nodes)
-    ext_decl_order = {ext.name: idx for idx, ext in enumerate(compacted.snapshot.externals)}
+def build_access_table_and_call_graph(validated: ValidatedGraph) -> PreparedGraph:
+    """Lower a ``ValidatedGraph`` into a per-method ``AccessTable`` and runtime call DAG."""
+    resolver = _TransparentResolver(validated.snapshot.nodes)
+    ext_decl_order = {ext.name: idx for idx, ext in enumerate(validated.snapshot.externals)}
 
-    state = _emit_node_calls(compacted, resolver, ext_decl_order)
+    state = _emit_node_calls(validated, resolver, ext_decl_order)
     event_producers, join_deps = _synthesize_event_joins(state)
     external_handler_calls, event_handler_calls, syn_ev_deps = _synthesize_trigger_handlers(
-        compacted, state, event_producers
+        validated, state, event_producers
     )
     access_table = AccessTable(tuple(state.calls))
     call_deps = _build_call_deps(
@@ -661,11 +660,11 @@ def build_access_table_and_call_graph(compacted: CompactedGraph) -> PreparedGrap
         ext_decl_order,
     )
     external_events, trigger_group_seeds = _collect_external_events(
-        compacted, access_table, external_handler_calls
+        validated, access_table, external_handler_calls
     )
 
     return PreparedGraph(
-        compacted=compacted,
+        validated=validated,
         access_table=access_table,
         call_deps=call_deps,
         event_producers=event_producers,

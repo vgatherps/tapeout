@@ -9,7 +9,7 @@ from tapeout.prep.access_table import (
     MethodAccess,
 )
 from tapeout.prep.call_graph import PreparedGraph, build_access_table_and_call_graph
-from tapeout.prep.dce import CompactedGraph, eliminate_dead_nodes
+from tapeout.prep.dce import eliminate_dead_nodes
 from tapeout.prep.errors import (
     GraphLoadError,
     GraphPrepError,
@@ -64,7 +64,6 @@ __all__ = [
     "AccessTable",
     "CallId",
     "CallKind",
-    "CompactedGraph",
     "DecodedParamStruct",
     "FieldResolution",
     "GraphLoadError",

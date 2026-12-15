@@ -1,4 +1,4 @@
-"""Pre-DCE concrete graph validator and chained FieldAccess resolver."""
+"""Concrete graph validator and chained FieldAccess resolver."""
 
 from __future__ import annotations
 
@@ -23,15 +23,12 @@ from tapeout.ir.nodes import (
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link, OutputRef, data_of
 from tapeout.prep._ir_walk import (
     NodeCallPortMaps,
-    active_methods,
     iter_link_endpoints,
     iter_node_links,
     node_call_port_maps,
-    readable_output_methods,
-    runtime_event_methods,
 )
 from tapeout.prep.errors import GraphValidationError
-from tapeout.prep.registry import MethodSpec, NodeDef, NodeRegistry, PortSpec
+from tapeout.prep.registry import NodeDef, NodeRegistry, PortSpec
 from tapeout.prep.snapshot import GraphSnapshot
 
 PTRDIFF_MAX = (1 << 63) - 1
@@ -89,7 +86,7 @@ class ValueTypeInfo:
 
 @dataclass(frozen=True, slots=True)
 class ValidatedGraph:
-    """Result of full pre-DCE validation over a ``GraphSnapshot`` and ``NodeRegistry``."""
+    """Result of full validation over a ``GraphSnapshot`` and ``NodeRegistry``."""
 
     snapshot: GraphSnapshot
     registry: NodeRegistry
@@ -145,7 +142,7 @@ def _compute_known_min_byte_sizes(registry: NodeRegistry) -> dict[str, int | Non
 
 
 class _GraphValidator:
-    """Flat stateful validator executing pre-DCE structural, typing, and wiring checks."""
+    """Flat stateful validator executing structural, typing, and wiring checks."""
 
     def __init__(self, snapshot: GraphSnapshot, registry: NodeRegistry) -> None:
         self.snapshot = snapshot
@@ -517,20 +514,24 @@ class _GraphValidator:
                 )
 
     def _validate_metadata_and_trigger_groups(self) -> None:
-        num_nodes = len(self.snapshot.nodes)
-        if len(self.snapshot.tags) != num_nodes:
+        node_ids = self.snapshot.nodes.keys()
+        if self.snapshot.tags.keys() != node_ids:
             raise GraphValidationError(
-                f"snapshot tags length ({len(self.snapshot.tags)}) does not match "
-                f"node count ({num_nodes})"
+                f"snapshot tags keys ({len(self.snapshot.tags)}) do not match "
+                f"node IDs ({len(node_ids)})"
             )
-        if len(self.snapshot.unique_names) != num_nodes:
+        if overlap := self.snapshot.dead_params & node_ids:
             raise GraphValidationError(
-                f"snapshot unique_names length ({len(self.snapshot.unique_names)}) does not match "
-                f"node count ({num_nodes})"
+                f"snapshot dead_params overlaps live nodes: {sorted(overlap)}"
+            )
+        allowed_named = node_ids | self.snapshot.dead_params
+        if extra_named := self.snapshot.unique_names.keys() - allowed_named:
+            raise GraphValidationError(
+                f"snapshot unique_names references unknown node IDs: {sorted(extra_named)}"
             )
 
         seen_unique_names: dict[str, int] = {}
-        for node_id, names in enumerate(self.snapshot.unique_names):
+        for node_id, names in self.snapshot.unique_names.items():
             for uname in names:
                 if not uname:
                     raise GraphValidationError("unique_name must be non-empty", node_id=node_id)
@@ -573,15 +574,15 @@ class _GraphValidator:
                     )
 
     def _validate_refs_and_toposort(self) -> list[int]:
-        num_nodes = len(self.snapshot.nodes)
+        nodes = self.snapshot.nodes
         externals = self.snapshot.externals_by_name
 
         def check_ep(ep: Endpoint, *, node_id: int | None) -> None:
             if isinstance(ep, OutputRef):
-                if isinstance(ep.node_id, bool) or not (0 <= ep.node_id < num_nodes):
+                if isinstance(ep.node_id, bool) or ep.node_id not in nodes:
                     raise GraphValidationError(
                         f"OutputRef references unknown node_id {ep.node_id} "
-                        f"(graph has {num_nodes} nodes)",
+                        f"(graph has {len(nodes)} nodes)",
                         node_id=node_id,
                     )
                 if not ep.port:
@@ -592,8 +593,8 @@ class _GraphValidator:
                     node_id=node_id,
                 )
 
-        deps_per_node: list[list[int]] = [[] for _ in range(num_nodes)]
-        for nid, node in enumerate(self.snapshot.nodes):
+        deps_per_node: dict[int, list[int]] = {}
+        for nid, node in nodes.items():
             deps: list[int] = []
             seen: set[int] = set()
             for link in iter_node_links(node):
@@ -609,9 +610,9 @@ class _GraphValidator:
                 check_ep(ep, node_id=None)
 
         # Iterative 3-color DFS (0=unvisited, 1=visiting, 2=done).
-        color = [0] * num_nodes
+        color: dict[int, int] = {nid: 0 for nid in nodes}
         topo_order: list[int] = []
-        for start in range(num_nodes):
+        for start in nodes:
             if color[start] != 0:
                 continue
             color[start] = 1
@@ -647,9 +648,8 @@ class _GraphValidator:
         node: NodeCall,
         expected_reads: Mapping[str, PortSpec],
         ports: NodeCallPortMaps,
-        emitted: tuple[MethodSpec, ...],
     ) -> None:
-        """Verify wired port kinds match declarations and all active read ports are supplied."""
+        """Verify wired port kinds match declarations and every declared read port is supplied."""
         all_wired: set[str] = set()
         for bucket_name, expected_kind, bucket_map in ports.bucket_specs():
             for pname in bucket_map:
@@ -669,15 +669,14 @@ class _GraphValidator:
                     )
                 all_wired.add(pname)
 
-        for method in emitted:
-            for pspec in method.ports:
-                if pspec.access == "read" and not pspec.is_param and pspec.name not in all_wired:
-                    raise GraphValidationError(
-                        f"missing required read port {pspec.name!r} (kind={pspec.kind!r}) on "
-                        f"{node.definition!r}",
-                        node_id=nid,
-                        port=pspec.name,
-                    )
+        for pname, pspec in expected_reads.items():
+            if pname not in all_wired:
+                raise GraphValidationError(
+                    f"missing required read port {pname!r} (kind={pspec.kind!r}) on "
+                    f"{node.definition!r}",
+                    node_id=nid,
+                    port=pname,
+                )
 
     def _check_node_call_input_links(
         self,
@@ -777,36 +776,36 @@ class _GraphValidator:
         nid: int,
         node: NodeCall,
         node_def: NodeDef,
-        emitted: tuple[MethodSpec, ...],
     ) -> None:
         """Validate concrete write shapes and record readable outputs and runtime event ports."""
-        # Validate concrete storage shapes for writes of EVERY emitted method (including
-        # cleanup writes and ports shared with unwired handlers), while keeping readable
-        # outputs and runtime event triggers strictly scoped to their phase rules.
-        emitted_write_shapes: dict[str, tuple[int, ...] | None] = {}
-        for method in emitted:
+        write_shapes: dict[str, tuple[int, ...] | None] = {}
+        for method in node_def.methods:
             for pspec in method.ports:
-                if pspec.access != "write" or pspec.name in emitted_write_shapes:
+                if pspec.access != "write" or pspec.name in write_shapes:
                     continue
                 if pspec.is_tensor:
-                    emitted_write_shapes[pspec.name] = self._validate_tensor_port_decl(
+                    write_shapes[pspec.name] = self._validate_tensor_port_decl(
                         pspec,
                         context=f"write port {pspec.name!r} on {node.definition!r}",
                         node_id=nid,
                         port=pspec.name,
                     )
                 else:
-                    emitted_write_shapes[pspec.name] = None
+                    write_shapes[pspec.name] = None
 
-        for method in readable_output_methods(node_def, node):
+        for method in node_def.methods:
+            if method.kind == "cleanup":
+                continue
             for pspec in method.ports:
                 if pspec.access == "write":
                     self.node_output_types[(nid, pspec.name)] = ValueTypeInfo(
                         type_name=pspec.type,
-                        shape=emitted_write_shapes[pspec.name],
+                        shape=write_shapes[pspec.name],
                     )
 
-        for method in runtime_event_methods(node_def, node):
+        for method in node_def.methods:
+            if method.kind not in ("compute", "event"):
+                continue
             for pspec in method.ports:
                 if pspec.access == "write" and pspec.is_event:
                     self.node_event_outputs.add((nid, pspec.name))
@@ -833,19 +832,18 @@ class _GraphValidator:
                 f"node {node.definition!r} requires params", node_id=nid
             )
 
-        # 2. Validate port bucket wiring, required active reads, and input link types/shapes.
+        # 2. Validate port bucket wiring, all required reads, and input link types/shapes.
         expected_reads = {
             pname: pspec
             for pname, pspec in node_def.all_read_ports().items()
             if not pspec.is_param
         }
         ports = node_call_port_maps(node, node_id=nid)
-        emitted = active_methods(node_def, node)
-        self._check_node_call_buckets(nid, node, expected_reads, ports, emitted)
+        self._check_node_call_buckets(nid, node, expected_reads, ports)
         self._check_node_call_input_links(nid, node, expected_reads, ports)
 
-        # 3. Validate emitted write shapes and register outputs for downstream consumers.
-        self._register_node_call_outputs(nid, node, node_def, emitted)
+        # 3. Validate write shapes and register outputs for downstream consumers.
+        self._register_node_call_outputs(nid, node, node_def)
 
     def _validate_field_access(self, nid: int, node: FieldAccess) -> None:
         src_info = self._resolve_link(node.source, node_id=nid, port=None)

@@ -67,14 +67,15 @@ class DecodedParamStruct:
 
 @dataclass(frozen=True, slots=True)
 class GraphSnapshot:
-    """Immutable snapshot of a Tapeout Graph IR (from a live Graph or graph.json v2)."""
+    """Immutable snapshot of a Tapeout Graph IR (pre- or post-DCE, invariant node IDs)."""
 
     externals: tuple[ExternalDecl, ...]
-    nodes: tuple[GraphNode, ...]
-    tags: tuple[frozenset[str], ...]
-    unique_names: tuple[tuple[str, ...], ...]
+    nodes: Mapping[int, GraphNode]
+    tags: Mapping[int, frozenset[str]]
+    unique_names: Mapping[int, tuple[str, ...]]
     outputs: tuple[OutputDecl, ...]
     trigger_groups: tuple[tuple[str, tuple[str, ...]], ...]
+    dead_params: frozenset[int] = frozenset()
     externals_by_name: Mapping[str, ExternalDecl] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -83,6 +84,14 @@ class GraphSnapshot:
             if ext.name in by_name:
                 raise GraphLoadError(f"duplicate external {ext.name!r}")
             by_name[ext.name] = ext
+        for nid in self.nodes:
+            if isinstance(nid, bool) or not isinstance(nid, int) or nid < 0:
+                raise GraphLoadError(f"node IDs must be non-negative ints, got {nid!r}")
+        object.__setattr__(
+            self, "nodes", MappingProxyType({nid: self.nodes[nid] for nid in sorted(self.nodes)})
+        )
+        object.__setattr__(self, "tags", MappingProxyType(dict(self.tags)))
+        object.__setattr__(self, "unique_names", MappingProxyType(dict(self.unique_names)))
         object.__setattr__(self, "externals_by_name", MappingProxyType(by_name))
 
 
@@ -107,24 +116,23 @@ def snapshot_from_graph(graph: Graph) -> GraphSnapshot:
     preserved untouched; only non-finite ``nttp_args`` are rejected here.
     """
     externals = tuple(graph.externals.values())
-    nodes = tuple(graph.nodes)
-    for idx, node in enumerate(nodes):
+    nodes: dict[int, GraphNode] = {}
+    tags: dict[int, frozenset[str]] = {}
+    unique_names: dict[int, tuple[str, ...]] = {}
+    for node_id, node in graph.nodes.items():
         if isinstance(node, NodeCall):
             for key, val in node.nttp_args:
-                _validate_nttp_value(val, context=f"nodes[{idx}].nttp_args[{key!r}]")
-
-    tags: list[frozenset[str]] = []
-    unique_names: list[tuple[str, ...]] = []
-    for node_id in range(len(nodes)):
+                _validate_nttp_value(val, context=f"nodes[{node_id}].nttp_args[{key!r}]")
+        nodes[node_id] = node
         state = graph.node_state(node_id)
-        tags.append(state.tag_set.all_tags())
-        unique_names.append(tuple(sorted(state.unique_names)))
+        tags[node_id] = state.tag_set.all_tags()
+        unique_names[node_id] = tuple(sorted(state.unique_names))
 
     return GraphSnapshot(
         externals=externals,
         nodes=nodes,
-        tags=tuple(tags),
-        unique_names=tuple(unique_names),
+        tags=tags,
+        unique_names=unique_names,
         outputs=tuple(graph.outputs.values()),
         trigger_groups=tuple((name, tuple(exts)) for name, exts in graph.trigger_groups.items()),
     )
@@ -477,13 +485,13 @@ def load_graph_dict(data: Mapping[str, Any]) -> GraphSnapshot:
     # 2. Convert validated wire models into immutable IR nodes, outputs, and trigger groups.
     try:
         externals = tuple(ext.to_ir() for ext in wire.externals)
-        nodes: list[GraphNode] = []
-        tags: list[frozenset[str]] = []
-        unique_names: list[tuple[str, ...]] = []
+        nodes: dict[int, GraphNode] = {}
+        tags: dict[int, frozenset[str]] = {}
+        unique_names: dict[int, tuple[str, ...]] = {}
         for idx, raw_node in enumerate(wire.nodes):
-            nodes.append(raw_node.to_ir(f"nodes[{idx}]"))
-            tags.append(frozenset(raw_node.tags))
-            unique_names.append(tuple(sorted(raw_node.unique_names)))
+            nodes[idx] = raw_node.to_ir(f"nodes[{idx}]")
+            tags[idx] = frozenset(raw_node.tags)
+            unique_names[idx] = tuple(sorted(raw_node.unique_names))
 
         outputs: list[OutputDecl] = []
         seen_outputs: set[str] = set()
@@ -507,9 +515,9 @@ def load_graph_dict(data: Mapping[str, Any]) -> GraphSnapshot:
 
     return GraphSnapshot(
         externals=externals,
-        nodes=tuple(nodes),
-        tags=tuple(tags),
-        unique_names=tuple(unique_names),
+        nodes=nodes,
+        tags=tags,
+        unique_names=unique_names,
         outputs=tuple(outputs),
         trigger_groups=tuple(trigger_groups),
     )

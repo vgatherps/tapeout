@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, overload
 
 from tapeout.ir.nodes import (
@@ -87,8 +88,9 @@ class Graph:
 
     def __init__(self) -> None:
         self._externals: dict[str, ExternalDecl] = {}
-        self._nodes: list[GraphNode] = []
-        self._node_states: list[MutableNodeState] = []
+        self._nodes: dict[int, GraphNode] = {}
+        self._node_states: dict[int, MutableNodeState] = {}
+        self._next_node_id: int = 0
         self._dedup: dict[GraphNode, int] = {}
         self._unique_names: dict[str, int] = {}
         self._unique_name_handles: dict[str, Any] = {}
@@ -123,8 +125,8 @@ class Graph:
         return dict(self._externals)
 
     @property
-    def nodes(self) -> tuple[GraphNode, ...]:
-        return tuple(self._nodes)
+    def nodes(self) -> Mapping[int, GraphNode]:
+        return MappingProxyType(self._nodes)
 
     @property
     def node_count(self) -> int:
@@ -140,7 +142,7 @@ class Graph:
 
     def snapshot_node_ids(self) -> frozenset[int]:
         """Return the current set of registered node IDs (for delta-capture)."""
-        return frozenset(range(len(self._nodes)))
+        return frozenset(self._nodes)
 
     # ------------------------------------------------------------------
     # Hierarchical namespaces, tags & unique names
@@ -176,8 +178,8 @@ class Graph:
         self._check_ambient()
         if not name:
             raise ValueError("unique_name must be non-empty")
-        if not (0 <= node_id < len(self._nodes)):
-            raise IndexError(f"node_id {node_id} out of range (0..{len(self._nodes)})")
+        if node_id not in self._nodes:
+            raise KeyError(f"unknown node_id {node_id}")
         existing = self._unique_names.get(name)
         if existing is not None and existing != node_id:
             raise ValueError(
@@ -214,7 +216,7 @@ class Graph:
 
     def _validate_endpoint(self, ref: OutputRef | ExternalRef) -> None:
         if isinstance(ref, OutputRef):
-            if not (0 <= ref.node_id < len(self._nodes)):
+            if ref.node_id not in self._nodes:
                 raise ValueError(
                     f"OutputRef references unknown node_id {ref.node_id} "
                     f"(graph has {len(self._nodes)} nodes)"
@@ -237,9 +239,10 @@ class Graph:
         existing = self._dedup.get(node)
         if existing is not None:
             return existing
-        node_id = len(self._nodes)
-        self._nodes.append(node)
-        self._node_states.append(MutableNodeState())
+        node_id = self._next_node_id
+        self._next_node_id += 1
+        self._nodes[node_id] = node
+        self._node_states[node_id] = MutableNodeState()
         self._dedup[node] = node_id
         return node_id
 

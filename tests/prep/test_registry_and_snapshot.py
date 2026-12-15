@@ -220,13 +220,17 @@ def test_wire_round_trip_all_ir_node_kinds() -> None:
     live = snapshot_from_graph(g)
     wire = load_graph_json(g.to_json())
 
-    assert live.nodes[:-1] == wire.nodes[:-1]
-    assert isinstance(live.nodes[-1], NodeCall) and isinstance(wire.nodes[-1], NodeCall)
-    assert live.nodes[-1].params == float("inf")
+    assert {k: v for k, v in live.nodes.items() if k != call_id} == {
+        k: v for k, v in wire.nodes.items() if k != call_id
+    }
+    live_call = live.nodes[call_id]
+    wire_call = wire.nodes[call_id]
+    assert isinstance(live_call, NodeCall) and isinstance(wire_call, NodeCall)
+    assert live_call.params == float("inf")
     # Quoted wire token "Infinity" preserved distinctly on wire until schema validation
-    assert wire.nodes[-1].params == "Infinity"
+    assert wire_call.params == "Infinity"
     # Legitimate string "Infinity" in nttp_args round-trips cleanly
-    assert wire.nodes[-1].nttp_args == (("Mode", "Infinity"), ("Width", 4))
+    assert wire_call.nttp_args == (("Mode", "Infinity"), ("Width", 4))
 
 
 def test_omitted_params_vs_explicit_null_and_strict_wire_errors() -> None:
