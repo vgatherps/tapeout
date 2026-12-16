@@ -13,6 +13,7 @@ from tapeout.ir.nodes import (
     EventTensorSpec,
     FieldAccess,
     NodeCall,
+    StructuralConstant,
     TensorGather,
     TensorIndex,
     TensorReshape,
@@ -161,6 +162,13 @@ class _GraphValidator:
             node = self.snapshot.nodes[nid]
             if isinstance(node, NodeCall):
                 self._validate_node_call(nid, node)
+            elif isinstance(node, StructuralConstant):
+                registered = self.registry.types.get(node.type)
+                if registered is None or registered.cpp_type != node.cpp_type:
+                    raise GraphValidationError(
+                        f"invalid structural constant type {node.type!r}", node_id=nid
+                    )
+                self.node_output_types[(nid, "output")] = ValueTypeInfo(node.type, None)
             elif isinstance(node, FieldAccess):
                 self._validate_field_access(nid, node)
             elif isinstance(node, TensorIndex):

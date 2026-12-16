@@ -6,7 +6,7 @@ from collections.abc import Iterable, Mapping
 from typing import Protocol, runtime_checkable
 
 from tapeout.gather.plan import GatherAllocationPlan, GatherBuffer, plan_gather
-from tapeout.ir.nodes import FieldAccess, GraphNode, TensorGather, TensorIndex
+from tapeout.ir.nodes import FieldAccess, GraphNode, StructuralConstant, TensorGather, TensorIndex
 from tapeout.ir.refs import Endpoint, Link, OutputRef, data_of
 
 
@@ -30,8 +30,8 @@ def extract_gather_inputs(
     invariant before and after DCE, every ``OutputRef`` and ``buffer_id`` stays in one
     ID space.
 
-    View outputs (``FieldAccess`` port ``"field"`` and ``TensorIndex`` port
-    ``"element"``) are automatically marked immovable, and every pin in
+    Structural constants and view outputs (``FieldAccess`` port ``"field"`` and
+    ``TensorIndex`` port ``"element"``) are immovable. Every pin in
     ``extra_immovable`` is canonicalized via ``data_of`` so ``EventRef`` pins restrict
     the data endpoint, not the trigger.
     """
@@ -49,6 +49,8 @@ def extract_gather_inputs(
                     element_type=node.element_type,
                 )
             )
+        elif isinstance(node, StructuralConstant):
+            immovable.add(OutputRef(node_id, "output"))
         elif isinstance(node, FieldAccess):
             immovable.add(OutputRef(node_id, "field"))
         elif isinstance(node, TensorIndex):

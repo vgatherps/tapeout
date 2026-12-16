@@ -10,9 +10,9 @@ from tapeout.emit.bindings import (
     Instance,
     Method,
     Ref,
-    StructuralConstant,
 )
 from tapeout.emit.board import emit_board
+from tapeout.ir.nodes import StructuralConstant
 
 __all__ = [
     "BoardSpec",

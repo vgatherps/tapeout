@@ -14,6 +14,7 @@ from tapeout.ir.nodes import (
     FieldAccess,
     GraphNode,
     NodeCall,
+    StructuralConstant,
     TensorGather,
     TensorIndex,
     TensorReshape,
@@ -92,8 +93,8 @@ def immovable_for_emit(
     """Return endpoints that cannot be nested ``in_place`` inside a gather buffer for ``emit``.
 
     ``tapeout.emit`` only allows registered non-event method outputs in ``BoardSpec.in_place``.
-    Externals, event write ports, and caller-supplied pins (such as structural constants) are
-    marked immovable here; ``FieldAccess`` and ``TensorIndex`` views are marked automatically by
+    Externals, event write ports, and caller-supplied pins are marked immovable here.
+    Structural constants and scalar views are marked automatically by
     ``tapeout.gather.extract_gather_inputs``.
     """
     snapshot = validated.snapshot
@@ -110,11 +111,11 @@ def immovable_for_emit(
     return frozenset(immovable)
 
 
-def _trace_upstream_node_calls(
+def _trace_upstream_instances(
     nodes: Mapping[int, GraphNode],
     start_links: Iterable[Link],
 ) -> set[int]:
-    """Find all live ``NodeCall`` IDs reachable backward through transparent view/gather nodes."""
+    """Find construction dependencies through transparent views and gathers."""
     upstream: set[int] = set()
     visited_transparent: set[int] = set()
     stack: list[Link] = list(start_links)
@@ -124,7 +125,7 @@ def _trace_upstream_node_calls(
             if not isinstance(ep, OutputRef):
                 continue
             target = nodes[ep.node_id]
-            if isinstance(target, NodeCall):
+            if isinstance(target, (NodeCall, StructuralConstant)):
                 upstream.add(ep.node_id)
             elif ep.node_id not in visited_transparent:
                 visited_transparent.add(ep.node_id)
@@ -133,16 +134,18 @@ def _trace_upstream_node_calls(
 
 
 def _compute_instance_order(validated: ValidatedGraph) -> tuple[int, ...]:
-    """Topologically order live ``NodeCall`` IDs for construction (ascending ID tie-break)."""
+    """Construct live instances in dependency order, breaking ties by ascending ID."""
     nodes = validated.snapshot.nodes
-    live_calls = [nid for nid, node in nodes.items() if isinstance(node, NodeCall)]
-    in_degree: dict[int, int] = {nid: 0 for nid in live_calls}
-    dependents: dict[int, list[int]] = {nid: [] for nid in live_calls}
+    in_degree = {
+        nid: 0 for nid, node in nodes.items() if isinstance(node, (NodeCall, StructuralConstant))
+    }
+    dependents: dict[int, list[int]] = {nid: [] for nid in in_degree}
 
-    for nid in live_calls:
+    for nid in in_degree:
         node = nodes[nid]
-        assert isinstance(node, NodeCall)
-        deps = _trace_upstream_node_calls(nodes, iter_node_links(node))
+        if isinstance(node, StructuralConstant):
+            continue
+        deps = _trace_upstream_instances(nodes, iter_node_links(node))
         deps.discard(nid)
         in_degree[nid] = len(deps)
         for dep in deps:
@@ -159,8 +162,8 @@ def _compute_instance_order(validated: ValidatedGraph) -> tuple[int, ...]:
             if in_degree[dep] == 0:
                 heapq.heappush(ready, dep)
 
-    if len(order) != len(live_calls):
-        raise ValueError("cycle detected while computing construction order for NodeCalls")
+    if len(order) != len(in_degree):
+        raise ValueError("cycle detected while computing construction order")
     return tuple(order)
 
 
@@ -240,6 +243,8 @@ def _collect_consumed_gather_buffers(
 
 def _is_init_written(validated: ValidatedGraph, ref: OutputRef) -> bool:
     node = validated.snapshot.nodes[ref.node_id]
+    if isinstance(node, StructuralConstant):
+        return True
     if not isinstance(node, NodeCall):
         return False
     node_def = validated.registry.nodes[node.definition]

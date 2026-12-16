@@ -1,15 +1,13 @@
 """Bind validated schedules to registry methods, typed locations and explicit copies."""
 
-import math
-import struct
 import sys
 from collections.abc import Mapping
 from dataclasses import KW_ONLY, dataclass, field
 from itertools import chain
 from types import MappingProxyType
-from typing import Literal
 
 from tapeout.emit.storage import Access
+from tapeout.ir.nodes import StructuralConstant
 from tapeout.ir.refs import Endpoint, ExternalRef, OutputRef
 from tapeout.registry import MethodSpec, NodeSpec, RegistrySpec, TypeSpec
 from tapeout.sort import EventHandler, EventId, ExecutionFrame, ExecutionPlan, NodeId, NodeItem
@@ -42,12 +40,6 @@ class Buffer:
 class Instance:
     definition: str
     reads: Mapping[str, Ref]
-
-
-@dataclass(frozen=True)
-class StructuralConstant:
-    type: Literal["F32", "F64"]
-    value: float
 
 
 @dataclass(frozen=True)
@@ -294,16 +286,8 @@ def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, 
 
 def _check_constant(i: int, constant: StructuralConstant, types: Mapping[str, TypeSpec]) -> None:
     registered = types.get(constant.type)
-    expected = {"F32": "float", "F64": "double"}.get(constant.type)
-    if registered is None or registered.cpp_type != expected:
+    if registered is None or registered.cpp_type != constant.cpp_type:
         raise ValueError(f"invalid structural constant type {constant.type!r} at instance {i}")
-    if not isinstance(constant.value, float) or not math.isfinite(constant.value):
-        raise ValueError(f"structural constant at instance {i} must be a finite float")
-    if constant.type == "F32":
-        try:
-            struct.pack(">f", constant.value)
-        except OverflowError as exc:
-            raise ValueError(f"structural constant at instance {i} overflows F32") from exc
 
 
 def _bind_calls(

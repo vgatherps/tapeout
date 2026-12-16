@@ -305,8 +305,6 @@ from {pkg_import} import (
     BoolNot,
     BoolToEvent,
     ClampF64,
-    Constant,
-    ConstantInit,
     EventLogger,
     FancyBool,
     Neg,
@@ -327,7 +325,7 @@ from tapeout import Event, Graph, order
 def _as_f64(val: F64 | float | int, graph: Graph) -> F64:
     if isinstance(val, F64):
         return val
-    return Constant(ConstantInit(value=float(val)), graph=graph)
+    return graph.add_constant(val, F64)
 
 
 def add_f64(lhs: F64, rhs: F64 | float | int) -> F64:
@@ -584,7 +582,9 @@ def build() -> Graph:
 
         other = g.add_external("other", magic_pkg.F64)
         assert (px + other).ref == (other + px).ref
+        one = g.add_constant(1, magic_pkg.F64)
         early, late = -px, -other
+        assert (late + 1).ref == (one + late).ref
         total = late + early
         assert total.ref == (early + late).ref
         add = g.nodes[total.ref.node_id]

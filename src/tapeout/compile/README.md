@@ -33,6 +33,8 @@ C++20 source bundle + linker export files
   or `GraphSnapshot` (pre- or post-DCE) into the RFC-8259 JSON array expected by
   `<tapeout/board.h>` `create()`.
 
+`graph.add_constant(value, F64)` fixes a scalar at compile time. A board can expose it directly or copy it into a gather before a consumer initializes. Neither use needs a runtime assignment. See the [gather test](../../../tests/compile/test_compile_board.py).
+
 ## Testing Note
 
 The inline `compile_cpp` smoke tests in `tests/compile/test_compile_board.py` are a temporary

@@ -75,6 +75,7 @@ All outputs of `GatherAllocationPlan` are emitted in deterministic order:
 
 Some scalars cannot be relocated into a gather buffer's backing array:
 
+- A `StructuralConstant` lives in read-only storage. Each gather slot gets a copy.
 - **View outputs**: `FieldAccess` (port `"field"`) and `TensorIndex` (port
   `"element"`) borrow sub-objects of an existing struct or tensor, so the graph
   adapter marks them immovable automatically.

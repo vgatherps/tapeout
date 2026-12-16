@@ -21,6 +21,7 @@ from tapeout.ir.graph import Graph
 from tapeout.ir.nodes import (
     FieldAccess,
     NodeCall,
+    StructuralConstant,
     TensorGather,
     TensorIndex,
 )
@@ -71,14 +72,16 @@ def _resolve_ref(validated: ValidatedGraph, link: Link) -> Ref:
     if isinstance(node, TensorGather):
         return Ref(BufferRef(ep.node_id))
 
-    if isinstance(node, NodeCall):
+    if isinstance(node, (NodeCall, StructuralConstant)):
         return Ref(ep)
 
     raise ValueError(f"unsupported native view node {ep.node_id}: {type(node).__name__}")
 
 
-def _build_instance(validated: ValidatedGraph, nid: int) -> Instance:
+def _build_instance(validated: ValidatedGraph, nid: int) -> Instance | StructuralConstant:
     node = validated.snapshot.nodes[nid]
+    if isinstance(node, StructuralConstant):
+        return node
     assert isinstance(node, NodeCall)
     if (
         node.tensor_inputs
@@ -135,9 +138,7 @@ def lower_board(
             raise ValueError(f"cannot place non-output endpoint {ep} in_place")
         in_place[ep] = Ref(BufferRef(nesting.buffer_id), nesting.element_index)
 
-    instances: dict[int, Instance] = {
-        nid: _build_instance(validated, nid) for nid in sched.instance_order
-    }
+    instances = {nid: _build_instance(validated, nid) for nid in sched.instance_order}
 
     calls: dict[NodeId, Method | Copy | None] = {}
     for call_nid, binding in sched.call_bindings.items():

@@ -6,7 +6,7 @@ import json
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from tapeout.ir.nodes import (
     ExternalDecl,
@@ -14,6 +14,7 @@ from tapeout.ir.nodes import (
     GraphNode,
     NodeCall,
     OutputDecl,
+    StructuralConstant,
     TensorGather,
     TensorIndex,
     TensorReshape,
@@ -317,6 +318,19 @@ class Graph:
     # ------------------------------------------------------------------
     # Typed external, output & trigger group helpers (open over ANY generated type!)
     # ------------------------------------------------------------------
+
+    def add_constant[E: Scalar[Value]](
+        self, value: float, scalar_type: ScalarFactory[E]
+    ) -> E:
+        """Return a fixed F32 or F64 value, shared by type and target precision."""
+        from tapeout.types.scalar import Scalar, output_scalar
+
+        cls_obj: object = scalar_type
+        if not (isinstance(cls_obj, type) and issubclass(cls_obj, Scalar)):
+            raise TypeError(f"add_constant expects a Scalar subclass, got {scalar_type!r}")
+        name = cast(Literal["F32", "F64"], scalar_type.type_name())
+        node_id = self.add_node(StructuralConstant(name, value))
+        return output_scalar(self, node_id, "output", scalar_type)
 
     def add_external[E: Edge[External]](
         self, name: str, external_type: ExternalFactory[E]
