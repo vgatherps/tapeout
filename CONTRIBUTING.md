@@ -71,8 +71,10 @@ TAPEOUT_TYPE(tapeout_test::Counter, "nodes/basic.hpp");
 TAPEOUT_TYPE(tapeout_test::ConstantInit, "nodes/basic.hpp");
 ```
 
-In [one source file](cpp/tests/nodes/basic.cpp), include `<tapeout/registry.hpp>` and instantiate
-`tapeout::Register<tapeout_test::Counter> counter{};`. Link the node library whole into the dump program.
+In a [registration source file](cpp/tests/nodes/basic.cpp), include `<tapeout/registry.hpp>` and
+instantiate `tapeout::Register<tapeout_test::Counter> counter{};`. Keep out-of-line method definitions
+in a separate `.cpp` so a board can link those methods without pulling in the registry and running
+the registration constructors. Link the whole node library into the dump program.
 See [custom values](cpp/tests/nodes/structs.hpp) and [Registry and Python bindings](src/tapeout/codegen/README.md).
 
 Node and value destructors must not throw, including when a later initializer fails.
