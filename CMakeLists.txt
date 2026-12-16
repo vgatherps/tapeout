@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 project(tapeout LANGUAGES CXX)
+include(cmake/TapeoutBoard.cmake)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -28,7 +29,7 @@ target_compile_features(tapeout_headers INTERFACE cxx_std_20)
 
 option(TAPEOUT_BUILD_TESTS "Build Tapeout's C++ tests" ${PROJECT_IS_TOP_LEVEL})
 
-find_package(nlohmann_json 3.9 CONFIG REQUIRED)
+find_package(nlohmann_json 3.9 CONFIG REQUIRED GLOBAL)
 
 add_library(tapeout_registry STATIC cpp/src/registry.cpp)
 set_target_properties(tapeout_registry PROPERTIES POSITION_INDEPENDENT_CODE ON)

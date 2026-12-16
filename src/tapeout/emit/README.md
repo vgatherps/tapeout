@@ -1,10 +1,32 @@
 # Generate a board
 
-[`emit_board(registry, spec, name="prices")`](board.py) returns a mapping of filenames to C++20 sources and linker export files. Write each board to its own directory. Load the registry with `tapeout.registry.load_registry_schema`. [Binding a board](BINDINGS.md) covers construction order, propagation and runtime groups.
+[`emit_board(registry, spec, name="prices")`](board.py) returns a mapping of filenames to C++20 sources, linker export files and a `board.cmake` manifest. Write each board to its own directory. Load the registry with `tapeout.registry.load_registry_schema`. [Binding a board](BINDINGS.md) covers construction order, propagation and runtime groups.
 
 Register `tapeout::RuntimeConstantF32` or `tapeout::RuntimeConstantF64` from `<tapeout/constant.hpp>` for a `value` parameter and an `output` initialized at creation. `StructuralConstant` fixes the value at generation instead. It has no parameter or mutable storage.
 
 ## Compile and link
+
+Write the bundle before configuring the board target. If the same project [builds the registry](../../../CONTRIBUTING.md#building-a-node-library-in-another-project), configure first with the board targets disabled, build `my_nodes_generate`, emit the board, then reconfigure with the boards enabled. See the [downstream project test](../../../tests/emit/test_cmake.py).
+
+For an existing node target `my_nodes` that publishes its header directories:
+
+```cmake
+add_subdirectory(tapeout)
+tapeout_add_board(prices DIRECTORY generated/prices NODES my_nodes)
+```
+
+`DIRECTORY` is absolute or relative to the caller's source directory. Omit `NODES` if the board needs no node libraries. Use position-independent code for static node libraries linked into a shared board. CMake reads the library type and source list from `board.cmake`. After regenerating a board, rebuild as usual. Old chunk files in the directory are ignored.
+
+For static boards, pass `shared=False` to `emit_board` and give each board a distinct name. For example, write `emit_catalog(["bid", "ask"])` to `catalog.cpp` and compile it once in the host:
+
+```cmake
+tapeout_add_board(bid DIRECTORY generated/bid NODES my_nodes)
+tapeout_add_board(ask DIRECTORY generated/ask NODES my_nodes)
+add_executable(host main.cpp catalog.cpp)
+target_link_libraries(host PRIVATE tapeout_headers bid ask)
+```
+
+### Manual builds
 
 Use the same compiler, target, include roots and `NDEBUG` setting for the whole bundle and any out-of-line methods. Use `-std=c++20 -fPIC -fvisibility=hidden -fvisibility-inlines-hidden -fno-lto`. Add the Tapeout, node and nlohmann/json include roots with `-I`. Generated sibling headers use quoted includes. Compile `create.cpp` at `-O0` and all other sources at `-O2`, including `init.cpp` so its copies of node methods are optimized too. The chunk files can compile in parallel. `chunks_per_tu` defaults to 16; the compiler must support `musttail`.
 
