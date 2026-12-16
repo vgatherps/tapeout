@@ -28,7 +28,7 @@ from tapeout.prep import (
     load_registry,
     prepare_graph,
 )
-from tapeout.sort import ExecutionHints, FifoScheduler, validate_plan
+from tapeout.sort import ExecutionHints, FifoScheduler, restrict_to, validate_plan
 from tests.emit import REGISTRY_PATH
 from tests.prep.builders import (
     import_generated_basic_module,
@@ -305,6 +305,45 @@ def test_aggregate_and_tensor_event_readers_wait_for_their_own_gather_slots() ->
     assert methods["sum"] not in sched.entries["x_only"].plan.all_nodes()
     for name in ("total", "on_tick"):
         assert set(copies.values()) <= set(sched.graph.nodes[methods[name]])
+
+
+def test_indexed_method_reads_keep_only_selected_sources_and_view_triggers() -> None:
+    g = Graph()
+    for name in ("x", "y", "clk"):
+        g.declare_scalar_external(name, "F64")
+        g.declare_trigger_group(f"{name}_only", [name])
+    x, y, clk = ExternalRef("x"), ExternalRef("y"), ExternalRef("clk")
+
+    def pulse(name: str, index: TensorIndex) -> OutputRef:
+        element = OutputRef(g.add_node(index), "element")
+        reader = g.add_node(NodeCall("Pulse", inputs=(("input", element),)))
+        event = OutputRef(reader, "pulse")
+        g.add_output_ref(name, EventRef(event, event), type_name="Unit")
+        return event
+
+    buf = g.add_node(TensorGather((x, EventRef(clk, y)), (2,), "F64"))
+    row = g.add_node(TensorReshape(TensorSpec(OutputRef(buf, "value"), (2,)), (1, 2), "F64"))
+    first = pulse("first", TensorIndex(TensorSpec(OutputRef(row, "value"), (1, 2)), (0, 0), "F64"))
+
+    fixed = g.add_node(StructuralConstant("F64", 1.0))
+    values = g.add_node(TensorGather((OutputRef(fixed, "output"), y), (2,), "F64"))
+    clocked = TensorSpec(EventRef(clk, OutputRef(values, "value")), (2,))
+    view = g.add_node(TensorSlice(clocked, (DimRange(0, 1),), (1,), "F64"))
+    tick = pulse("tick", TensorIndex(TensorSpec(OutputRef(view, "value"), (1,)), (0,), "F64"))
+
+    sched = lower_schedule(prepare_graph(g, load_registry(REGISTRY_PATH)))
+    runtime = sched.entries["all"].plan
+    validate_plan(sched.propagation, sched.graph)
+    validate_plan(runtime, restrict_to(sched.graph, set(runtime.all_nodes())))
+    (init_copy,) = sched.init_copies[sched.instance_order.index(fixed) + 1]
+    assert init_copy in sched.propagation.all_nodes() and init_copy not in runtime.all_nodes()
+    for event, trigger in ((first, x), (tick, clk)):
+        reader = sched.graph.events[sched.event_ids[event]]
+        frame = runtime.find_root_frame(sched.event_ids[trigger])
+        assert frame is not None and reader in frame.nodes()
+        for ref in (x, y, clk):
+            plan = sched.entries[f"{ref.name}_only"].plan
+            assert (reader in plan.all_nodes()) == (ref == trigger)
 
 
 def test_nested_copy_follows_column_major_views_to_initialized_slot() -> None:

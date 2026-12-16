@@ -6,6 +6,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 
 from tapeout.ir.nodes import (
+    DimIndex,
     EventTensorSpec,
     FieldAccess,
     GraphNode,
@@ -17,7 +18,7 @@ from tapeout.ir.nodes import (
     TensorSpec,
     TensorTranspose,
 )
-from tapeout.ir.refs import Endpoint, EventRef, Link
+from tapeout.ir.refs import Endpoint, EventRef, Link, OutputRef, data_of
 from tapeout.prep.errors import GraphValidationError
 from tapeout.prep.registry import PortKind
 
@@ -90,6 +91,47 @@ def node_call_port_maps(node: NodeCall, *, node_id: int | None = None) -> NodeCa
             node.aggregate_tensor_inputs, bucket_name="aggregate_tensor_inputs", node_id=node_id
         ),
     )
+
+
+def column_major_index(indices: tuple[int, ...], shape: tuple[int, ...]) -> int:
+    return indices[0] if len(indices) == 1 else indices[0] + indices[1] * shape[0]
+
+
+def resolve_view_source(
+    nodes: Mapping[int, GraphNode], ep: Endpoint
+) -> tuple[Endpoint, int | None, list[Endpoint]]:
+    """Trace a read to its source, selected gather slot (if any), and view triggers."""
+    triggers: list[Endpoint] = []
+    indices: tuple[int, ...] = ()
+    while isinstance(ep, OutputRef):
+        node = nodes[ep.node_id]
+        if isinstance(node, FieldAccess):
+            link = node.source
+        elif isinstance(node, (TensorIndex, TensorSlice, TensorReshape, TensorTranspose)):
+            link = node.source.ref
+            if isinstance(node, TensorIndex):
+                indices = node.indices
+            elif indices:
+                if isinstance(node, TensorSlice):
+                    selected = iter(indices)
+                    indices = tuple(
+                        d.index if isinstance(d, DimIndex) else d.start + d.step * next(selected)
+                        for d in node.dims
+                    )
+                elif isinstance(node, TensorTranspose):
+                    indices = indices[::-1]
+                else:
+                    flat = column_major_index(indices, node.shape)
+                    shape = node.source.shape
+                    indices = (flat,) if len(shape) == 1 else (flat % shape[0], flat // shape[0])
+        elif isinstance(node, TensorGather) and indices:
+            return ep, column_major_index(indices, node.shape), triggers
+        else:
+            break
+        if isinstance(link, EventRef):
+            triggers.append(link.trigger)
+        ep = data_of(link)
+    return ep, None, triggers
 
 
 def iter_node_call_links(

@@ -12,6 +12,7 @@ from tapeout.prep._ir_walk import (
     NodeCallPortMaps,
     iter_node_links,
     node_call_port_maps,
+    resolve_view_source,
 )
 from tapeout.prep.access_table import AccessTable, CallId, CallKind, MethodAccess
 from tapeout.prep.errors import GraphValidationError
@@ -101,22 +102,14 @@ def _dep_merge(nodes: Sequence[_DepNode]) -> _DepNode | None:
     return _DepNode(children=tuple(unique))
 
 
-def _column_major_flat_index(indices: tuple[int, ...], shape: tuple[int, ...]) -> int:
-    if len(indices) == 1:
-        return indices[0]
-    row, col = indices
-    rows = shape[0]
-    return row + col * rows
-
-
 class _TransparentResolver:
-    """Stack-safe, O(V + E) transparent view/gather resolver backed by shared ``_DepNode`` DAGs.
+    """Stack-safe transparent view/gather resolver backed by shared ``_DepNode`` DAGs.
 
     - Unary views share their parent's exact ``_DepNode`` references in O(1) time/space.
     - Multi-input gathers build a single shared ``_DepNode`` union without copying descendant
       prefixes, eliminating quadratic blowup on growing gather-view chains.
-    - Direct ``TensorIndex`` on a ``TensorGather`` resolves straight to the selected
-      column-major source element while preserving any outer ``EventRef.trigger``.
+    - Each ``TensorIndex`` traces its view chain to select one gather element,
+      preserving triggers on the views and the selected source.
     - Flattening happens lazily once per consuming method via an iterative visited-id DFS.
     """
 
@@ -125,22 +118,20 @@ class _TransparentResolver:
         self._memo: dict[int, _ResolvedLinks] = {}
         self.resolve_visits: int = 0
 
-    def _effective_links(self, node: GraphNode) -> tuple[Link, ...]:
-        """Return the direct upstream links to resolve for a transparent node."""
+    def _effective_links(self, ref: OutputRef) -> tuple[Link, ...]:
+        """Follow only the selected gather source, including any view triggers."""
+        node = self._nodes[ref.node_id]
         if isinstance(node, TensorIndex):
-            src_ep = data_of(node.source.ref)
-            if isinstance(src_ep, OutputRef):
-                src_node = self._nodes[src_ep.node_id]
-                if isinstance(src_node, TensorGather):
-                    flat_idx = _column_major_flat_index(node.indices, src_node.shape)
-                    selected = src_node.sources[flat_idx]
-                    if isinstance(node.source.ref, EventRef):
-                        # Keep both the outer TensorIndex source trigger and selected link.
-                        outer_ev = EventRef(
-                            trigger=node.source.ref.trigger, data=data_of(selected)
-                        )
-                        return (selected, outer_ev)
+            source, slot, triggers = resolve_view_source(self._nodes, ref)
+            if slot is not None:
+                assert isinstance(source, OutputRef)
+                gather = self._nodes[source.node_id]
+                assert isinstance(gather, TensorGather)
+                selected = gather.sources[slot]
+                if not triggers:
                     return (selected,)
+                data = data_of(selected)
+                return (selected, *(EventRef(trigger, data) for trigger in triggers))
         return tuple(iter_node_links(node))
 
     def _is_transparent(self, ep: OutputRef) -> bool:
@@ -172,19 +163,19 @@ class _TransparentResolver:
             triggers=_dep_merge(trig_nodes),
         )
 
-    def _resolve_transparent_node(self, start_id: int) -> _ResolvedLinks:
-        if start_id in self._memo:
-            return self._memo[start_id]
+    def _resolve_transparent_node(self, start: OutputRef) -> _ResolvedLinks:
+        if start.node_id in self._memo:
+            return self._memo[start.node_id]
 
-        stack: list[tuple[int, bool]] = [(start_id, False)]
+        stack: list[tuple[OutputRef, tuple[Link, ...] | None]] = [(start, None)]
         while stack:
-            nid, expanded = stack.pop()
+            ref, links = stack.pop()
+            nid = ref.node_id
             if nid in self._memo:
                 continue
-            node = self._nodes[nid]
-            links = self._effective_links(node)
-            if not expanded:
-                stack.append((nid, True))
+            if links is None:
+                links = self._effective_links(ref)
+                stack.append((ref, links))
                 for src_link in links:
                     ep = data_of(src_link)
                     if (
@@ -192,7 +183,7 @@ class _TransparentResolver:
                         and ep.node_id not in self._memo
                         and self._is_transparent(ep)
                     ):
-                        stack.append((ep.node_id, False))
+                        stack.append((ep, None))
             else:
                 self.resolve_visits += len(links)
                 if len(links) == 1:
@@ -201,12 +192,12 @@ class _TransparentResolver:
                     parts = [self._resolve_link_from_memo(src) for src in links]
                     self._memo[nid] = self._merge_parts(parts)
 
-        return self._memo[start_id]
+        return self._memo[start.node_id]
 
     def resolve_link(self, link: Link) -> _ResolvedLinks:
         ep = data_of(link)
         if isinstance(ep, OutputRef) and self._is_transparent(ep):
-            self._resolve_transparent_node(ep.node_id)
+            self._resolve_transparent_node(ep)
         return self._resolve_link_from_memo(link)
 
     def flatten(self, root: _DepNode | None) -> tuple[Endpoint, ...]:
