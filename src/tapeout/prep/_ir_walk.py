@@ -92,23 +92,29 @@ def node_call_port_maps(node: NodeCall, *, node_id: int | None = None) -> NodeCa
     )
 
 
-def iter_node_call_links(node: NodeCall) -> Iterator[Link]:
-    """Yield every ``Link`` wired into ``node`` in deterministic order."""
-    for _, link in node.inputs:
-        yield link
-    for _, tspec in node.tensor_inputs:
-        if isinstance(tspec, TensorSpec):
+def iter_node_call_links(
+    node: NodeCall, ports: frozenset[str] | None = None
+) -> Iterator[Link]:
+    """Yield wired links in deterministic order, optionally for one method's read ports."""
+    for name, link in node.inputs:
+        if ports is None or name in ports:
+            yield link
+    for name, tspec in node.tensor_inputs:
+        if (ports is None or name in ports) and isinstance(tspec, TensorSpec):
             yield tspec.ref
-    for _, links in node.aggregate_inputs:
-        yield from links
-    for _, tspecs in node.aggregate_tensor_inputs:
-        for tspec in tspecs:
-            if isinstance(tspec, TensorSpec):
-                yield tspec.ref
-    for _, ev in node.events:
-        yield ev
-    for _, tev in node.tensor_events:
-        if isinstance(tev, EventTensorSpec):
+    for name, links in node.aggregate_inputs:
+        if ports is None or name in ports:
+            yield from links
+    for name, tspecs in node.aggregate_tensor_inputs:
+        if ports is None or name in ports:
+            for tspec in tspecs:
+                if isinstance(tspec, TensorSpec):
+                    yield tspec.ref
+    for name, ev in node.events:
+        if ports is None or name in ports:
+            yield ev
+    for name, tev in node.tensor_events:
+        if (ports is None or name in ports) and isinstance(tev, EventTensorSpec):
             yield tev.ref
 
 

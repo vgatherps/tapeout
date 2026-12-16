@@ -18,11 +18,12 @@ from tapeout.ir.nodes import (
     FieldAccess,
     NodeCall,
     OutputDecl,
+    StructuralConstant,
     TensorGather,
     TensorIndex,
     TensorSpec,
 )
-from tapeout.ir.refs import ExternalRef, OutputRef
+from tapeout.ir.refs import EventRef, ExternalRef, OutputRef
 from tapeout.prep import DecodedParamStruct, GraphSnapshot, load_graph_json
 from tapeout.registry import load_registry_schema
 from tests.emit import REGISTRY_PATH, compile_cpp
@@ -214,8 +215,13 @@ def test_end_to_end_out_of_order_wire_snapshot_and_shared_dso(tmp_path: Path) ->
     """Out-of-order wire GraphSnapshot compiles to a shared library and loads via dlopen."""
     registry = load_registry_schema(REGISTRY_PATH)
 
+    x, clk, other = ExternalRef("x"), ExternalRef("clk"), ExternalRef("other")
+    pulse = OutputRef(7, "pulse")
+    clocked = OutputRef(13, "pulse")
     snap = GraphSnapshot(
-        externals=(ExternalDecl("x", "F64"),),
+        externals=(
+            ExternalDecl("x", "F64"), ExternalDecl("clk", "Unit"), ExternalDecl("other", "F64")
+        ),
         nodes={
             0: NodeCall(
                 definition="Add",
@@ -225,11 +231,29 @@ def test_end_to_end_out_of_order_wire_snapshot_and_shared_dso(tmp_path: Path) ->
                 definition="Constant",
                 params=DecodedParamStruct((("value", 5.5),)),
             ),
+            # The outer gather has the lower ID, but must read the inner copy after it runs.
+            2: TensorGather((OutputRef(3, "element"),), (1,), "F64"),
+            3: TensorIndex(TensorSpec(OutputRef(4, "value"), (2,)), (0,), "F64"),
+            4: TensorGather((x, EventRef(clk, x)), (2,), "F64"),
+            5: TensorGather((x, other), (2,), "F64"),
+            6: TensorIndex(TensorSpec(OutputRef(5, "value"), (2,)), (0,), "F64"),
+            7: NodeCall("Pulse", inputs=(("input", OutputRef(6, "element")),)),
+            8: TensorGather((EventRef(clk, OutputRef(9, "element")),), (1,), "F64"),
+            9: TensorIndex(TensorSpec(OutputRef(10, "value"), (1,)), (0,), "F64"),
+            10: TensorGather((OutputRef(11, "output"),), (1,), "F64"),
+            11: StructuralConstant("F64", 1.0),
+            12: TensorIndex(TensorSpec(OutputRef(8, "value"), (1,)), (0,), "F64"),
+            13: NodeCall("Pulse", inputs=(("input", OutputRef(12, "element")),)),
         },
-        tags={0: frozenset(), 1: frozenset()},
-        unique_names={0: (), 1: ("offset",)},
-        outputs=(OutputDecl("y", OutputRef(0, "output"), "F64"),),
-        trigger_groups=(),
+        tags={nid: frozenset() for nid in range(14)},
+        unique_names={1: ("offset",)},
+        outputs=(
+            OutputDecl("y", OutputRef(0, "output"), "F64"),
+            OutputDecl("nested", OutputRef(2, "value"), "F64", (1,)),
+            OutputDecl("positive", EventRef(pulse, pulse), "Unit"),
+            OutputDecl("clocked", EventRef(clocked, clocked), "Unit"),
+        ),
+        trigger_groups=(("other_only", ("other",)),),
     )
 
     bundle = compile_board(snap, registry, name="dso_board", shared=True)
@@ -252,6 +276,18 @@ def test_end_to_end_out_of_order_wire_snapshot_and_shared_dso(tmp_path: Path) ->
                 tapeout_mark(host.input("x"));
                 host.run("all");
                 assert(value(host.output("y")) == 10.0);
+                assert(value(host.output("nested")) == 4.5);
+                assert(*host.output("positive").fired);
+                assert(!*host.output("clocked").fired);
+
+                *static_cast<double*>(host.input("other").data) = 7.0;
+                tapeout_mark(host.input("other"));
+                host.run("other_only");
+                assert(!*host.output("positive").fired);
+
+                tapeout_mark(host.input("clk"));
+                host.run("all");
+                assert(*host.output("clocked").fired);
             }}
             assert(dlclose(handle) == 0);
         }}
