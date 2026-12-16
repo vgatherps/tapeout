@@ -68,7 +68,8 @@ class GraphSnapshot:
         for nid in chain(self.nodes, self.dead_params):
             if isinstance(nid, bool) or not isinstance(nid, int) or not 0 <= nid <= U64_MAX:
                 raise GraphLoadError(
-                    "node IDs in nodes and dead_params must be unsigned 64-bit integers, not bools"
+                    "node IDs in nodes and dead_params must be unsigned 64-bit integers, "
+                    f"not bools, got {nid!r}"
                 )
         object.__setattr__(
             self, "nodes", MappingProxyType({nid: self.nodes[nid] for nid in sorted(self.nodes)})

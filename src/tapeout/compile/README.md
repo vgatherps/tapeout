@@ -31,9 +31,10 @@ C++20 source bundle + linker export files
   `ExecutionGraph`, construction order, `init_copies`, and sorted entry plans.
 - **`export_params_json(source, ...)`**: Serializes bound `NodeCall.params` from a live `Graph`
   or `GraphSnapshot` (pre- or post-DCE) into the RFC-8259 JSON array expected by
-  `<tapeout/board.h>` `create()`. A `DecodedParamStruct` exports as a JSON object with its
-  original field names. For example, a `Constant` with `{"value": 5.0}` keeps that same
-  parameter object after `load_graph_json(graph.to_json())`.
+  `<tapeout/board.h>` `create()`. `tapeout.ir.encode_wire_value` converts one parameter value
+  to the same JSON-ready form. A `tapeout.ir.DecodedParamStruct` keeps its original field names
+  even inside a dataclass or Pydantic model. For example, `{"bounds": {"min": 1}}` stays
+  unchanged after `load_graph_json(graph.to_json())`.
 
 `graph.add_constant(value, F64)` fixes a scalar at compile time. A board can expose it directly or copy it into a gather before a consumer initializes. Neither use needs a runtime assignment. See the [gather test](../../../tests/compile/test_compile_board.py).
 
