@@ -21,6 +21,7 @@ from tapeout import (
     resolve_graph,
 )
 from tapeout.ir.tags import Tags
+from tapeout.registry.structural import ValueType
 
 L = TypeVar("L", covariant=True, bound=Value, default=Value)
 
@@ -29,14 +30,26 @@ class Price(Scalar[L], Generic[L]):
     """Example user-defined domain scalar type (as emitted by codegen)."""
 
     @classmethod
-    def _make_value(cls, ref: Link, graph: Graph, *, tags: Tags | None = None) -> Price[Value]:
-        return Price(ref, graph, tags=tags)
+    def _make_value(
+        cls,
+        ref: Link,
+        graph: Graph,
+        *,
+        tags: Tags | None = None,
+        value_type: ValueType | None = None,
+    ) -> Price[Value]:
+        return Price(ref, graph, tags=tags, value_type=value_type)
 
     @classmethod
     def _make_event(
-        cls, ref: EventRef, graph: Graph, *, tags: Tags | None = None
+        cls,
+        ref: EventRef,
+        graph: Graph,
+        *,
+        tags: Tags | None = None,
+        value_type: ValueType | None = None,
     ) -> Price[Event]:
-        return Price(ref, graph, tags=tags)
+        return Price(ref, graph, tags=tags, value_type=value_type)
 
     @classmethod
     def _make_external(cls, name: str, graph: Graph) -> Price[External]:
@@ -56,12 +69,26 @@ class Tick(Scalar[L], Generic[L]):
     """Example user-defined event/unit scalar type (as emitted by codegen)."""
 
     @classmethod
-    def _make_value(cls, ref: Link, graph: Graph, *, tags: Tags | None = None) -> Tick[Value]:
-        return Tick(ref, graph, tags=tags)
+    def _make_value(
+        cls,
+        ref: Link,
+        graph: Graph,
+        *,
+        tags: Tags | None = None,
+        value_type: ValueType | None = None,
+    ) -> Tick[Value]:
+        return Tick(ref, graph, tags=tags, value_type=value_type)
 
     @classmethod
-    def _make_event(cls, ref: EventRef, graph: Graph, *, tags: Tags | None = None) -> Tick[Event]:
-        return Tick(ref, graph, tags=tags)
+    def _make_event(
+        cls,
+        ref: EventRef,
+        graph: Graph,
+        *,
+        tags: Tags | None = None,
+        value_type: ValueType | None = None,
+    ) -> Tick[Event]:
+        return Tick(ref, graph, tags=tags, value_type=value_type)
 
     @classmethod
     def _make_external(cls, name: str, graph: Graph) -> Tick[External]:
@@ -78,15 +105,25 @@ class OrderBookLevel(StructValue[L], Generic[L]):
 
     @classmethod
     def _make_value(
-        cls, ref: Link, graph: Graph, *, tags: Tags | None = None
+        cls,
+        ref: Link,
+        graph: Graph,
+        *,
+        tags: Tags | None = None,
+        value_type: ValueType | None = None,
     ) -> OrderBookLevel[Value]:
-        return OrderBookLevel(ref, graph, tags=tags)
+        return OrderBookLevel(ref, graph, tags=tags, value_type=value_type)
 
     @classmethod
     def _make_event(
-        cls, ref: EventRef, graph: Graph, *, tags: Tags | None = None
+        cls,
+        ref: EventRef,
+        graph: Graph,
+        *,
+        tags: Tags | None = None,
+        value_type: ValueType | None = None,
     ) -> OrderBookLevel[Event]:
-        return OrderBookLevel(ref, graph, tags=tags)
+        return OrderBookLevel(ref, graph, tags=tags, value_type=value_type)
 
     @classmethod
     def _make_external(cls, name: str, graph: Graph) -> OrderBookLevel[External]:

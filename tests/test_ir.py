@@ -24,6 +24,7 @@ from tapeout.ir import (
     encode_wire_json,
     resolve_graph,
 )
+from tapeout.registry import StructuralScalar
 
 
 class _SampleParamModel(BaseModel):
@@ -49,19 +50,19 @@ def test_native_hashable_node_dedup() -> None:
     c1 = NodeCall(
         definition="Add",
         inputs=(("a", a), ("b", b)),
-        nttp_args=(("Buckets", 16),),
+        nttp_args=(("Buckets", StructuralScalar("u64", 16)),),
         params=_SampleParamModel(x=1, y="ok"),
     )
     c2 = NodeCall(
         definition="Add",
         inputs=(("b", b), ("a", a)),
-        nttp_args=(("Buckets", 16),),
+        nttp_args=(("Buckets", StructuralScalar("u64", 16)),),
         params=_SampleParamModel(x=1, y="ok"),
     )
     c3 = NodeCall(
         definition="Add",
         inputs=(("a", a), ("b", b)),
-        nttp_args=(("Buckets", 32),),
+        nttp_args=(("Buckets", StructuralScalar("u64", 32)),),
         params=_SampleParamModel(x=1, y="ok"),
     )
     assert c1 == c2 and hash(c1) == hash(c2)
@@ -72,9 +73,11 @@ def test_native_hashable_node_dedup() -> None:
     assert plain == g.add_node(replace(c2, params=None))
     assert plain != g.add_node(replace(c3, params=None))
 
-    # Unhashable params are rejected immediately on NodeCall construction
+    # Unhashable params and raw non-StructuralValue nttp_args are rejected immediately on NodeCall
     with pytest.raises(TypeError, match="must be hashable"):
         NodeCall(definition="Bad", params={"x": 1})  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="must be a StructuralValue"):
+        NodeCall(definition="Bad", nttp_args=(("Buckets", 16),))  # type: ignore[arg-type]
 
     # Non-string dict keys are rejected by encode_wire_json
     with pytest.raises(TypeError, match="keys must be str"):
@@ -182,10 +185,16 @@ def test_trigger_group_outputs_and_strict_json() -> None:
 
     parsed = json.loads(g.to_json())
     assert parsed["schema_version"] == 2
-    assert parsed["externals"] == [{"name": "x", "kind": "scalar", "type": "F64"}]
+    assert parsed["externals"] == [
+        {"name": "x", "kind": "scalar", "type": {"family": "F64", "args": {}}}
+    ]
     assert parsed["nodes"][0]["params"] == {"bias": "NaN", "scale": "Infinity"}
     assert parsed["outputs"] == [
-        {"name": "out", "ref": {"node": 0, "port": "out"}, "type": "F64"}
+        {
+            "name": "out",
+            "ref": {"node": 0, "port": "out"},
+            "type": {"family": "F64", "args": {}},
+        }
     ]
     assert json.loads(encode_wire_json({"w": np.array([[1.0, 2.0]])})) == {
         "w": {"shape": [1, 2], "data": [1.0, 2.0]}

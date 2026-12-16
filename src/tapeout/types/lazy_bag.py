@@ -10,6 +10,7 @@ from typing_extensions import TypeVar
 
 from tapeout.ir.nodes import DimIndex, DimRange, DimSpec, TensorGather, TensorSpec
 from tapeout.ir.refs import OutputRef
+from tapeout.registry.structural import ValueType
 from tapeout.types.links import Value
 
 if TYPE_CHECKING:
@@ -27,6 +28,7 @@ class LazyBag(Generic[E]):
     shape: tuple[int, ...]
     elements: tuple[E, ...]
     graph: Graph
+    element_value_type: ValueType | None = None
 
     def __post_init__(self) -> None:
         if len(self.shape) not in (1, 2):
@@ -39,6 +41,19 @@ class LazyBag(Generic[E]):
             raise ValueError(
                 f"LazyBag shape {self.shape} requires {expected} elements, got {len(self.elements)}"
             )
+        resolved = self.element_value_type or self.elements[0].value_type
+        for elem in self.elements:
+            if elem.value_type != resolved:
+                raise TypeError(
+                    f"mixed element types in LazyBag: expected {resolved.format_display()}, "
+                    f"got {elem.value_type.format_display()}"
+                )
+        if self.element_value_type is None:
+            object.__setattr__(self, "element_value_type", resolved)
+
+    @property
+    def resolved_element_value_type(self) -> ValueType:
+        return self.element_value_type or ValueType.plain(self.element_type.type_name())
 
     def at(self, *indices: int) -> E:
         if len(self.shape) == 1:
@@ -57,7 +72,13 @@ class LazyBag(Generic[E]):
             if isinstance(d0, DimIndex):
                 return self.elements[d0.index]
             selected = tuple(self.elements[i] for i in range(d0.start, d0.stop, d0.step))
-            return LazyBag(self.element_type, (len(selected),), selected, self.graph)
+            return LazyBag(
+                self.element_type,
+                (len(selected),),
+                selected,
+                self.graph,
+                self.element_value_type,
+            )
 
         d0, d1 = dims[0], dims[1]
         rows = self.shape[0]
@@ -68,13 +89,25 @@ class LazyBag(Generic[E]):
             selected = tuple(
                 self.elements[col * rows + r] for r in range(d0.start, d0.stop, d0.step)
             )
-            return LazyBag(self.element_type, (len(selected),), selected, self.graph)
+            return LazyBag(
+                self.element_type,
+                (len(selected),),
+                selected,
+                self.graph,
+                self.element_value_type,
+            )
         if isinstance(d0, DimIndex) and isinstance(d1, DimRange):
             row = d0.index
             selected = tuple(
                 self.elements[c * rows + row] for c in range(d1.start, d1.stop, d1.step)
             )
-            return LazyBag(self.element_type, (len(selected),), selected, self.graph)
+            return LazyBag(
+                self.element_type,
+                (len(selected),),
+                selected,
+                self.graph,
+                self.element_value_type,
+            )
 
         assert isinstance(d0, DimRange) and isinstance(d1, DimRange)
         selected = tuple(
@@ -82,7 +115,13 @@ class LazyBag(Generic[E]):
             for c in range(d1.start, d1.stop, d1.step)
             for r in range(d0.start, d0.stop, d0.step)
         )
-        return LazyBag(self.element_type, (d0.length, d1.length), selected, self.graph)
+        return LazyBag(
+            self.element_type,
+            (d0.length, d1.length),
+            selected,
+            self.graph,
+            self.element_value_type,
+        )
 
     def transpose(self) -> LazyBag[E]:
         """Symbolically transpose a 2D LazyBag (column-major permutation, zero graph nodes)."""
@@ -92,18 +131,22 @@ class LazyBag(Generic[E]):
         transposed = tuple(
             self.elements[new_r * rows + new_c] for new_c in range(rows) for new_r in range(cols)
         )
-        return LazyBag(self.element_type, (cols, rows), transposed, self.graph)
+        return LazyBag(
+            self.element_type, (cols, rows), transposed, self.graph, self.element_value_type
+        )
 
     def reshape(self, new_shape: tuple[int, ...]) -> LazyBag[E]:
         """Symbolically reshape preserving column-major flat element order."""
-        return LazyBag(self.element_type, new_shape, self.elements, self.graph)
+        return LazyBag(
+            self.element_type, new_shape, self.elements, self.graph, self.element_value_type
+        )
 
     def materialize(self) -> tuple[int, TensorSpec]:
         """Emit a TensorGather node in the graph and return ``(node_id, TensorSpec)``."""
         node = TensorGather(
             sources=tuple(elem.ref for elem in self.elements),
             shape=self.shape,
-            element_type=self.element_type.type_name(),
+            element_type=self.resolved_element_value_type,
         )
         node_id = self.graph.add_node(node)
         return node_id, TensorSpec(ref=OutputRef(node_id=node_id, port="value"), shape=self.shape)

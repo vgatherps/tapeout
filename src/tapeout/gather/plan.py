@@ -18,6 +18,7 @@ from itertools import pairwise
 from types import MappingProxyType
 
 from tapeout.ir.refs import Endpoint, Link, data_of
+from tapeout.registry.structural import ValueType, coerce_value_type_input
 
 _EMPTY_NESTING: Mapping[Endpoint, NestingInfo] = MappingProxyType({})
 
@@ -32,22 +33,36 @@ def _require_int_coord(value: object, label: str) -> int:
     return value
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class GatherBuffer:
     """One dense gather destination buffer and its ordered scalar sources."""
 
     buffer_id: int
     sources: tuple[Link, ...]
-    element_type: str
+    element_type: ValueType
 
-    def __post_init__(self) -> None:
-        buf_id = _require_int_coord(self.buffer_id, "buffer_id")
+    def __init__(
+        self,
+        buffer_id: int,
+        sources: tuple[Link, ...],
+        element_type: ValueType | str,
+    ) -> None:
+        buf_id = _require_int_coord(buffer_id, "buffer_id")
         if buf_id < 0:
-            raise GatherPlanError(f"buffer_id must be a non-negative int, got {self.buffer_id!r}")
-        if not self.sources:
-            raise GatherPlanError(f"GatherBuffer {self.buffer_id} must have at least one source")
-        if not self.element_type:
-            raise GatherPlanError(f"GatherBuffer {self.buffer_id} element_type must be non-empty")
+            raise GatherPlanError(f"buffer_id must be a non-negative int, got {buffer_id!r}")
+        if not sources:
+            raise GatherPlanError(f"GatherBuffer {buffer_id} must have at least one source")
+        if isinstance(element_type, str) and not element_type:
+            raise GatherPlanError(f"GatherBuffer {buffer_id} element_type must be non-empty")
+        try:
+            vt = coerce_value_type_input(
+                element_type, context=f"GatherBuffer {buffer_id} element_type"
+            )
+        except (TypeError, ValueError) as exc:
+            raise GatherPlanError(str(exc)) from exc
+        object.__setattr__(self, "buffer_id", buf_id)
+        object.__setattr__(self, "sources", sources)
+        object.__setattr__(self, "element_type", vt)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,25 +73,53 @@ class NestingInfo:
     element_index: int
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class GatherCopy:
     """Single-hop scalar copy into a gather buffer slot."""
 
     dest_buffer_id: int
     source: Endpoint
     dest_index: int
-    element_type: str
+    element_type: ValueType
+
+    def __init__(
+        self,
+        dest_buffer_id: int,
+        source: Endpoint,
+        dest_index: int,
+        element_type: ValueType | str,
+    ) -> None:
+        vt = coerce_value_type_input(element_type, context="GatherCopy element_type")
+        object.__setattr__(self, "dest_buffer_id", dest_buffer_id)
+        object.__setattr__(self, "source", source)
+        object.__setattr__(self, "dest_index", dest_index)
+        object.__setattr__(self, "element_type", vt)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class CopySourceGroup:
     """Per-buffer grouping of copies from one canonical source, retaining trigger links."""
 
     dest_buffer_id: int
     source: Endpoint
     dest_indices: tuple[int, ...]
-    element_type: str
+    element_type: ValueType
     original_links: tuple[Link, ...]
+
+    def __init__(
+        self,
+        dest_buffer_id: int,
+        source: Endpoint,
+        dest_indices: tuple[int, ...],
+        element_type: ValueType | str,
+        original_links: tuple[Link, ...],
+    ) -> None:
+        vt = coerce_value_type_input(element_type, context="CopySourceGroup element_type")
+        object.__setattr__(self, "dest_buffer_id", dest_buffer_id)
+        object.__setattr__(self, "source", source)
+        object.__setattr__(self, "dest_indices", dest_indices)
+        object.__setattr__(self, "element_type", vt)
+        object.__setattr__(self, "original_links", original_links)
 
 
 @dataclass(frozen=True, slots=True)

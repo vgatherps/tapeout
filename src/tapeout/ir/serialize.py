@@ -31,6 +31,7 @@ from tapeout.ir.nodes import (
     _wire_dump,
 )
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link
+from tapeout.registry.structural import ValueType
 
 
 def encode_wire_value(value: Any) -> Any:
@@ -76,6 +77,10 @@ def encode_wire_value(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [encode_wire_value(v) for v in value]
     return value
+
+
+def _ser_value_type(vt: ValueType) -> dict[str, Any]:
+    return vt.to_wire()
 
 
 def encode_wire_json(value: Any) -> str:
@@ -142,7 +147,7 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             },
         }
         if node.nttp_args:
-            payload["nttp_args"] = {k: encode_wire_value(v) for k, v in node.nttp_args}
+            payload["nttp_args"] = {k: v.to_wire() for k, v in node.nttp_args}
         if node.params is not None:
             payload["params"] = encode_wire_value(node.params)
         if node.map_variant is not None:
@@ -158,7 +163,7 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             "kind": "FieldAccess",
             "source": _ser_link(node.source),
             "field": node.field_name,
-            "field_type": node.field_type,
+            "field_type": _ser_value_type(node.field_type),
             **meta,
         }
 
@@ -167,7 +172,7 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             "kind": "TensorIndex",
             "source": _ser_tensor_spec(node.source),
             "indices": [int(i) for i in node.indices],
-            "element_type": node.element_type,
+            "element_type": _ser_value_type(node.element_type),
             **meta,
         }
 
@@ -177,7 +182,7 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             "source": _ser_tensor_spec(node.source),
             "dims": [_ser_dim(d) for d in node.dims],
             "output_shape": [int(d) for d in node.output_shape],
-            "element_type": node.element_type,
+            "element_type": _ser_value_type(node.element_type),
             **meta,
         }
 
@@ -186,7 +191,7 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             "kind": "TensorGather",
             "sources": [_ser_link(s) for s in node.sources],
             "shape": [int(d) for d in node.shape],
-            "element_type": node.element_type,
+            "element_type": _ser_value_type(node.element_type),
             **meta,
         }
 
@@ -195,7 +200,7 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             "kind": "TensorReshape",
             "source": _ser_tensor_spec(node.source),
             "shape": [int(d) for d in node.shape],
-            "element_type": node.element_type,
+            "element_type": _ser_value_type(node.element_type),
             **meta,
         }
 
@@ -205,7 +210,7 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             "source": _ser_tensor_spec(node.source),
             "axes": [int(a) for a in node.axes],
             "output_shape": [int(d) for d in node.output_shape],
-            "element_type": node.element_type,
+            "element_type": _ser_value_type(node.element_type),
             **meta,
         }
 
@@ -219,7 +224,7 @@ def serialize_graph(graph: Graph) -> dict[str, Any]:
         entry: dict[str, Any] = {
             "name": ext.name,
             "kind": "tensor" if ext.is_tensor else "scalar",
-            "type": ext.type_name,
+            "type": _ser_value_type(ext.value_type),
         }
         if ext.shape is not None:
             entry["shape"] = [int(d) for d in ext.shape]
@@ -235,7 +240,7 @@ def serialize_graph(graph: Graph) -> dict[str, Any]:
         out_entry: dict[str, Any] = {
             "name": decl.name,
             "ref": _ser_link(decl.ref),
-            "type": decl.type_name,
+            "type": _ser_value_type(decl.value_type),
         }
         if decl.shape is not None:
             out_entry["shape"] = [int(d) for d in decl.shape]
@@ -245,10 +250,13 @@ def serialize_graph(graph: Graph) -> dict[str, Any]:
         {"name": name, "externals": list(exts)} for name, exts in graph.trigger_groups.items()
     ]
 
-    return {
+    result: dict[str, Any] = {
         "schema_version": 2,
         "externals": externals,
         "nodes": nodes,
         "outputs": outputs,
         "trigger_groups": trigger_groups,
     }
+    if not graph.contracts.is_empty:
+        result["contracts"] = graph.contracts.to_wire()
+    return result
