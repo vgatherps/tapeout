@@ -24,6 +24,14 @@ from tapeout.ir.nodes import (
 )
 from tapeout.ir.refs import EventRef, ExternalRef, Link, OutputRef, data_of
 from tapeout.ir.tags import MutableNodeState
+from tapeout.registry.contracts import (
+    GraphContracts,
+    NodeFamilyContract,
+    ValueFamilyContract,
+    diff_node_contract,
+    diff_type_contract,
+)
+from tapeout.registry.structural import ValueType
 
 if TYPE_CHECKING:
     from tapeout.types.edge import Edge
@@ -99,6 +107,9 @@ class Graph:
         self._ref_to_output_name: dict[Link, str] = {}
         self._trigger_groups: dict[str, tuple[str, ...]] = {}
         self._namespace_stack: list[str] = []
+        self._type_contracts: dict[str, ValueFamilyContract] = {}
+        self._node_contracts: dict[str, NodeFamilyContract] = {}
+        self._output_types: dict[tuple[int, str], ValueType] = {}
 
     def __enter__(self) -> Graph:
         global _active_graph, _active_graph_depth
@@ -140,6 +151,49 @@ class Graph:
     @property
     def trigger_groups(self) -> dict[str, tuple[str, ...]]:
         return dict(self._trigger_groups)
+
+    @property
+    def contracts(self) -> GraphContracts:
+        return GraphContracts(types=self._type_contracts, nodes=self._node_contracts)
+
+    def record_output_type(self, node_id: int, port: str, value_type: ValueType) -> None:
+        """Record the resolved concrete output ``ValueType`` for a ``NodeCall`` output port."""
+        self._check_ambient()
+        self._output_types[(node_id, port)] = value_type
+
+    def output_type(self, node_id: int, port: str) -> ValueType | None:
+        """Return the recorded concrete output ``ValueType`` for ``(node_id, port)``, if any."""
+        return self._output_types.get((node_id, port))
+
+    def record_type_contract(self, contract: ValueFamilyContract) -> None:
+        """Record the originating value-family contract used while authoring this graph."""
+        self._check_ambient()
+        existing = self._type_contracts.get(contract.name)
+        if existing is not None:
+            if existing is contract:
+                return
+            if diff_type_contract(existing, contract):
+                raise ValueError(
+                    f"conflicting generated bindings for value family {contract.name!r} "
+                    f"in the same Graph"
+                )
+            return
+        self._type_contracts[contract.name] = contract
+
+    def record_node_contract(self, contract: NodeFamilyContract) -> None:
+        """Record the originating node-family contract used while authoring this graph."""
+        self._check_ambient()
+        existing = self._node_contracts.get(contract.name)
+        if existing is not None:
+            if existing is contract:
+                return
+            if diff_node_contract(existing, contract):
+                raise ValueError(
+                    f"conflicting generated bindings for node family {contract.name!r} "
+                    f"in the same Graph"
+                )
+            return
+        self._node_contracts[contract.name] = contract
 
     def snapshot_node_ids(self) -> frozenset[int]:
         """Return the current set of registered node IDs (for delta-capture)."""
@@ -268,11 +322,11 @@ class Graph:
         self._externals[decl.name] = decl
         return decl
 
-    def declare_scalar_external(self, name: str, type_name: str) -> ExternalDecl:
+    def declare_scalar_external(self, name: str, type_name: ValueType | str) -> ExternalDecl:
         return self._register_external(ExternalDecl(name=name, type_name=type_name))
 
     def declare_tensor_external(
-        self, name: str, type_name: str, shape: tuple[int, ...]
+        self, name: str, type_name: ValueType | str, shape: tuple[int, ...]
     ) -> ExternalDecl:
         return self._register_external(ExternalDecl(name=name, type_name=type_name, shape=shape))
 
@@ -281,7 +335,7 @@ class Graph:
         name: str,
         ref: Link,
         *,
-        type_name: str,
+        type_name: ValueType | str,
         shape: tuple[int, ...] | None = None,
     ) -> OutputDecl:
         self._check_ambient()
@@ -349,33 +403,89 @@ class Graph:
 
     @overload
     def add_external_tensor[E: Scalar[Value]](
-        self, name: str, element_type: ScalarFactory[E], shape: tuple[int]
+        self,
+        /,
+        name: str,
+        element_type: ScalarFactory[E],
+        shape: tuple[int],
+        **nttp_args: Any,
     ) -> Tensor[E, tuple[int], External]: ...
 
     @overload
     def add_external_tensor[E: Scalar[Value]](
-        self, name: str, element_type: ScalarFactory[E], shape: tuple[int, int]
+        self,
+        /,
+        name: str,
+        element_type: ScalarFactory[E],
+        shape: tuple[int, int],
+        **nttp_args: Any,
     ) -> Tensor[E, tuple[int, int], External]: ...
 
+    @overload
     def add_external_tensor[E: Scalar[Value]](
-        self, name: str, element_type: ScalarFactory[E], shape: tuple[int, ...]
+        self,
+        name: str,
+        element_type: ScalarFactory[E],
+        shape: tuple[int],
+        /,
+        **nttp_args: Any,
+    ) -> Tensor[E, tuple[int], External]: ...
+
+    @overload
+    def add_external_tensor[E: Scalar[Value]](
+        self,
+        name: str,
+        element_type: ScalarFactory[E],
+        shape: tuple[int, int],
+        /,
+        **nttp_args: Any,
+    ) -> Tensor[E, tuple[int, int], External]: ...
+
+    def add_external_tensor(
+        self,
+        /,
+        *args: Any,
+        **kwargs: Any,
     ) -> Any:
         """Declare a typed 1D or 2D tensor external input over any generated element type."""
         from tapeout.types.scalar import Scalar
         from tapeout.types.tensor import Tensor
+
+        if len(args) > 3:
+            raise TypeError(
+                f"add_external_tensor() takes 3 positional arguments but {len(args)} were given"
+            )
+        nttp_args = dict(kwargs)
+        bound: list[Any] = list(args)
+        for param_name in ("name", "element_type", "shape")[len(args) :]:
+            if param_name not in nttp_args:
+                raise TypeError(
+                    f"add_external_tensor() missing required argument: {param_name!r}"
+                )
+            bound.append(nttp_args.pop(param_name))
+        name, element_type, shape = bound
 
         cls_obj: object = element_type
         if not (isinstance(cls_obj, type) and issubclass(cls_obj, Scalar)):
             raise TypeError(
                 f"add_external_tensor expects a Scalar element_type, got {element_type!r}"
             )
-        decl = self.declare_tensor_external(name, element_type.type_name(), shape)
+        ext_tensor_fn = getattr(element_type, "_make_external_tensor", None)
+        if ext_tensor_fn is not None:
+            return ext_tensor_fn(name, shape, self, **nttp_args)
+        if nttp_args:
+            raise TypeError(
+                f"add_external_tensor received unexpected template arg(s) "
+                f"{sorted(nttp_args)} for non-parameterized type {element_type.type_name()!r}"
+            )
+        decl = self.declare_tensor_external(name, ValueType.plain(element_type.type_name()), shape)
         assert decl.shape is not None
         ext_ref = ExternalRef(name=name)
         return Tensor(
             element_type,
             self,
             spec=TensorSpec(ref=EventRef(trigger=ext_ref, data=ext_ref), shape=decl.shape),
+            element_value_type=decl.value_type,
         )
 
     def add_output(self, name: str, value: Edge[Value]) -> OutputDecl:
@@ -393,11 +503,16 @@ class Graph:
             return self.add_output_ref(
                 name,
                 spec.ref,
-                type_name=value.element_type.type_name(),
+                type_name=value.element_value_type,
                 shape=spec.shape,
             )
 
-        return self.add_output_ref(name, value.ref, type_name=value.type_name(), shape=None)
+        from tapeout.types.scalar import Scalar
+
+        vt: ValueType = (
+            value.value_type if isinstance(value, Scalar) else ValueType.plain(value.type_name())
+        )
+        return self.add_output_ref(name, value.ref, type_name=vt, shape=None)
 
     def output_name_for(self, edge: Edge[Value]) -> str | None:
         """Return the registered output name for ``edge`` without mutating lazy tensors."""

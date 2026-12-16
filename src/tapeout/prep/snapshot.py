@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass, field
@@ -34,13 +35,22 @@ from tapeout.ir.nodes import (
 )
 from tapeout.ir.refs import EventRef, ExternalRef, OutputRef, invalid_node_id_message
 from tapeout.prep.errors import GraphLoadError
-from tapeout.registry import U64_MAX
+from tapeout.registry import (
+    U64_MAX,
+    GraphContracts,
+    StructuralScalar,
+    StructuralStruct,
+    ValueType,
+    structural_value_from_wire,
+    value_type_from_wire,
+)
 from tapeout.registry._json import loads_strict_json
 
 SUPPORTED_GRAPH_SCHEMA_VERSION = 2
 
 _WIRE_STRICT = ConfigDict(strict=True, extra="forbid")
 type _NonEmptyStr = Annotated[str, Field(min_length=1)]
+type _WireTypeField = dict[str, Any]
 
 
 # ===== Public Immutable Snapshot Types =====
@@ -57,6 +67,7 @@ class GraphSnapshot:
     outputs: tuple[OutputDecl, ...]
     trigger_groups: tuple[tuple[str, tuple[str, ...]], ...]
     dead_params: frozenset[int] = frozenset()
+    contracts: GraphContracts = field(default_factory=GraphContracts)
     externals_by_name: Mapping[str, ExternalDecl] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -81,9 +92,27 @@ class GraphSnapshot:
 
 def _validate_nttp_value(value: Any, *, context: str) -> None:
     """Reject non-finite floats in ``nttp_args`` so wire round-trips remain unambiguous."""
+    if isinstance(value, (StructuralScalar, StructuralStruct)):
+        return
     if isinstance(value, (float, np.floating)):
         if not math.isfinite(float(value)):
             raise GraphLoadError(f"{context} must not contain non-finite float {value!r}")
+        return
+    if isinstance(value, BaseModel):
+        for fname in type(value).model_fields:
+            _validate_nttp_value(getattr(value, fname), context=f"{context}.{fname}")
+        return
+    if isinstance(value, DecodedParamStruct):
+        for k, v in value.fields:
+            _validate_nttp_value(v, context=f"{context}.{k}")
+        return
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        for f in dataclasses.fields(value):
+            _validate_nttp_value(getattr(value, f.name), context=f"{context}.{f.name}")
+        return
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            _validate_nttp_value(v, context=f"{context}.{k}")
         return
     if isinstance(value, (tuple, list)):
         for idx, item in enumerate(value):
@@ -116,11 +145,12 @@ def snapshot_from_graph(graph: Graph) -> GraphSnapshot:
         unique_names=unique_names,
         outputs=tuple(graph.outputs.values()),
         trigger_groups=tuple((name, tuple(exts)) for name, exts in graph.trigger_groups.items()),
+        contracts=graph.contracts,
     )
 
 
 def _freeze_value(raw: Any, *, allow_mapping: bool, context: str) -> Hashable:
-    """Convert JSON/NumPy param or NTTP values into immutable, hashable Python values."""
+    """Convert JSON/NumPy param values into immutable, hashable Python values."""
     if raw is None or isinstance(raw, (bool, str)):
         return raw
     if isinstance(raw, np.bool_):
@@ -145,6 +175,10 @@ def _freeze_value(raw: Any, *, allow_mapping: bool, context: str) -> Hashable:
             for i, item in enumerate(raw)
         )
     raise GraphLoadError(f"{context} contains unsupported value of type {type(raw).__name__}")
+
+
+def _decode_wire_type(raw: _WireTypeField, *, context: str) -> ValueType:
+    return value_type_from_wire(raw, context=context)
 
 
 # ===== Declarative Pydantic v2 Wire Models (graph.json v2) =====
@@ -227,7 +261,7 @@ type _WireDim = _WireDimIndex | _WireDimRange
 
 
 class _WireNodeBase(BaseModel):
-    model_config = ConfigDict(strict=True, extra="ignore")
+    model_config = _WIRE_STRICT
     tags: list[_NonEmptyStr] = Field(default_factory=list)
     unique_names: list[_NonEmptyStr] = Field(default_factory=list)
 
@@ -260,6 +294,10 @@ class _WireNodeCall(_WireNodeBase):
             if self.params is not None
             else None
         )
+        nttp_pairs: list[tuple[str, Hashable]] = [
+            (k, structural_value_from_wire(v, context=f"{ctx}.nttp_args[{k!r}]"))
+            for k, v in self.nttp_args.items()
+        ]
         return NodeCall(
             definition=self.definition,
             inputs=tuple((k, v.to_ir()) for k, v in self.inputs.items()),
@@ -273,10 +311,7 @@ class _WireNodeCall(_WireNodeBase):
             ),
             events=tuple((k, v.to_ir()) for k, v in self.events.items()),
             tensor_events=tuple((k, v.to_ir()) for k, v in self.tensor_events.items()),
-            nttp_args=tuple(
-                (k, _freeze_value(v, allow_mapping=False, context=f"{ctx}.nttp_args[{k!r}]"))
-                for k, v in self.nttp_args.items()
-            ),
+            nttp_args=tuple(nttp_pairs),
             params=params,
             map_variant=self.map_variant,
         )
@@ -299,12 +334,13 @@ class _WireFieldAccess(_WireNodeBase):
     kind: Literal["FieldAccess"]
     source: _WireLink
     field_name: _NonEmptyStr = Field(alias="field")
-    field_type: _NonEmptyStr
+    field_type: _WireTypeField
 
     def to_ir(self, ctx: str) -> FieldAccess:
-        del ctx
         return FieldAccess(
-            source=self.source.to_ir(), field_name=self.field_name, field_type=self.field_type
+            source=self.source.to_ir(),
+            field_name=self.field_name,
+            field_type=_decode_wire_type(self.field_type, context=f"{ctx}.field_type"),
         )
 
 
@@ -312,12 +348,13 @@ class _WireTensorIndex(_WireNodeBase):
     kind: Literal["TensorIndex"]
     source: _WireTensorSpec
     indices: list[int]
-    element_type: _NonEmptyStr
+    element_type: _WireTypeField
 
     def to_ir(self, ctx: str) -> TensorIndex:
-        del ctx
         return TensorIndex(
-            source=self.source.to_ir(), indices=tuple(self.indices), element_type=self.element_type
+            source=self.source.to_ir(),
+            indices=tuple(self.indices),
+            element_type=_decode_wire_type(self.element_type, context=f"{ctx}.element_type"),
         )
 
 
@@ -326,15 +363,14 @@ class _WireTensorSlice(_WireNodeBase):
     source: _WireTensorSpec
     dims: list[_WireDim]
     output_shape: list[int]
-    element_type: _NonEmptyStr
+    element_type: _WireTypeField
 
     def to_ir(self, ctx: str) -> TensorSlice:
-        del ctx
         return TensorSlice(
             source=self.source.to_ir(),
             dims=tuple(d.to_ir() for d in self.dims),
             output_shape=tuple(self.output_shape),
-            element_type=self.element_type,
+            element_type=_decode_wire_type(self.element_type, context=f"{ctx}.element_type"),
         )
 
 
@@ -342,14 +378,13 @@ class _WireTensorGather(_WireNodeBase):
     kind: Literal["TensorGather"]
     sources: list[_WireLink]
     shape: list[int]
-    element_type: _NonEmptyStr
+    element_type: _WireTypeField
 
     def to_ir(self, ctx: str) -> TensorGather:
-        del ctx
         return TensorGather(
             sources=tuple(s.to_ir() for s in self.sources),
             shape=tuple(self.shape),
-            element_type=self.element_type,
+            element_type=_decode_wire_type(self.element_type, context=f"{ctx}.element_type"),
         )
 
 
@@ -357,12 +392,13 @@ class _WireTensorReshape(_WireNodeBase):
     kind: Literal["TensorReshape"]
     source: _WireTensorSpec
     shape: list[int]
-    element_type: _NonEmptyStr
+    element_type: _WireTypeField
 
     def to_ir(self, ctx: str) -> TensorReshape:
-        del ctx
         return TensorReshape(
-            source=self.source.to_ir(), shape=tuple(self.shape), element_type=self.element_type
+            source=self.source.to_ir(),
+            shape=tuple(self.shape),
+            element_type=_decode_wire_type(self.element_type, context=f"{ctx}.element_type"),
         )
 
 
@@ -371,7 +407,7 @@ class _WireTensorTranspose(_WireNodeBase):
     source: _WireTensorSpec
     axes: tuple[int, int]
     output_shape: tuple[int, int]
-    element_type: _NonEmptyStr
+    element_type: _WireTypeField
 
     @model_validator(mode="before")
     @classmethod
@@ -385,12 +421,11 @@ class _WireTensorTranspose(_WireNodeBase):
         return data
 
     def to_ir(self, ctx: str) -> TensorTranspose:
-        del ctx
         return TensorTranspose(
             source=self.source.to_ir(),
             axes=self.axes,
             output_shape=self.output_shape,
-            element_type=self.element_type,
+            element_type=_decode_wire_type(self.element_type, context=f"{ctx}.element_type"),
         )
 
 
@@ -411,21 +446,29 @@ class _WireScalarExternal(BaseModel):
     model_config = _WIRE_STRICT
     name: _NonEmptyStr
     kind: Literal["scalar"]
-    type: _NonEmptyStr
+    type: _WireTypeField
 
     def to_ir(self) -> ExternalDecl:
-        return ExternalDecl(name=self.name, type_name=self.type, shape=None)
+        return ExternalDecl(
+            name=self.name,
+            type_name=_decode_wire_type(self.type, context=f"external {self.name!r}"),
+            shape=None,
+        )
 
 
 class _WireTensorExternal(BaseModel):
     model_config = _WIRE_STRICT
     name: _NonEmptyStr
     kind: Literal["tensor"]
-    type: _NonEmptyStr
+    type: _WireTypeField
     shape: list[int]
 
     def to_ir(self) -> ExternalDecl:
-        return ExternalDecl(name=self.name, type_name=self.type, shape=tuple(self.shape))
+        return ExternalDecl(
+            name=self.name,
+            type_name=_decode_wire_type(self.type, context=f"external {self.name!r}"),
+            shape=tuple(self.shape),
+        )
 
 
 type _WireExternal = Annotated[
@@ -434,34 +477,44 @@ type _WireExternal = Annotated[
 
 
 class _WireOutput(BaseModel):
-    model_config = ConfigDict(strict=True, extra="ignore")
+    model_config = _WIRE_STRICT
     name: _NonEmptyStr
     ref: _WireLink
-    type: _NonEmptyStr
+    type: _WireTypeField
     shape: list[int] | None = None
 
     def to_ir(self) -> OutputDecl:
         return OutputDecl(
             name=self.name,
             ref=self.ref.to_ir(),
-            type_name=self.type,
+            type_name=_decode_wire_type(self.type, context=f"output {self.name!r}"),
             shape=tuple(self.shape) if self.shape is not None else None,
         )
 
 
 class _WireTriggerGroup(BaseModel):
-    model_config = ConfigDict(strict=True, extra="ignore")
+    model_config = _WIRE_STRICT
     name: _NonEmptyStr
     externals: list[_NonEmptyStr]
 
 
 class _WireGraph(BaseModel):
-    model_config = ConfigDict(strict=True, extra="ignore")
+    model_config = _WIRE_STRICT
     schema_version: Literal[2]
     externals: list[_WireExternal]
     nodes: list[_WireNode]
     outputs: list[_WireOutput]
     trigger_groups: list[_WireTriggerGroup] = Field(default_factory=list)
+    contracts: dict[str, Any] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_null_contracts(cls, data: Any) -> Any:
+        if isinstance(data, Mapping) and "contracts" in data and data["contracts"] is None:
+            raise ValueError(
+                "contracts must not be null (omit 'contracts' for a contract-free graph)"
+            )
+        return data
 
 
 # ===== Public Deserialization Entrypoints =====
@@ -477,8 +530,13 @@ def load_graph_dict(data: Mapping[str, Any]) -> GraphSnapshot:
     except ValidationError as exc:
         raise GraphLoadError(f"invalid graph.json v2 payload: {exc}") from exc
 
-    # 2. Convert validated wire models into immutable IR nodes, outputs, and trigger groups.
+    # 2. Parse optional originating contracts and convert wire models into immutable IR.
     try:
+        contracts = (
+            GraphContracts.from_wire(wire.contracts)
+            if wire.contracts is not None
+            else GraphContracts()
+        )
         externals = tuple(ext.to_ir() for ext in wire.externals)
         nodes: dict[int, GraphNode] = {}
         tags: dict[int, frozenset[str]] = {}
@@ -515,6 +573,7 @@ def load_graph_dict(data: Mapping[str, Any]) -> GraphSnapshot:
         unique_names=unique_names,
         outputs=tuple(outputs),
         trigger_groups=tuple(trigger_groups),
+        contracts=contracts,
     )
 
 

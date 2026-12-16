@@ -31,6 +31,12 @@ from tapeout.ir.nodes import (
     _wire_dump,
 )
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link
+from tapeout.registry.family import coerce_structural_value
+from tapeout.registry.structural import (
+    StructuralScalar,
+    StructuralStruct,
+    ValueType,
+)
 
 
 def encode_wire_value(value: Any) -> Any:
@@ -78,6 +84,32 @@ def encode_wire_value(value: Any) -> Any:
     return value
 
 
+def _encode_nttp_value(
+    value: Any, *, expected_param: Any = None, context: str
+) -> dict[str, Any]:
+    """Encode a structural NTTP argument using the strict tagged ``{"kind", "value"}`` format.
+
+    Typed ``StructuralScalar`` and ``StructuralStruct`` values always emit the exact same
+    tagged encoding regardless of whether an originating contract is recorded. Untyped
+    authoring values are resolved against ``expected_param`` when a contract is available,
+    or rejected rather than guessing an ambiguous wire type.
+    """
+    if isinstance(value, (StructuralScalar, StructuralStruct)):
+        return value.to_wire()
+    if expected_param is None:
+        raise ValueError(
+            f"{context}: cannot serialize untyped NTTP argument {value!r} without a recorded "
+            f"node contract or explicit StructuralScalar/StructuralStruct"
+        )
+    raw_val = dict(value.fields) if isinstance(value, DecodedParamStruct) else value
+    resolved = coerce_structural_value(expected_param, raw_val, context=context)
+    return resolved.to_wire()
+
+
+def _ser_value_type(vt: ValueType) -> dict[str, Any]:
+    return vt.to_wire()
+
+
 def encode_wire_json(value: Any) -> str:
     """Encode a parameter structure into a canonical, strict RFC-8259 JSON string."""
     return json.dumps(
@@ -116,7 +148,9 @@ def _ser_dim(dim: DimSpec) -> dict[str, Any]:
     raise TypeError(f"unsupported DimSpec: {dim!r}")
 
 
-def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) -> dict[str, Any]:
+def _ser_node(
+    node: GraphNode, tags: frozenset[str], unique_names: list[str], contracts: Any
+) -> dict[str, Any]:
     meta: dict[str, Any] = {}
     if tags:
         meta["tags"] = sorted(tags)
@@ -142,7 +176,20 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             },
         }
         if node.nttp_args:
-            payload["nttp_args"] = {k: encode_wire_value(v) for k, v in node.nttp_args}
+            nc = contracts.nodes.get(node.definition)
+            param_map = {p.name: p for p in nc.nttp_params} if nc is not None else {}
+            nttp_dict: dict[str, Any] = {}
+            for k, v in node.nttp_args:
+                if k in nttp_dict:
+                    raise ValueError(
+                        f"duplicate nttp_args key {k!r} on {node.definition!r}"
+                    )
+                nttp_dict[k] = _encode_nttp_value(
+                    v,
+                    expected_param=param_map.get(k),
+                    context=f"node {node.definition!r} NTTP parameter {k!r}",
+                )
+            payload["nttp_args"] = nttp_dict
         if node.params is not None:
             payload["params"] = encode_wire_value(node.params)
         if node.map_variant is not None:
@@ -158,7 +205,7 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             "kind": "FieldAccess",
             "source": _ser_link(node.source),
             "field": node.field_name,
-            "field_type": node.field_type,
+            "field_type": _ser_value_type(node.field_type),
             **meta,
         }
 
@@ -167,7 +214,7 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             "kind": "TensorIndex",
             "source": _ser_tensor_spec(node.source),
             "indices": [int(i) for i in node.indices],
-            "element_type": node.element_type,
+            "element_type": _ser_value_type(node.element_type),
             **meta,
         }
 
@@ -177,7 +224,7 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             "source": _ser_tensor_spec(node.source),
             "dims": [_ser_dim(d) for d in node.dims],
             "output_shape": [int(d) for d in node.output_shape],
-            "element_type": node.element_type,
+            "element_type": _ser_value_type(node.element_type),
             **meta,
         }
 
@@ -186,7 +233,7 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             "kind": "TensorGather",
             "sources": [_ser_link(s) for s in node.sources],
             "shape": [int(d) for d in node.shape],
-            "element_type": node.element_type,
+            "element_type": _ser_value_type(node.element_type),
             **meta,
         }
 
@@ -195,7 +242,7 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             "kind": "TensorReshape",
             "source": _ser_tensor_spec(node.source),
             "shape": [int(d) for d in node.shape],
-            "element_type": node.element_type,
+            "element_type": _ser_value_type(node.element_type),
             **meta,
         }
 
@@ -205,7 +252,7 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             "source": _ser_tensor_spec(node.source),
             "axes": [int(a) for a in node.axes],
             "output_shape": [int(d) for d in node.output_shape],
-            "element_type": node.element_type,
+            "element_type": _ser_value_type(node.element_type),
             **meta,
         }
 
@@ -214,12 +261,13 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
 
 def serialize_graph(graph: Graph) -> dict[str, Any]:
     """Serialize a Graph into a strict JSON-safe graph.json v2 dictionary."""
+    contracts = graph.contracts
     externals = []
     for ext in graph.externals.values():
         entry: dict[str, Any] = {
             "name": ext.name,
             "kind": "tensor" if ext.is_tensor else "scalar",
-            "type": ext.type_name,
+            "type": _ser_value_type(ext.value_type),
         }
         if ext.shape is not None:
             entry["shape"] = [int(d) for d in ext.shape]
@@ -228,14 +276,14 @@ def serialize_graph(graph: Graph) -> dict[str, Any]:
     nodes = []
     for node_id, node in graph.nodes.items():
         state = graph.node_state(node_id)
-        nodes.append(_ser_node(node, state.tag_set.all_tags(), state.unique_names))
+        nodes.append(_ser_node(node, state.tag_set.all_tags(), state.unique_names, contracts))
 
     outputs = []
     for decl in graph.outputs.values():
         out_entry: dict[str, Any] = {
             "name": decl.name,
             "ref": _ser_link(decl.ref),
-            "type": decl.type_name,
+            "type": _ser_value_type(decl.value_type),
         }
         if decl.shape is not None:
             out_entry["shape"] = [int(d) for d in decl.shape]
@@ -245,10 +293,13 @@ def serialize_graph(graph: Graph) -> dict[str, Any]:
         {"name": name, "externals": list(exts)} for name, exts in graph.trigger_groups.items()
     ]
 
-    return {
+    result: dict[str, Any] = {
         "schema_version": 2,
         "externals": externals,
         "nodes": nodes,
         "outputs": outputs,
         "trigger_groups": trigger_groups,
     }
+    if not graph.contracts.is_empty:
+        result["contracts"] = graph.contracts.to_wire()
+    return result

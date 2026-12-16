@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from tapeout.codegen.registry import ParamsSpec, RegistrySpec, docstring_literal
+from tapeout.codegen.registry import (
+    ParamsSpec,
+    RegistrySpec,
+    docstring_literal,
+    validate_python_bindings,
+)
 
 PARAM_PYTHON_TYPE: dict[str, str] = {
     "f64": "_to_b.float",
@@ -24,12 +29,18 @@ PARAM_VALIDATOR: dict[str, str] = {
 
 
 def collect_param_structs(registry: RegistrySpec) -> tuple[ParamsSpec, ...]:
-    """Return deduplicated struct ParamsSpecs across all nodes in deterministic order."""
+    """Return deduplicated struct ParamsSpecs across all types and nodes in deterministic order."""
     seen: dict[str, ParamsSpec] = {}
+    for type_spec in registry.types:
+        for np_spec in type_spec.nttp_params:
+            if np_spec.is_struct:
+                seen.setdefault(np_spec.python_struct_name, np_spec)
     for node in registry.nodes:
         if node.params is not None and node.params.is_struct:
-            sname = node.params.python_struct_name
-            seen.setdefault(sname, node.params)
+            seen.setdefault(node.params.python_struct_name, node.params)
+        for np_spec in node.nttp_params:
+            if np_spec.is_struct:
+                seen.setdefault(np_spec.python_struct_name, np_spec)
     return tuple(seen.values())
 
 
@@ -65,6 +76,7 @@ def render_param_struct(spec: ParamsSpec) -> str:
 
 def generate_params_code(registry: RegistrySpec) -> str:
     """Generate a standalone Python module defining all param structs in ``registry``."""
+    validate_python_bindings(registry)
     structs = collect_param_structs(registry)
 
     header_lines = [
