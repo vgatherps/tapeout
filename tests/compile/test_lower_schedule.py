@@ -13,7 +13,6 @@ from tapeout.ir.nodes import (
     ExternalDecl,
     NodeCall,
     OutputDecl,
-    StructuralConstant,
     TensorGather,
     TensorIndex,
     TensorReshape,
@@ -25,9 +24,12 @@ from tapeout.ir.refs import EventRef, ExternalRef, OutputRef
 from tapeout.prep import (
     DecodedParamStruct,
     GraphSnapshot,
+    NodeRegistry,
+    index_registry,
     load_registry,
     prepare_graph,
 )
+from tapeout.registry import RegistrySpec
 from tapeout.sort import ExecutionHints, FifoScheduler, restrict_to, validate_plan
 from tests.emit import REGISTRY_PATH
 from tests.prep.builders import (
@@ -215,6 +217,41 @@ def test_lower_schedule_gather_copies_triggers_and_init_copy_boundaries() -> Non
 
 
 def test_literal_is_copied_into_gather_before_its_consumer_is_constructed() -> None:
+    base_reg = load_registry(REGISTRY_PATH).spec
+    const_node = load_registry(
+        {
+            "schema_version": 2,
+            "types": [{"name": "F64", "cpp_type": "double", "kind": "builtin"}],
+            "nodes": [
+                {
+                    "name": "ConstantF64",
+                    "cpp_type": "tapeout::ConstantF64",
+                    "cpp_header": "tapeout/constant.hpp",
+                    "has_state": False,
+                    "nttp_params": [
+                        {"name": "value", "cpp_type": "double", "type": "f64"},
+                    ],
+                    "methods": [
+                        {
+                            "kind": "init",
+                            "name": "init",
+                            "is_static": True,
+                            "ports": [
+                                {
+                                    "name": "output",
+                                    "access": "write",
+                                    "kind": "scalar",
+                                    "type": "F64",
+                                    "immutable": True,
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+    ).spec.nodes[0]
+    reg = index_registry(base_reg.model_copy(update={"nodes": (*base_reg.nodes, const_node)}))
     source = OutputRef(7, "output")
     element = OutputRef(1, "element")
     snapshot = GraphSnapshot(
@@ -223,14 +260,14 @@ def test_literal_is_copied_into_gather_before_its_consumer_is_constructed() -> N
             0: NodeCall("Add", inputs=(("a", element), ("b", element))),
             1: TensorIndex(TensorSpec(OutputRef(2, "value"), (1,)), (0,), "F64"),
             2: TensorGather((source,), (1,), "F64"),
-            7: StructuralConstant("F64", 3.0),
+            7: NodeCall("ConstantF64", nttp_args=(("value", 3.0),)),
         },
         tags={nid: frozenset() for nid in (0, 1, 2, 7)},
         unique_names={nid: () for nid in (0, 1, 2, 7)},
         outputs=(OutputDecl("sum", OutputRef(0, "output"), "F64"),),
         trigger_groups=(),
     )
-    schedule = lower_schedule(prepare_graph(snapshot, load_registry(REGISTRY_PATH)))
+    schedule = lower_schedule(prepare_graph(snapshot, reg))
     assert schedule.instance_order == (7, 0)
     (copy_id,) = schedule.init_copies[1]
     copy = schedule.call_bindings[copy_id]
@@ -307,6 +344,44 @@ def test_aggregate_and_tensor_event_readers_wait_for_their_own_gather_slots() ->
         assert set(copies.values()) <= set(sched.graph.nodes[methods[name]])
 
 
+def _registry_with_constant_f64(base: RegistrySpec | None = None) -> NodeRegistry:
+    base_reg = load_registry(REGISTRY_PATH).spec if base is None else base
+    const_node = load_registry(
+        {
+            "schema_version": 2,
+            "types": [{"name": "F64", "cpp_type": "double", "kind": "builtin"}],
+            "nodes": [
+                {
+                    "name": "ConstantF64",
+                    "cpp_type": "tapeout::ConstantF64",
+                    "cpp_header": "tapeout/constant.hpp",
+                    "has_state": False,
+                    "nttp_params": [
+                        {"name": "value", "cpp_type": "double", "type": "f64"},
+                    ],
+                    "methods": [
+                        {
+                            "kind": "init",
+                            "name": "init",
+                            "is_static": True,
+                            "ports": [
+                                {
+                                    "name": "output",
+                                    "access": "write",
+                                    "kind": "scalar",
+                                    "type": "F64",
+                                    "immutable": True,
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+    ).spec.nodes[0]
+    return index_registry(base_reg.model_copy(update={"nodes": (*base_reg.nodes, const_node)}))
+
+
 def test_indexed_method_reads_keep_only_selected_sources_and_view_triggers() -> None:
     g = Graph()
     for name in ("x", "y", "clk"):
@@ -325,13 +400,13 @@ def test_indexed_method_reads_keep_only_selected_sources_and_view_triggers() -> 
     row = g.add_node(TensorReshape(TensorSpec(OutputRef(buf, "value"), (2,)), (1, 2), "F64"))
     first = pulse("first", TensorIndex(TensorSpec(OutputRef(row, "value"), (1, 2)), (0, 0), "F64"))
 
-    fixed = g.add_node(StructuralConstant("F64", 1.0))
+    fixed = g.add_node(NodeCall("ConstantF64", nttp_args=(("value", 1.0),)))
     values = g.add_node(TensorGather((OutputRef(fixed, "output"), y), (2,), "F64"))
     clocked = TensorSpec(EventRef(clk, OutputRef(values, "value")), (2,))
     view = g.add_node(TensorSlice(clocked, (DimRange(0, 1),), (1,), "F64"))
     tick = pulse("tick", TensorIndex(TensorSpec(OutputRef(view, "value"), (1,)), (0,), "F64"))
 
-    sched = lower_schedule(prepare_graph(g, load_registry(REGISTRY_PATH)))
+    sched = lower_schedule(prepare_graph(g, _registry_with_constant_f64()))
     runtime = sched.entries["all"].plan
     validate_plan(sched.propagation, sched.graph)
     validate_plan(runtime, restrict_to(sched.graph, set(runtime.all_nodes())))
@@ -350,7 +425,7 @@ def test_nested_copy_follows_column_major_views_to_initialized_slot() -> None:
     g = Graph()
     for name in ("x", "y"):
         g.declare_scalar_external(name, "F64")
-    literal = g.add_node(StructuralConstant("F64", 3.0))
+    literal = g.add_node(NodeCall("ConstantF64", nttp_args=(("value", 3.0),)))
     sources = (ExternalRef("x"), OutputRef(literal, "output"), ExternalRef("y"), ExternalRef("x"))
     buf = g.add_node(TensorGather(sources, (4,), "F64"))
     matrix = g.add_node(TensorReshape(TensorSpec(OutputRef(buf, "value"), (4,)), (2, 2), "F64"))
@@ -367,7 +442,7 @@ def test_nested_copy_follows_column_major_views_to_initialized_slot() -> None:
     outer = g.add_node(TensorGather((OutputRef(idx, "element"),), (1,), "F64"))
     g.add_output_ref("value", OutputRef(outer, "value"), type_name="F64", shape=(1,))
 
-    sched = lower_schedule(prepare_graph(g, make_registry()))
+    sched = lower_schedule(prepare_graph(g, _registry_with_constant_f64(make_registry().spec)))
     inner_id, outer_id = sched.init_copies[1]
     inner_copy = sched.call_bindings[inner_id]
     outer_copy = sched.call_bindings[outer_id]

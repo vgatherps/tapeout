@@ -21,7 +21,6 @@ from tapeout.ir.graph import Graph
 from tapeout.ir.nodes import (
     FieldAccess,
     NodeCall,
-    StructuralConstant,
     TensorGather,
     TensorIndex,
 )
@@ -67,16 +66,14 @@ def _resolve_ref(validated: ValidatedGraph, link: Link) -> Ref:
     if isinstance(node, TensorGather):
         return Ref(BufferRef(ep.node_id))
 
-    if isinstance(node, (NodeCall, StructuralConstant)):
+    if isinstance(node, NodeCall):
         return Ref(ep)
 
     raise ValueError(f"unsupported native view node {ep.node_id}: {type(node).__name__}")
 
 
-def _build_instance(validated: ValidatedGraph, nid: int) -> Instance | StructuralConstant:
+def _build_instance(validated: ValidatedGraph, nid: int) -> Instance:
     node = validated.snapshot.nodes[nid]
-    if isinstance(node, StructuralConstant):
-        return node
     assert isinstance(node, NodeCall)
     if (
         node.tensor_inputs

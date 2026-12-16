@@ -51,6 +51,56 @@ def _rich_registry_dict() -> dict[str, Any]:
         ],
         "nodes": [
             {
+                "name": "ConstantF64",
+                "cpp_type": "tapeout::ConstantF64",
+                "cpp_header": "tapeout/constant.hpp",
+                "has_state": False,
+                "nttp_params": [
+                    {"name": "value", "cpp_type": "double", "type": "f64"},
+                ],
+                "methods": [
+                    {
+                        "kind": "init",
+                        "name": "init",
+                        "is_static": True,
+                        "ports": [
+                            {
+                                "name": "output",
+                                "access": "write",
+                                "kind": "scalar",
+                                "type": "F64",
+                                "immutable": True,
+                            },
+                        ],
+                    }
+                ],
+            },
+            {
+                "name": "ConstantF32",
+                "cpp_type": "tapeout::ConstantF32",
+                "cpp_header": "tapeout/constant.hpp",
+                "has_state": False,
+                "nttp_params": [
+                    {"name": "value", "cpp_type": "float", "type": "f32"},
+                ],
+                "methods": [
+                    {
+                        "kind": "init",
+                        "name": "init",
+                        "is_static": True,
+                        "ports": [
+                            {
+                                "name": "output",
+                                "access": "write",
+                                "kind": "scalar",
+                                "type": "F32",
+                                "immutable": True,
+                            },
+                        ],
+                    }
+                ],
+            },
+            {
                 "name": "Constant",
                 "cpp_type": "ops::Constant",
                 "has_state": False,
@@ -305,6 +355,7 @@ from {pkg_import} import (
     BoolNot,
     BoolToEvent,
     ClampF64,
+    ConstantF64,
     EventLogger,
     FancyBool,
     Neg,
@@ -325,7 +376,7 @@ from tapeout import Event, Graph, order
 def _as_f64(val: F64 | float | int, graph: Graph) -> F64:
     if isinstance(val, F64):
         return val
-    return graph.add_constant(val, F64)
+    return ConstantF64(val, graph=graph)
 
 
 def add_f64(lhs: F64, rhs: F64 | float | int) -> F64:
@@ -582,7 +633,7 @@ def build() -> Graph:
 
         other = g.add_external("other", magic_pkg.F64)
         assert (px + other).ref == (other + px).ref
-        one = g.add_constant(1, magic_pkg.F64)
+        one = magic_pkg.ConstantF64(1, graph=g)
         early, late = -px, -other
         assert (late + 1).ref == (one + late).ref
         total = late + early

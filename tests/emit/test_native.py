@@ -11,7 +11,6 @@ from tapeout.emit import (
     Instance,
     Method,
     Ref,
-    StructuralConstant,
     emit_board,
 )
 from tapeout.ir.refs import ExternalRef, OutputRef
@@ -268,6 +267,8 @@ def test_runtime_and_structural_float_constants(tmp_path: Path) -> None:
 #include <tapeout/registry.hpp>
 #include <iostream>
 
+static const tapeout::RegisterFamily<tapeout::ConstantF32> const_f32{};
+static const tapeout::RegisterFamily<tapeout::ConstantF64> const_f64{};
 static const tapeout::Register<tapeout::RuntimeConstantF32> f32{};
 static const tapeout::Register<tapeout::RuntimeConstantF64> f64{};
 
@@ -275,8 +276,10 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
 """)
     spec = BoardSpec(
         instances={
-            2: StructuralConstant("F32", -0.0), 3: StructuralConstant("F64", 0.0),
-            7: Instance("RuntimeConstantF32", {}), 9: Instance("RuntimeConstantF64", {}),
+            2: Instance("ConstantF32", {}, {"value": -0.0}),
+            3: Instance("ConstantF64", {}, {"value": 0.0}),
+            7: Instance("RuntimeConstantF32", {}),
+            9: Instance("RuntimeConstantF64", {}),
         },
         externals={}, buffers={}, calls={}, events={},
         outputs={str(i): Ref(OutputRef(i, "output")) for i in (2, 3, 7, 9)},
