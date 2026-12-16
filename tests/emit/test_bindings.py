@@ -641,6 +641,38 @@ def test_structural_value_must_fit_the_registered_float_type() -> None:
         check_board(wrong, spec)
 
 
+def _parameter_board(live_id: int, dead_id: int) -> BoardSpec:
+    plan = _sequence()
+    return BoardSpec(
+        instances={live_id: Instance("Constant", {})}, dead_params=frozenset({dead_id}),
+        externals={}, buffers={}, calls={}, events={}, outputs={},
+        entries={"all": Entry(plan, ())}, propagation=plan,
+    )
+
+
+@pytest.mark.parametrize(("live_id", "dead_id"), [(0, 2**64 - 1), (2**64 - 1, 0)])
+def test_parameter_ids_accept_both_uint64_boundaries(live_id: int, dead_id: int) -> None:
+    spec = _parameter_board(live_id, dead_id)
+    spec = replace(spec, unique_names={"current": live_id, "removed": dead_id})
+    assert tuple(check_board(REGISTRY, spec).nodes) == (live_id,)
+
+
+@pytest.mark.parametrize("bad_id", [-1, 2**64, True, False, 1.5, "1"])
+def test_invalid_live_and_dead_parameter_ids_report_the_value(bad_id: Any) -> None:
+    for spec in (_parameter_board(bad_id, 2), _parameter_board(2, bad_id)):
+        with pytest.raises(ValueError, match="unsigned 64-bit") as exc:
+            check_board(REGISTRY, spec)
+        assert f"got {bad_id!r}" in str(exc.value)
+
+
+@pytest.mark.parametrize("bad_id", [True, False, 1.0])
+def test_unique_name_requires_an_integer_even_if_the_id_compares_equal(bad_id: Any) -> None:
+    spec = _parameter_board(1, 0)
+    with pytest.raises(ValueError, match="unsigned 64-bit") as exc:
+        check_board(REGISTRY, replace(spec, unique_names={"alias": bad_id}))
+    assert f"got {bad_id!r}" in str(exc.value)
+
+
 def test_parameter_metadata_cannot_redirect_unknown_or_live_ids_to_eliminated_nodes() -> None:
     spec = _structural(StructuralConstant("F64", 1.0))
     with pytest.raises(ValueError, match="eliminated parameter owner 9"):

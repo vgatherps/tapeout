@@ -1,5 +1,6 @@
 from tapeout.ir.graph import Graph, active_graph, resolve_graph
 from tapeout.ir.nodes import (
+    DecodedParamStruct,
     DimIndex,
     DimRange,
     DimSpec,
@@ -26,10 +27,11 @@ from tapeout.ir.refs import (
     data_node_id,
     data_of,
 )
-from tapeout.ir.serialize import encode_wire_json, serialize_graph
+from tapeout.ir.serialize import encode_wire_json, encode_wire_value, serialize_graph
 from tapeout.ir.tags import MutableNodeState, Tags, TagSet
 
 __all__ = [
+    "DecodedParamStruct",
     "DimIndex",
     "DimRange",
     "DimSpec",
@@ -59,6 +61,7 @@ __all__ = [
     "data_node_id",
     "data_of",
     "encode_wire_json",
+    "encode_wire_value",
     "resolve_graph",
     "serialize_graph",
 ]
