@@ -28,8 +28,8 @@ namespace detail {
 
 template <class Tag>
 inline constexpr bool is_method = false;
-template <MethodKind Kind, class Owner, FixedString Name, auto Pointer>
-inline constexpr bool is_method<Method<Kind, Owner, Name, Pointer>> = true;
+template <MethodKind Kind, class Owner, FixedString Name, class Getter>
+inline constexpr bool is_method<Method<Kind, Owner, Name, Getter>> = true;
 
 template <class... Args>
 struct PortList {
@@ -70,12 +70,13 @@ struct method_signature<R (C::*)(Args...) const &> : method_signature<R (C::*)(A
 template <class R, class C, class... Args>
 struct method_signature<R (C::*)(Args...) const & noexcept> : method_signature<R (C::*)(Args...)> {};
 
-template <class T, PortAccess Access, PortKind Kind, bool Ephemeral = false>
+template <class T, PortAccess Access, PortKind Kind, bool Ephemeral = false, bool Immutable = false>
 struct PortInfo {
     using value = T;
     static constexpr PortAccess access = Access;
     static constexpr PortKind kind = Kind;
     static constexpr bool ephemeral = Ephemeral;
+    static constexpr bool immutable = Immutable;
 };
 
 template <class F>
@@ -86,6 +87,8 @@ template <class T, FixedString Name>
 struct port_traits<Out<T, Name>> : PortInfo<T, PortAccess::write, PortKind::scalar> {};
 template <class T, FixedString Name>
 struct port_traits<EphemeralOut<T, Name>> : PortInfo<T, PortAccess::write, PortKind::scalar, true> {};
+template <class T, FixedString Name>
+struct port_traits<ConstOut<T, Name>> : PortInfo<T, PortAccess::write, PortKind::scalar, false, true> {};
 template <class T, FixedString Name>
 struct port_traits<EventIn<T, Name>> : PortInfo<T, PortAccess::read, PortKind::event_payload> {};
 template <class T, FixedString Name>
@@ -171,6 +174,86 @@ consteval bool check_param_type() {
     }
 }
 
+template <class T>
+inline constexpr auto nttp_fields = []<auto... Names, class... Types>(rfl::Literal<Names...>*, rfl::Tuple<Types*...>*) {
+    static_assert((!nttp_scalar<Types>().name.empty() && ...),
+                  "tapeout: every field of an NTTP struct must be a supported NTTP scalar");
+    static_assert((is_identifier(Names.string_view()) && ...),
+                  "tapeout: every field of a param struct is named by an ASCII identifier");
+    static_assert((!is_python_keyword(Names.string_view()) && ...),
+                  "tapeout: node short names, port names and param field names are not Python keywords");
+    return std::array<ParamField, sizeof...(Types)>{ParamField{Names.string_view(), nttp_scalar<Types>().name}...};
+}(static_cast<rfl::field_names_t<T>*>(nullptr), static_cast<rfl::internal::ptr_tuple_t<T>*>(nullptr));
+
+template <class T>
+consteval bool check_nttp_type() {
+    constexpr bool scalar = !nttp_scalar<T>().name.empty();
+    constexpr bool supported = scalar || (std::is_class_v<T> && std::is_aggregate_v<T> && requires { T{}; } &&
+                                          !requires { std::tuple_size<T>::value; });
+    static_assert(supported, "tapeout: an NTTP must be a supported NTTP scalar or a struct of supported NTTP scalars");
+    constexpr bool has_base = requires { T{rfl::internal::cpp20::any_base<T>(0)}; };
+    static_assert(!has_base, "tapeout: NTTP structs cannot have bases");
+    if constexpr (!supported || scalar || has_base) {
+        return scalar;
+    } else if constexpr (!check_cpp_type<T>()) {
+        return false;
+    } else {
+        constexpr bool short_name_ok = !is_python_keyword(unqualified(CppType<T>::name));
+        static_assert(short_name_ok, "tapeout: an NTTP struct's short name is not a Python keyword");
+        static_assert(!nttp_fields<T>.empty(), "tapeout: an NTTP struct has at least one field");
+        return short_name_ok && !nttp_fields<T>.empty();
+    }
+}
+
+template <class T>
+consteval bool is_finite_nttp_float(T v) {
+    if constexpr (std::is_floating_point_v<T>) {
+        return v == v && v <= std::numeric_limits<T>::max() && v >= std::numeric_limits<T>::lowest();
+    } else {
+        return true;
+    }
+}
+
+template <class Param>
+consteval bool check_nttp_param() {
+    using T = typename Param::type;
+    if constexpr (!check_nttp_type<T>()) {
+        return false;
+    } else {
+        constexpr auto b = Param::bounds;
+        if constexpr (b.has_probes && std::is_floating_point_v<T>) {
+            constexpr bool probes_finite = is_finite_nttp_float(b.probe0) && is_finite_nttp_float(b.probe1);
+            static_assert(probes_finite, "tapeout: NTTP floating-point probes must be finite");
+            if constexpr (!probes_finite) {
+                return false;
+            }
+        }
+        if constexpr (b.empty()) {
+            return true;
+        } else {
+            constexpr bool numeric = std::is_same_v<T, double> || std::is_same_v<T, float> ||
+                                     std::is_same_v<T, std::int64_t> || std::is_same_v<T, std::uint64_t> ||
+                                     std::is_same_v<T, std::size_t>;
+            static_assert(numeric, "tapeout: NTTP bounds are only supported on numeric scalar parameters");
+            if constexpr (!numeric) {
+                return false;
+            } else {
+                constexpr bool finite_ok = (!b.has_min_inc || is_finite_nttp_float(b.min_inc)) &&
+                                           (!b.has_min_exc || is_finite_nttp_float(b.min_exc)) &&
+                                           (!b.has_max_inc || is_finite_nttp_float(b.max_inc)) &&
+                                           (!b.has_max_exc || is_finite_nttp_float(b.max_exc));
+                static_assert(finite_ok, "tapeout: NTTP floating-point bounds must be finite");
+                return finite_ok;
+            }
+        }
+    }
+}
+
+template <class... Params>
+consteval bool check_nttp_types(std::tuple<Params...>*) {
+    return all_of(check_nttp_param<Params>()...);
+}
+
 // a structured value requires a class aggregate with at least one field, each of a value type.
 template <class T>
 consteval bool has_value_fields() {
@@ -191,7 +274,9 @@ consteval bool check_value_type() {
         constexpr std::string_view name = Value<T>::name;
         constexpr bool name_ok = is_identifier(name) && !is_python_keyword(name);
         static_assert(name_ok, "tapeout: a value type name is an ASCII identifier and not a Python keyword");
-        if constexpr (!name_ok) {
+        constexpr bool nttp_ok =
+            !CppType<T>::is_template || check_nttp_types(static_cast<nttp_params_of<T>*>(nullptr));
+        if constexpr (!name_ok || !nttp_ok) {
             return false;
         } else if constexpr (Value<T>::has_fields) {
             constexpr bool shaped = has_value_fields<T>();
@@ -205,9 +290,14 @@ consteval bool check_value_type() {
                 }(std::make_index_sequence<field_count<T>>{});
                 static_assert(no_empty_fields,
                               "tapeout: an empty value type carries no data and is not a field of a struct value type");
+                constexpr bool no_template_fields = []<std::size_t... I>(std::index_sequence<I...>) {
+                    return (!CppType<field_type<I, T>>::is_template && ...);
+                }(std::make_index_sequence<field_count<T>>{});
+                static_assert(no_template_fields,
+                              "tapeout: struct value type fields cannot be parameterized TAPEOUT_TEMPLATE value types");
                 constexpr bool named = fields_are_named<T>();
                 static_assert(named, "tapeout: every field of a struct value type is named by an ASCII identifier");
-                if constexpr (!no_empty_fields || !named) {
+                if constexpr (!no_empty_fields || !no_template_fields || !named) {
                     return false;
                 } else {
                     constexpr bool fields_ok = no_python_keyword_fields<T>();
@@ -236,8 +326,8 @@ consteval bool check_port_type() {
 template <class N, MethodKind Kind, class Sig, class... Args>
 consteval bool check_ports(PortList<Args...>) {
     constexpr bool ports = (Port<Args> && ...);
-    static_assert(ports, "tapeout: every method argument must be an In, Out, EphemeralOut, EventIn, EventOut or "
-                         "Param passed by value");
+    static_assert(ports, "tapeout: every method argument must be an In, Out, EphemeralOut, ConstOut, EventIn, "
+                         "EventOut or Param passed by value");
     if constexpr (!ports) {
         return false;
     } else {
@@ -252,25 +342,38 @@ consteval bool check_ports(PortList<Args...>) {
 
         constexpr auto params = (0 + ... + (port_traits<Args>::kind == PortKind::param));
         constexpr auto events = (0 + ... + (port_traits<Args>::kind == PortKind::event_payload));
+        constexpr bool has_const_out = (port_traits<Args>::immutable || ...);
+        constexpr bool has_mutable_out =
+            ((port_traits<Args>::access == PortAccess::write && !port_traits<Args>::immutable) || ...);
+        constexpr bool has_read = ((port_traits<Args>::access == PortAccess::read) || ...);
         constexpr bool init = Kind == MethodKind::init;
         constexpr bool event = Kind == MethodKind::event;
         constexpr bool result_ok = init ? Sig::is_static && std::is_same_v<typename Sig::result, N>
                                         : std::is_void_v<typename Sig::result>;
         constexpr bool params_ok = init ? params <= 1 : params == 0;
         constexpr bool events_ok = event ? events == 1 : events == 0;
+        constexpr bool const_out_in_init_ok = init || !has_const_out;
+        constexpr bool const_out_stateless_ok = !init || !has_const_out || std::is_empty_v<N>;
+        constexpr bool const_out_reads_ok = !init || !has_const_out || !has_read;
+        constexpr bool const_out_writes_ok = !init || !has_const_out || !has_mutable_out;
         if constexpr (init) {
             static_assert(result_ok, "tapeout: init is a static member function returning the node type");
             static_assert(params_ok, "tapeout: init takes at most one Param");
+            static_assert(const_out_stateless_ok, "tapeout: ConstOut requires a stateless node");
+            static_assert(const_out_reads_ok, "tapeout: init with ConstOut takes no read ports");
+            static_assert(const_out_writes_ok, "tapeout: init with ConstOut cannot mix mutable and immutable outputs");
         } else {
             static_assert(result_ok, "tapeout: compute and event return void");
             static_assert(params_ok, "tapeout: Param appears only in init");
+            static_assert(const_out_in_init_ok, "tapeout: ConstOut appears only in init");
         }
         if constexpr (event) {
             static_assert(events_ok, "tapeout: an event method takes exactly one EventIn");
         } else {
             static_assert(events_ok, "tapeout: init and compute take no EventIn");
         }
-        if constexpr (!allowed || !unique || !result_ok || !params_ok || !events_ok) {
+        if constexpr (!allowed || !unique || !result_ok || !params_ok || !events_ok || !const_out_in_init_ok ||
+                      !const_out_stateless_ok || !const_out_reads_ok || !const_out_writes_ok) {
             return false;
         } else {
             return all_of(check_port_type<Args>()...);
@@ -323,6 +426,7 @@ struct PortFact {
     const void* type;
     std::size_t method;
     bool ephemeral;
+    bool immutable;
 };
 
 template <class... Ms>
@@ -332,7 +436,8 @@ consteval auto all_port_facts() {
     std::size_t method = 0;
     auto append = [&]<class... Args>(PortList<Args...>) {
         ((facts[next++] = {Args::port_name, port_traits<Args>::access, port_traits<Args>::kind,
-                           &type_tag<typename port_traits<Args>::value>, method, port_traits<Args>::ephemeral}), ...);
+                           &type_tag<typename port_traits<Args>::value>, method, port_traits<Args>::ephemeral,
+                           port_traits<Args>::immutable}), ...);
         ++method;
     };
     (append(ports_of<Ms>{}), ...);
@@ -341,7 +446,9 @@ consteval auto all_port_facts() {
 
 struct ValueFact {
     std::string_view name;
+    std::string_view cpp_type;
     const void* type;
+    bool is_template;
 };
 
 // Visit nested fields once per distinct type. Parameters have their own names, separate from graph values.
@@ -351,11 +458,15 @@ constexpr bool unique_value_name(std::vector<ValueFact>& seen) {
         if (entry.type == &type_tag<T>) {
             return true;
         }
+        if (entry.is_template && CppType<T>::is_template && entry.cpp_type == CppType<T>::name &&
+            entry.name == Value<T>::name) {
+            return true;
+        }
         if (entry.name == Value<T>::name) {
             return false;
         }
     }
-    seen.push_back({Value<T>::name, &type_tag<T>});
+    seen.push_back({Value<T>::name, CppType<T>::name, &type_tag<T>, CppType<T>::is_template});
     if constexpr (Value<T>::has_fields) {
         return [&]<std::size_t... I>(std::index_sequence<I...>) {
             return (unique_value_name<field_type<I, T>>(seen) && ...);
@@ -413,7 +524,42 @@ consteval bool any_cross_method_pair(const Facts& facts, Pred pred) {
     return false;
 }
 
-template <class... Ms>
+template <class... Params, std::size_t M>
+consteval bool nttp_collides_with_ports(std::tuple<Params...>*, const std::array<PortFact, M>& ports) {
+    constexpr std::array<std::string_view, sizeof...(Params)> names{Params::name...};
+    for (const std::string_view name : names) {
+        for (const auto& port : ports) {
+            if (port.name == name) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+template <std::size_t I, class T>
+struct ConstOutSlot {
+    T value;
+    constexpr ConstOutSlot() : value(Value<T>::invalid()) {}
+};
+
+template <class Seq, class... Ts>
+struct ConstOutStorage;
+
+template <std::size_t... I, class... Ts>
+struct ConstOutStorage<std::index_sequence<I...>, Ts...> : ConstOutSlot<I, Ts>... {};
+
+template <class Tag, class... Ports>
+consteval bool eval_const_out_init(PortList<Ports...>) {
+    ConstOutStorage<std::index_sequence_for<Ports...>, typename port_traits<Ports>::value...> storage{};
+    [&]<std::size_t... I>(std::index_sequence<I...>) {
+        (void)Tag::pointer(
+            Ports{static_cast<ConstOutSlot<I, typename port_traits<Ports>::value>&>(storage).value}...);
+    }(std::index_sequence_for<Ports...>{});
+    return true;
+}
+
+template <class N, class... Ms>
 consteval bool check_across() {
     constexpr std::array<MethodFact, sizeof...(Ms)> listed{method_fact<Ms>()...};
     constexpr bool repeated = any_pair(listed, [](const MethodFact& a, const MethodFact& b) {
@@ -437,6 +583,19 @@ consteval bool check_across() {
                 return false;
             } else {
                 constexpr auto ports = all_port_facts<Ms...>();
+                constexpr bool nttp_port_collision =
+                    nttp_collides_with_ports(static_cast<nttp_params_of<N>*>(nullptr), ports);
+                static_assert(!nttp_port_collision,
+                              "tapeout: NTTP parameter names must not collide with port names");
+                constexpr bool any_const_out = [&] {
+                    for (const auto& port : ports) {
+                        if (port.immutable) return true;
+                    }
+                    return false;
+                }();
+                constexpr bool const_out_only_init = !any_const_out || sizeof...(Ms) == 1;
+                static_assert(const_out_only_init,
+                              "tapeout: a node with ConstOut lists only init in tapeout_methods");
                 constexpr bool same_event = any_cross_method_pair(ports, [](const PortFact& a, const PortFact& b) {
                     return a.kind == PortKind::event_payload && b.kind == PortKind::event_payload && a.name == b.name;
                 });
@@ -447,7 +606,8 @@ consteval bool check_across() {
                 static_assert(!param_reused, "tapeout: the Param port's name is not used by a port of another method");
                 constexpr bool inconsistent = any_cross_method_pair(ports, [](const PortFact& a, const PortFact& b) {
                     return a.name == b.name && a.kind != PortKind::param && b.kind != PortKind::param &&
-                           (a.access != b.access || a.kind != b.kind || a.type != b.type || a.ephemeral != b.ephemeral);
+                           (a.access != b.access || a.kind != b.kind || a.type != b.type || a.ephemeral != b.ephemeral ||
+                            a.immutable != b.immutable);
                 });
                 static_assert(same_event || param_reused || !inconsistent,
                               "tapeout: a port name has one access, kind, value type and ephemeral setting across "
@@ -457,7 +617,14 @@ consteval bool check_across() {
                 });
                 static_assert(!ephemeral_shared,
                               "tapeout: an EphemeralOut port has one writer; use Out for a port with several writers");
-                return !same_event && !param_reused && !inconsistent && !ephemeral_shared;
+                constexpr bool ok = !nttp_port_collision && const_out_only_init && !same_event && !param_reused &&
+                                    !inconsistent && !ephemeral_shared;
+                if constexpr (ok && any_const_out) {
+                    using InitTag = std::tuple_element_t<0, std::tuple<Ms...>>;
+                    return eval_const_out_init<InitTag>(ports_of<InitTag>{});
+                } else {
+                    return ok;
+                }
             }
         }
     }
@@ -490,7 +657,7 @@ consteval bool check_methods(methods<Ms...>) {
     if constexpr (sizeof...(Ms) == 0 || inits > 1 || computes > 1 || !can_initialize || !each) {
         return false;
     } else {
-        return check_across<Ms...>();
+        return check_across<N, Ms...>();
     }
 }
 
@@ -512,7 +679,8 @@ consteval bool check_node() {
             static_assert(short_name_ok,
                           "tapeout: node short names, port names and param field names are not Python keywords");
             static_assert(std::is_nothrow_destructible_v<N>, "tapeout: a node type is destructible without throwing");
-            if constexpr (!short_name_ok || !std::is_nothrow_destructible_v<N>) {
+            constexpr bool nttp_ok = detail::check_nttp_types(static_cast<detail::nttp_params_of<N>*>(nullptr));
+            if constexpr (!short_name_ok || !std::is_nothrow_destructible_v<N> || !nttp_ok) {
                 return false;
             } else {
                 return detail::check_methods<N>(typename N::tapeout_methods{});

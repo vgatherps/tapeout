@@ -22,6 +22,13 @@ struct Register {
     Register& operator=(const Register&) = delete;
 };
 
+template <template <auto...> class Template>
+struct RegisterFamily {
+    RegisterFamily() { add_entry(&tapeout::describe_family<Template>); }
+    RegisterFamily(const RegisterFamily&) = delete;
+    RegisterFamily& operator=(const RegisterFamily&) = delete;
+};
+
 struct RegistryResult {
     std::string json;
     std::string error;

@@ -307,14 +307,14 @@ class _GraphValidator:
                 node_id=node_id,
                 port=port,
             )
-        if port_spec.dims is None or any(d is None for d in port_spec.dims):
+        if port_spec.dims is None or any(not isinstance(d, int) for d in port_spec.dims):
             raise GraphValidationError(
                 f"active tensor {context} is missing a complete concrete static shape "
                 f"(got dims={port_spec.dims!r})",
                 node_id=node_id,
                 port=port,
             )
-        concrete = tuple(d for d in port_spec.dims if d is not None)
+        concrete = tuple(d for d in port_spec.dims if isinstance(d, int))
         self._validate_tensor_shape(
             concrete,
             type_name=port_spec.type,
