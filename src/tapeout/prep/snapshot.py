@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass, field
+from itertools import chain
 from types import MappingProxyType
 from typing import Annotated, Any, Literal
 
@@ -33,6 +34,7 @@ from tapeout.ir.nodes import (
 )
 from tapeout.ir.refs import EventRef, ExternalRef, OutputRef
 from tapeout.prep.errors import GraphLoadError
+from tapeout.registry import U64_MAX
 from tapeout.registry._json import loads_strict_json
 
 SUPPORTED_GRAPH_SCHEMA_VERSION = 2
@@ -63,9 +65,11 @@ class GraphSnapshot:
             if ext.name in by_name:
                 raise GraphLoadError(f"duplicate external {ext.name!r}")
             by_name[ext.name] = ext
-        for nid in self.nodes:
-            if isinstance(nid, bool) or not isinstance(nid, int) or nid < 0:
-                raise GraphLoadError(f"node IDs must be non-negative ints, got {nid!r}")
+        for nid in chain(self.nodes, self.dead_params):
+            if isinstance(nid, bool) or not isinstance(nid, int) or not 0 <= nid <= U64_MAX:
+                raise GraphLoadError(
+                    "node IDs in nodes and dead_params must be unsigned 64-bit integers, not bools"
+                )
         object.__setattr__(
             self, "nodes", MappingProxyType({nid: self.nodes[nid] for nid in sorted(self.nodes)})
         )
