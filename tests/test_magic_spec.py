@@ -57,7 +57,7 @@ def _rich_registry_dict() -> dict[str, Any]:
                 "params": {
                     "cpp_type": "ops::ConstantInit",
                     "type": "struct",
-                    "fields": [{"name": "value", "type": "f64"}],
+                    "fields": [{"name": "value", "type": "f64", "cpp_type": "double"}],
                 },
                 "methods": [
                     {

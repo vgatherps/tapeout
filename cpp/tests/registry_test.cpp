@@ -4,6 +4,7 @@
 #include "nodes/basic.hpp"
 #include "nodes/overloads.hpp"
 
+#include <tapeout/constant.hpp>
 #include <tapeout/registry.hpp>
 
 #include <nlohmann/json.hpp>
@@ -76,7 +77,7 @@ std::string read_golden() {
 }
 
 tapeout::NodeDesc node(std::string name, std::string cpp_type) {
-    return {std::move(name), std::move(cpp_type), "nodes/test.hpp", false, {}, {}, {}};
+    return {std::move(name), std::move(cpp_type), "nodes/test.hpp", false, {}, {}, {}, {}};
 }
 
 }  // namespace
@@ -368,3 +369,180 @@ TEST_CASE("disagreeing ownership or assignment capabilities must not depend on r
     CHECK(result.error.find(second.value_types[0].copy_assignable ? "b.hpp" : "not copy assignable") !=
           std::string::npos);
 }
+
+namespace registry_family_fixture {
+
+template <std::size_t N>
+struct Vec {
+    std::array<double, N> data{};
+    bool valid = false;
+};
+
+}  // namespace registry_family_fixture
+
+template <std::size_t N>
+struct tapeout::ValueSpec<registry_family_fixture::Vec<N>> {
+    static constexpr registry_family_fixture::Vec<N> invalid() noexcept { return {}; }
+    static constexpr void invalidate(registry_family_fixture::Vec<N>& v) noexcept { v.valid = false; }
+    static constexpr bool is_valid(const registry_family_fixture::Vec<N>& v) noexcept { return v.valid; }
+};
+
+template <std::size_t N>
+struct tapeout::AlwaysLoadable<registry_family_fixture::Vec<N>> : std::true_type {};
+
+TAPEOUT_TEMPLATE(registry_family_fixture::Vec, "registry_test.cpp",
+                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>);
+
+namespace registry_family_fixture {
+
+struct WindowCfg {
+    std::size_t window;
+    double scale;
+};
+
+template <WindowCfg Cfg>
+struct CfgBuf {
+    std::array<double, Cfg.window> data{};
+    bool valid = false;
+};
+
+}  // namespace registry_family_fixture
+
+TAPEOUT_TYPE(registry_family_fixture::WindowCfg, "registry_test.cpp");
+
+template <registry_family_fixture::WindowCfg Cfg>
+struct tapeout::ValueSpec<registry_family_fixture::CfgBuf<Cfg>> {
+    static constexpr registry_family_fixture::CfgBuf<Cfg> invalid() noexcept { return {}; }
+    static constexpr void invalidate(registry_family_fixture::CfgBuf<Cfg>& v) noexcept { v.valid = false; }
+    static constexpr bool is_valid(const registry_family_fixture::CfgBuf<Cfg>& v) noexcept { return v.valid; }
+};
+
+template <registry_family_fixture::WindowCfg Cfg>
+struct tapeout::AlwaysLoadable<registry_family_fixture::CfgBuf<Cfg>> : std::true_type {};
+
+TAPEOUT_TEMPLATE(registry_family_fixture::CfgBuf, "registry_test.cpp",
+                 tapeout::Nttp<registry_family_fixture::WindowCfg, "cfg",
+                               tapeout::probes(registry_family_fixture::WindowCfg{2, 1.0},
+                                               registry_family_fixture::WindowCfg{3, 2.0})>);
+
+namespace registry_family_fixture {
+
+template <std::size_t N, std::size_t Window>
+struct RollingVec {
+    std::array<double, N * Window> history{};
+    void compute(tapeout::In<Vec<N>, "x"> x, tapeout::Out<Vec<N>, "out"> out) { out.set(*x); }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, RollingVec, compute)>;
+};
+
+template <std::size_t N>
+struct FixedAndStructPort {
+    static void compute(tapeout::In<Vec<N>, "dyn"> dyn,
+                        tapeout::In<Vec<4>, "fixed"> fixed,
+                        tapeout::Out<CfgBuf<WindowCfg{3, 2.5}>, "out"> out) {
+        (void)dyn;
+        (void)fixed;
+        out.set(CfgBuf<WindowCfg{3, 2.5}>{{}, true});
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, FixedAndStructPort, compute)>;
+};
+
+template <std::size_t N>
+struct BadOffset {
+    static void compute(tapeout::In<Vec<N>, "x"> x, tapeout::Out<Vec<N + 1>, "out"> out) {
+        (void)x;
+        out.set(Vec<N + 1>{});
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, BadOffset, compute)>;
+};
+
+}  // namespace registry_family_fixture
+
+TAPEOUT_TEMPLATE(registry_family_fixture::RollingVec, "registry_test.cpp",
+                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>,
+                 tapeout::Nttp<std::size_t, "window", tapeout::min_inc<std::size_t>(1)>);
+TAPEOUT_TEMPLATE(registry_family_fixture::FixedAndStructPort, "registry_test.cpp",
+                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>);
+TAPEOUT_TEMPLATE(registry_family_fixture::BadOffset, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
+
+TEST_CASE("nttp_params, family contract, and immutable ConstOut serialize to v2 registry JSON") {
+    const auto desc = tapeout::describe_family<tapeout::ConstantF64>();
+    const auto result = tapeout::registry_json({&desc, 1});
+    REQUIRE(result.error.empty());
+    const auto doc = nlohmann::json::parse(result.json);
+    REQUIRE(doc["nodes"].size() == 1);
+    const auto& node_json = doc["nodes"][0];
+    CHECK(node_json["name"] == "ConstantF64");
+    CHECK(node_json["cpp_type"] == "tapeout::ConstantF64");
+    CHECK_FALSE(node_json.contains("params"));
+    CHECK(node_json["nttp_params"] ==
+          nlohmann::json::array({{{"name", "value"},
+                                  {"cpp_type", "double"},
+                                  {"type", "f64"},
+                                  {"source", "explicit"}}}));
+    const auto& ports = node_json["methods"][0]["ports"];
+    REQUIRE(ports.size() == 1);
+    CHECK(ports[0] == nlohmann::json{{"name", "output"},
+                                     {"access", "write"},
+                                     {"kind", "scalar"},
+                                     {"type", "F64"},
+                                     {"immutable", true}});
+
+    const std::string size_t_cpp{tapeout::detail::nttp_scalar<std::size_t>().cpp_type};
+    const auto rolling = tapeout::describe_family<registry_family_fixture::RollingVec>();
+    const auto rolling_res = tapeout::registry_json({&rolling, 1});
+    REQUIRE(rolling_res.error.empty());
+    const auto rdoc = nlohmann::json::parse(rolling_res.json);
+    REQUIRE(rdoc["types"].size() == 1);
+    CHECK(rdoc["types"][0]["name"] == "Vec");
+    CHECK(rdoc["types"][0]["nttp_params"] ==
+          nlohmann::json::array({{{"name", "n"},
+                                  {"cpp_type", size_t_cpp},
+                                  {"type", "u64"},
+                                  {"bounds", {{"min_inc", 1}}}}}));
+    const auto& rnode = rdoc["nodes"][0];
+    CHECK(rnode["nttp_params"] ==
+          nlohmann::json::array({{{"name", "n"},
+                                  {"cpp_type", size_t_cpp},
+                                  {"type", "u64"},
+                                  {"source", "inferred"},
+                                  {"bounds", {{"min_inc", 1}}}},
+                                 {{"name", "window"},
+                                  {"cpp_type", size_t_cpp},
+                                  {"type", "u64"},
+                                  {"source", "explicit"},
+                                  {"bounds", {{"min_inc", 1}}}}}));
+    CHECK(rnode["methods"][0]["ports"][0]["type_args"] ==
+          nlohmann::json::array({{{"kind", "parameter"}, {"value", "n"}}}));
+    CHECK(rnode["methods"][0]["ports"][1]["type_args"] ==
+          nlohmann::json::array({{{"kind", "parameter"}, {"value", "n"}}}));
+
+    const auto fixed_node = tapeout::describe_family<registry_family_fixture::FixedAndStructPort>();
+    const auto fixed_res = tapeout::registry_json({&fixed_node, 1});
+    REQUIRE(fixed_res.error.empty());
+    const auto fdoc = nlohmann::json::parse(fixed_res.json);
+    const auto& fnode = fdoc["nodes"][0];
+    CHECK(fnode["methods"][0]["ports"][0]["type_args"] ==
+          nlohmann::json::array({{{"kind", "parameter"}, {"value", "n"}}}));
+    CHECK(fnode["methods"][0]["ports"][1]["type_args"] ==
+          nlohmann::json::array({{{"kind", "literal"}, {"value", {{"kind", "u64"}, {"value", 4}}}}}));
+    CHECK(fnode["methods"][0]["ports"][2]["type_args"] ==
+          nlohmann::json::array({{{"kind", "literal"},
+                                  {"value",
+                                   {{"kind", "struct"},
+                                    {"value",
+                                     {{"window", {{"kind", "u64"}, {"value", 3}}},
+                                      {"scale", {{"kind", "f64"}, {"value", 2.5}}}}}}}}}));
+    const auto cfg_buf_it =
+        std::find_if(fdoc["types"].begin(), fdoc["types"].end(), [](const auto& t) { return t["name"] == "CfgBuf"; });
+    REQUIRE(cfg_buf_it != fdoc["types"].end());
+    CHECK((*cfg_buf_it)["nttp_params"][0]["fields"] ==
+          nlohmann::json::array({{{"name", "window"}, {"type", "u64"}, {"cpp_type", size_t_cpp}},
+                                 {{"name", "scale"}, {"type", "f64"}, {"cpp_type", "double"}}}));
+
+    const auto bad = tapeout::describe_family<registry_family_fixture::BadOffset>();
+    const auto bad_res = tapeout::registry_json({&bad, 1});
+    CHECK(bad_res.json.empty());
+    CHECK(bad_res.error.find("unrepresentable") != std::string::npos);
+}
+
+

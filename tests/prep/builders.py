@@ -158,14 +158,28 @@ def struct_params(
     cpp_type: str,
     *fields: tuple[str, str] | tuple[str, str, ParamBounds | None],
 ) -> ParamsSpec:
+    cpp_defaults = {
+        "f64": "double",
+        "f32": "float",
+        "i64": "std::int64_t",
+        "u64": "std::uint64_t",
+        "bool": "bool",
+        "string": "std::string",
+    }
     parsed: list[ParamFieldSpec] = []
     for item in fields:
         if len(item) == 2:
             fname, ftype = item
-            parsed.append(ParamFieldSpec(name=fname, type=ftype))
+            parsed.append(
+                ParamFieldSpec(name=fname, type=ftype, cpp_type=cpp_defaults.get(ftype, ftype))
+            )
         else:
             fname, ftype, fbounds = item
-            parsed.append(ParamFieldSpec(name=fname, type=ftype, bounds=fbounds))
+            parsed.append(
+                ParamFieldSpec(
+                    name=fname, type=ftype, cpp_type=cpp_defaults.get(ftype, ftype), bounds=fbounds
+                )
+            )
     return ParamsSpec(cpp_type=cpp_type, type="struct", fields=tuple(parsed))
 
 
