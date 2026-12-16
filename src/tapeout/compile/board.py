@@ -163,7 +163,8 @@ def lower_board(
     unique_names = {
         name: nid
         for nid, names in snapshot.unique_names.items()
-        if nid in instances or nid in snapshot.dead_params
+        if nid in snapshot.dead_params
+        or (isinstance(node := snapshot.nodes[nid], NodeCall) and node.params is not None)
         for name in names
     }
 
