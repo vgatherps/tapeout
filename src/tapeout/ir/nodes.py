@@ -5,8 +5,12 @@ from __future__ import annotations
 import math
 import struct
 from collections.abc import Hashable
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
+
+from pydantic import SerializerFunctionWrapHandler, StrictStr, model_serializer
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from tapeout.ir.refs import EventRef, Link
 
@@ -91,14 +95,22 @@ class OutputDecl:
     shape: tuple[int, ...] | None = None
 
 
-@dataclass(frozen=True, slots=True)
+# Leave Pydantic's own serialization context untouched for user-defined serializers.
+_wire_dump = ContextVar("wire_dump", default=False)
+
+
+@pydantic_dataclass(frozen=True, slots=True)
 class DecodedParamStruct:
     """Immutable, hashable wire-decoded parameter struct (sorted key-value pairs)."""
 
-    fields: tuple[tuple[str, Hashable], ...]
+    fields: tuple[tuple[StrictStr, Hashable], ...]
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "fields", tuple(sorted(self.fields)))
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> Any:
+        return self.as_dict() if _wire_dump.get() else handler(self)
 
     def as_dict(self) -> dict[str, Hashable]:
         """Return a fresh dict copy of the decoded field values."""
