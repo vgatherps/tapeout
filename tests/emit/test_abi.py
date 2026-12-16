@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from tapeout.compile import compile_board, export_params_json
-from tapeout.emit import BoardSpec, Entry, Instance, Ref, StructuralConstant, emit_board
+from tapeout.emit import BoardSpec, Entry, Instance, Ref, emit_board
 from tapeout.ir import Graph, OutputRef
 from tapeout.prep import load_graph_json, load_registry
 from tapeout.registry import load_registry_schema
@@ -90,11 +90,13 @@ Configured Configured::init(tapeout::Param<Config, "config"> p, tapeout::Out<dou
 """
     registry = dump_registry(tmp_path, node + """
 #include <nodes/basic.hpp>
+#include <tapeout/constant.hpp>
 #include <tapeout/registry.hpp>
 #include <iostream>
 
 static const tapeout::Register<Configured> configured{};
 static const tapeout::Register<tapeout_test::Constant> constant{};
+static const tapeout::RegisterFamily<tapeout::ConstantF64> fixed{};
 
 int main() { return tapeout::dump_registry(std::cout, std::cerr); }
 """)
@@ -103,7 +105,7 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
         instances={
             9: Instance("Configured", {}),
             38: Instance("Constant", {}),
-            51: StructuralConstant("F64", 2.0),
+            51: Instance("ConstantF64", {}, {"value": 2.0}),
         },
         externals={},
         buffers={},

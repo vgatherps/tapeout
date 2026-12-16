@@ -7,7 +7,7 @@ import struct
 from collections.abc import Hashable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import SerializerFunctionWrapHandler, StrictStr, model_serializer
 from pydantic.dataclasses import dataclass as pydantic_dataclass
@@ -286,57 +286,6 @@ class NodeCall:
         return hash(self._identity_key())
 
 
-_CONSTANT_CPP_TYPES = {"F32": "float", "F64": "double"}
-
-
-@dataclass(frozen=True)
-class StructuralConstant:
-    """A fixed scalar value on port ``output``, without a runtime parameter or method."""
-
-    type: Literal["F32", "F64"]
-    value: float
-
-    def __post_init__(self) -> None:
-        if self.type not in _CONSTANT_CPP_TYPES:
-            raise ValueError(f"invalid structural constant type {self.type!r}")
-        value = self.value
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError("structural constant must be a finite float")
-        # Going through binary64 can round a large integer onto a binary32 midpoint.
-        # Round to the nearest 24-bit significand, breaking ties toward even.
-        if self.type == "F32" and isinstance(value, int) and value.bit_length() > 53:
-            step = 1 << (value.bit_length() - 24)
-            q, r = divmod(value, step)
-            if 2 * r > step or (2 * r == step and q % 2):
-                q += 1
-            value = q * step
-        try:
-            value = float(value)
-            if self.type == "F32":
-                value = struct.unpack(">f", struct.pack(">f", value))[0]
-        except OverflowError as exc:
-            raise ValueError(f"structural constant overflows {self.type}") from exc
-        if not math.isfinite(value):
-            raise ValueError("structural constant must be a finite float")
-        object.__setattr__(self, "value", value)
-
-    @property
-    def cpp_type(self) -> str:
-        return _CONSTANT_CPP_TYPES[self.type]
-
-    def __hash__(self) -> int:
-        return hash((self.type, self.value, math.copysign(1, self.value)))
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, StructuralConstant):
-            return NotImplemented
-        return (
-            self.type == other.type
-            and self.value == other.value
-            and math.copysign(1, self.value) == math.copysign(1, other.value)
-        )
-
-
 @dataclass(frozen=True, init=False)
 class FieldAccess:
     """Struct field projection (output port is always 'field')."""
@@ -479,7 +428,6 @@ class TensorTranspose:
 
 type GraphNode = (
     NodeCall
-    | StructuralConstant
     | FieldAccess
     | TensorIndex
     | TensorSlice

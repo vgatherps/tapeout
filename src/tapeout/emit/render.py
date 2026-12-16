@@ -1,6 +1,5 @@
 """Lower resolved calls and storage routes to addressable C++ expressions."""
 
-import struct
 from collections.abc import Mapping
 
 from tapeout.emit._cpp import (
@@ -22,7 +21,6 @@ from tapeout.emit.bindings import (
     check_board,
 )
 from tapeout.emit.storage import Chunk, plan_storage
-from tapeout.ir.nodes import StructuralConstant
 from tapeout.ir.refs import ExternalRef, OutputRef
 from tapeout.registry import (
     MethodSpec,
@@ -41,14 +39,6 @@ from tapeout.registry import (
 from tapeout.sort.types import NodeId
 
 type Root = ExternalRef | OutputRef | BufferRef
-
-
-def _constant(constant: StructuralConstant) -> str:
-    # Encode once at the target precision, preserving signed zero.
-    scalar, fmt, width = ("float", ">f", 32) if constant.type == "F32" else ("double", ">d", 64)
-    bits = int.from_bytes(struct.pack(fmt, constant.value), "big")
-    literal = f"std::uint{width}_t{{0x{bits:x}}}"
-    return f"tapeout::detail::StructuralConstant<{scalar}, {literal}>::output"
 
 
 def _render_scalar_literal(val: StructuralScalar) -> str:
@@ -423,15 +413,10 @@ class Render:
             if root in spec.in_place or root in self._values:
                 continue
             name = f"v{index}"
-            if isinstance(root, OutputRef):
-                source = spec.instances[root.node_id]
-                if isinstance(source, StructuralConstant):
-                    self._values[root] = _constant(source)
-                    continue
-                if root in self.layout.off_board:
-                    self._temps[root] = name
-                    self.init_members.append(f"{t} {name} = tapeout::Value<{t}>::invalid();")
-                    continue
+            if isinstance(root, OutputRef) and root in self.layout.off_board:
+                self._temps[root] = name
+                self.init_members.append(f"{t} {name} = tapeout::Value<{t}>::invalid();")
+                continue
             self._values[root] = f"b->{name}"
             if isinstance(root, BufferRef):
                 size = spec.buffers[root].size

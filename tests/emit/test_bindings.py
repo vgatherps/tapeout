@@ -17,9 +17,15 @@ from tapeout.emit.bindings import (
     check_board,
 )
 from tapeout.emit.storage import Access
-from tapeout.ir.nodes import StructuralConstant
 from tapeout.ir.refs import ExternalRef, OutputRef
-from tapeout.registry import MethodSpec, NodeSpec, PortSpec, ValueType, load_registry_schema
+from tapeout.registry import (
+    MethodSpec,
+    NodeSpec,
+    PortSpec,
+    RegistrySpec,
+    ValueType,
+    load_registry_schema,
+)
 from tapeout.sort.types import (
     CutContinuation,
     EventHandler,
@@ -595,50 +601,120 @@ def test_projected_copy_checks_assignability_of_the_selected_type() -> None:
         check_board(REGISTRY.model_copy(update={"types": types}), _copy_board())
 
 
-def _structural(constant: StructuralConstant) -> BoardSpec:
+def _registry_with_constants() -> RegistrySpec:
+    extra = load_registry_schema(
+        {
+            "schema_version": 2,
+            "types": [
+                {"name": "F64", "cpp_type": "double", "kind": "builtin"},
+                {"name": "F32", "cpp_type": "float", "kind": "builtin"},
+            ],
+            "nodes": [
+                {
+                    "name": "ConstantF64",
+                    "cpp_type": "tapeout::ConstantF64",
+                    "cpp_header": "tapeout/constant.hpp",
+                    "has_state": False,
+                    "nttp_params": [
+                        {"name": "value", "cpp_type": "double", "type": "f64"},
+                    ],
+                    "methods": [
+                        {
+                            "kind": "init",
+                            "name": "init",
+                            "is_static": True,
+                            "ports": [
+                                {
+                                    "name": "output",
+                                    "access": "write",
+                                    "kind": "scalar",
+                                    "type": "F64",
+                                    "immutable": True,
+                                },
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "name": "ConstantF32",
+                    "cpp_type": "tapeout::ConstantF32",
+                    "cpp_header": "tapeout/constant.hpp",
+                    "has_state": False,
+                    "nttp_params": [
+                        {"name": "value", "cpp_type": "float", "type": "f32"},
+                    ],
+                    "methods": [
+                        {
+                            "kind": "init",
+                            "name": "init",
+                            "is_static": True,
+                            "ports": [
+                                {
+                                    "name": "output",
+                                    "access": "write",
+                                    "kind": "scalar",
+                                    "type": "F32",
+                                    "immutable": True,
+                                },
+                            ],
+                        }
+                    ],
+                },
+            ],
+        }
+    )
+    f32 = extra.type_map()["F32"]
+    return REGISTRY.model_copy(
+        update={
+            "types": (*REGISTRY.types, f32),
+            "nodes": (*REGISTRY.nodes, *extra.nodes),
+        }
+    )
+
+
+def _structural(definition: str, value: Any, value_type: str = "F64") -> BoardSpec:
     literal = Ref(OutputRef(9, "output"))
     return BoardSpec(
-        instances={9: constant}, externals={}, buffers={PRICES: Buffer(constant.type, 1)},
-        events={}, outputs={"literal": literal, "gathered": Ref(PRICES)},
-        calls={COPY: Copy(literal, Ref(PRICES, 0))}, init_copies={1: (COPY,)},
-        entries={"all": Entry(_sequence(), ())}, propagation=_sequence(COPY),
+        instances={9: Instance(definition, {}, {"value": value})},
+        externals={},
+        buffers={PRICES: Buffer(value_type, 1)},
+        events={},
+        outputs={"literal": literal, "gathered": Ref(PRICES)},
+        calls={COPY: Copy(literal, Ref(PRICES, 0))},
+        init_copies={1: (COPY,)},
+        entries={"all": Entry(_sequence(), ())},
+        propagation=_sequence(COPY),
     )
 
 
 def test_structural_constants_are_immutable_values_not_parameterized_instances() -> None:
-    spec = _structural(StructuralConstant("F64", -0.0))
-    board = check_board(REGISTRY, spec)
+    registry = _registry_with_constants()
+    spec = _structural("ConstantF64", -0.0)
+    board = check_board(registry, spec)
     literal = OutputRef(9, "output")
-    assert not board.nodes and not board.methods
+    assert set(board.nodes) == {9} and not board.methods
     assert board.type_of(Ref(literal)) == ValueType.plain("F64")
     assert board.access[COPY] == Access((literal,))
     assert literal not in board.candidates
-    with pytest.raises(ValueError, match="registered method output"):
-        check_board(REGISTRY, replace(spec, in_place={literal: Ref(PRICES, 0)}))
+    with pytest.raises(ValueError, match="cannot place immutable output"):
+        check_board(registry, replace(spec, in_place={literal: Ref(PRICES, 0)}))
     with pytest.raises(ValueError, match="before construction"):
-        check_board(REGISTRY, replace(spec, init_copies={0: (COPY,)}))
+        check_board(registry, replace(spec, init_copies={0: (COPY,)}))
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf"), True, "2.0"])
 def test_structural_value_requires_a_finite_float(bad: Any) -> None:
+    registry = _registry_with_constants()
     with pytest.raises(ValueError, match="finite float"):
-        StructuralConstant("F64", bad)
+        check_board(registry, _structural("ConstantF64", bad))
 
 
 def test_structural_value_must_fit_the_registered_float_type() -> None:
-    f32 = REGISTRY.type_map()["F64"].model_copy(update={"name": "F32", "cpp_type": "float"})
-    registry = REGISTRY.model_copy(update={"types": (*REGISTRY.types, f32)})
-    constant = StructuralConstant("F32", 1.0 + 2**-25)
-    assert constant.value == 1.0
-    spec = _structural(constant)
+    registry = _registry_with_constants()
+    spec = _structural("ConstantF32", 1.0 + 2**-25, "F32")
     assert check_board(registry, spec).type_of(Ref(PRICES)) == ValueType.plain("F32")
-    with pytest.raises(ValueError, match="overflows F32"):
-        StructuralConstant("F32", 1e100)
-    wrong = REGISTRY.model_copy(
-        update={"types": (*REGISTRY.types, f32.model_copy(update={"cpp_type": "double"}))}
-    )
-    with pytest.raises(ValueError, match="structural constant type"):
-        check_board(wrong, spec)
+    with pytest.raises(ValueError, match="overflows target float"):
+        check_board(registry, _structural("ConstantF32", 1e100, "F32"))
 
 
 def _parameter_board(live_id: int, dead_id: int) -> BoardSpec:
@@ -674,11 +750,12 @@ def test_unique_name_requires_an_integer_even_if_the_id_compares_equal(bad_id: A
 
 
 def test_parameter_metadata_cannot_redirect_unknown_or_live_ids_to_eliminated_nodes() -> None:
-    spec = _structural(StructuralConstant("F64", 1.0))
+    registry = _registry_with_constants()
+    spec = _structural("ConstantF64", 1.0)
     with pytest.raises(ValueError, match="eliminated parameter owner 9"):
-        check_board(REGISTRY, replace(spec, dead_params=frozenset({9})))
+        check_board(registry, replace(spec, dead_params=frozenset({9})))
     with pytest.raises(ValueError, match="unknown node 8"):
-        check_board(REGISTRY, replace(spec, unique_names={"old": 8}))
+        check_board(registry, replace(spec, unique_names={"old": 8}))
 
 
 @pytest.mark.parametrize("size", [True, -1, 0, 2**64])
