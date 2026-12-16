@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pytest
@@ -66,8 +66,11 @@ def test_native_hashable_node_dedup() -> None:
     )
     assert c1 == c2 and hash(c1) == hash(c2)
     assert c1.params == _SampleParamModel(x=1, y="ok")
-    assert g.add_node(c1) == g.add_node(c2)
-    assert g.add_node(c1) != g.add_node(c3)
+    assert g.add_node(c1) != g.add_node(c2)
+
+    plain = g.add_node(replace(c1, params=None))
+    assert plain == g.add_node(replace(c2, params=None))
+    assert plain != g.add_node(replace(c3, params=None))
 
     # Unhashable params are rejected immediately on NodeCall construction
     with pytest.raises(TypeError, match="must be hashable"):

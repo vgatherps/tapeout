@@ -10,6 +10,7 @@ import pytest
 
 from tapeout import EventRef, Graph, NodeCall, OutputRef
 from tapeout.codegen.generate import main as codegen_cli
+from tapeout.compile import export_params
 from tapeout.emit import StructuralConstant
 from tapeout.gather import GatherCopy, plan_graph_gathers
 from tapeout.ir import TensorGather, TensorIndex, TensorSpec
@@ -57,6 +58,7 @@ def test_implicit_literal_is_not_a_runtime_assignment(ops: Any) -> None:
     g.add_output("total", total)
     runtime = ops.Constant(ops.ConstantInit(value=2.0), graph=g)
     assert runtime.ref != g.add_constant(2, ops.F64).ref
+    assert export_params(g) == [{"node_id": runtime.ref.node_id, "value": {"value": 2.0}}]
 
     wire = g.to_dict()["nodes"]
     assert wire[0] == {"kind": "StructuralConstant", "type": "F64", "value": 2.0}

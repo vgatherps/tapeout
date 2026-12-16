@@ -45,7 +45,7 @@ def test_end_to_end_generated_dsl_to_compiled_board_live_and_wire(tmp_path: Path
 
         limit = m.Constant(m.ConstantInit(value=10.0)).unique_name("limit")
         cnt = m.Counter(trigger=tick, new_value=reset, initial=8.0).unique_name("counter")
-        total = m.Add(a=cnt, b=px)
+        total = m.Add(a=cnt, b=px).unique_name("total")
         alert = m.ThresholdAlert(threshold=limit, value=total)
         logged = m.EventLogger(alert.alert)
 
@@ -60,8 +60,11 @@ def test_end_to_end_generated_dsl_to_compiled_board_live_and_wire(tmp_path: Path
     live_spec = lower_board(g, registry)
     wire_spec = lower_board(wire_snap, registry)
     assert live_spec == wire_spec
-    assert "dead_limit" in live_spec.unique_names
-    assert "dead_add" not in live_spec.unique_names
+    assert live_spec.unique_names == {
+        "dead_limit": _dead_const.ref.node_id,
+        "limit": limit.ref.node_id,
+        "counter": cnt.ref.node_id,
+    }
     assert live_spec.dead_params == frozenset({_dead_const.ref.node_id})
 
     bundle = compile_board(g, registry, name="signal_board", shared=False, chunks_per_tu=2)
@@ -149,7 +152,7 @@ def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) 
         )
     )
     m = import_generated_basic_module(tmp_path)
-    fixed = g.add_constant(2.5, m.F64)
+    fixed = g.add_constant(2.5, m.F64).unique_name("literal")
     g.add_output("fixed", fixed)
     gathered = g.add_node(
         TensorGather(
@@ -167,6 +170,7 @@ def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) 
     spec = lower_board(g, registry)
     assert OutputRef(summed, "output") in spec.in_place
     assert fixed.ref not in spec.in_place
+    assert not spec.unique_names
     assert spec == lower_board(load_graph_json(g.to_json()), registry)
 
     bundle = compile_board(g, registry, name="gather_board", shared=False)

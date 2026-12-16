@@ -378,7 +378,7 @@ def test_generate_bundle_from_real_cpp_basic_registry(tmp_path: Path) -> None:
         # 1-arg nodes accept BOTH positional and keyword (with exact C++ param port name)
         thresh = m.Constant(init_cfg)
         thresh_kw = m.Constant(init_data=m.ConstantInit(value=100.0))
-        assert thresh.ref == thresh_kw.ref
+        assert thresh.ref != thresh_kw.ref
 
         summed = m.Add(a=px, b=thresh)
         # Multi-arg nodes remain strictly keyword-only
@@ -432,10 +432,12 @@ def test_generate_bundle_from_real_cpp_basic_registry(tmp_path: Path) -> None:
 
     serialized = json.loads(g.to_json())
     assert serialized["schema_version"] == 2
-    add_node = serialized["nodes"][1]
+    assert serialized["nodes"][0]["params"] == {"value": 100.0}
+    assert serialized["nodes"][1]["params"] == {"value": 100.0}
+    add_node = serialized["nodes"][2]
     assert add_node["definition"] == "Add"
     assert add_node["inputs"]["a"] == {"ext": "px"}
-    assert serialized["nodes"][0]["params"] == {"value": 100.0}
+    assert add_node["inputs"]["b"] == {"node": 0, "port": "output"}
 
 
 def test_generated_bundle_split_empty_and_shadowing_pass_strict_mypy_and_ruff(

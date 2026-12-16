@@ -237,14 +237,18 @@ class Graph:
         for link in _iter_node_links(node):
             self._validate_link(link)
 
-        existing = self._dedup.get(node)
-        if existing is not None:
-            return existing
+        # Each parameterized call owns a separate runtime assignment.
+        dedup = not isinstance(node, NodeCall) or node.params is None
+        if dedup:
+            existing = self._dedup.get(node)
+            if existing is not None:
+                return existing
         node_id = self._next_node_id
         self._next_node_id += 1
         self._nodes[node_id] = node
         self._node_states[node_id] = MutableNodeState()
-        self._dedup[node] = node_id
+        if dedup:
+            self._dedup[node] = node_id
         return node_id
 
     # ------------------------------------------------------------------
