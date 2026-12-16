@@ -91,6 +91,29 @@ class OutputDecl:
     shape: tuple[int, ...] | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class DecodedParamStruct:
+    """Immutable, hashable wire-decoded parameter struct (sorted key-value pairs)."""
+
+    fields: tuple[tuple[str, Hashable], ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "fields", tuple(sorted(self.fields)))
+
+    def as_dict(self) -> dict[str, Hashable]:
+        """Return a fresh dict copy of the decoded field values."""
+        return dict(self.fields)
+
+    def __getitem__(self, key: str) -> Hashable:
+        for k, v in self.fields:
+            if k == key:
+                return v
+        raise KeyError(key)
+
+    def __contains__(self, key: object) -> bool:
+        return any(k == key for k, _ in self.fields)
+
+
 @dataclass(frozen=True)
 class NodeCall:
     """Immutable, hashable invocation of a registered C++ node definition.

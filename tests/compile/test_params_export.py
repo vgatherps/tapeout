@@ -31,6 +31,20 @@ from tests.emit import REGISTRY_PATH, compile_cpp
 from tests.prep.builders import import_generated_basic_module
 
 
+def test_live_decoded_constant_params_survive_graph_json_round_trip() -> None:
+    g = Graph()
+    node_id = g.add_node(
+        NodeCall(definition="Constant", params=DecodedParamStruct((("value", 5.0),)))
+    )
+    g.add_output_ref("out", OutputRef(node_id, "output"), type_name="F64")
+
+    graph_json = g.to_json()
+    assert json.loads(graph_json)["nodes"][node_id]["params"] == {"value": 5.0}
+    live_json = export_params_json(g)
+    assert json.loads(live_json) == [{"node_id": node_id, "value": {"value": 5.0}}]
+    assert export_params_json(load_graph_json(graph_json)) == live_json
+
+
 def test_export_params_json_matches_live_wire_and_post_dce_snapshots(tmp_path: Path) -> None:
     m = import_generated_basic_module(tmp_path, "_tapeout_compile_params_basic")
     reg = load_registry(REGISTRY_PATH)
