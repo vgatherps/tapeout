@@ -87,7 +87,11 @@ def test_registry_identifies_headers_and_write_only_outputs() -> None:
 _COMPUTE = {"kind": "compute", "name": "run"}
 _INIT = {"kind": "init", "name": "setup"}
 _NODE = {"name": "Read", "cpp_type": "Read", "methods": [_COMPUTE]}
-_CONFIG = {"cpp_type": "Config", "type": "struct", "fields": [{"name": "x", "type": "i64"}]}
+_CONFIG = {
+    "cpp_type": "Config",
+    "type": "struct",
+    "fields": [{"name": "x", "type": "i64", "cpp_type": "std::int64_t"}],
+}
 _PARAM_INIT = {
     **_INIT, "ports": [{"name": "cfg", "access": "read", "kind": "param", "type": "struct"}],
 }
@@ -102,7 +106,6 @@ def test_python_registry_uses_shared_defaults_without_headers() -> None:
             "schema_version": 2,
             "types": [{**_F64, "fields": None}],
             "nodes": [node],
-            "other": [],
         }
     )
     value = registry.types[0]
@@ -111,6 +114,15 @@ def test_python_registry_uses_shared_defaults_without_headers() -> None:
     assert read.cpp_header is None
     assert read.params is not None and read.params.cpp_header is None
     assert read.methods[1].event_port == "tick"
+    with pytest.raises(ValueError, match="other"):
+        load_registry(
+            {
+                "schema_version": 2,
+                "types": [{**_F64, "fields": None}],
+                "nodes": [node],
+                "other": [],
+            }
+        )
 
 
 @pytest.mark.parametrize(
@@ -140,7 +152,7 @@ def test_value_and_param_fields_require_python_names(name: str | None, error: st
     with pytest.raises(ValueError, match=error):
         load_registry({"schema_version": 2, "types": [_F64, quote], "nodes": []})
 
-    params = {**_CONFIG, "fields": [{"name": name, "type": "i64"}]}
+    params = {**_CONFIG, "fields": [{"name": name, "type": "i64", "cpp_type": "std::int64_t"}]}
     node = {**_NODE, "params": params, "methods": [_PARAM_INIT]}
     with pytest.raises(ValueError, match=error):
         load_registry({"schema_version": 2, "types": [], "nodes": [node]})
@@ -182,7 +194,7 @@ def test_duplicate_cpp_value_type() -> None:
                 "params": {
                     **_CONFIG,
                     "cpp_header": "cfg.hpp",
-                    "fields": [{"name": "x", "type": "f64", "doc": 1}],
+                    "fields": [{"name": "x", "type": "f64", "cpp_type": "double", "doc": 1}],
                 },
                 "methods": [_PARAM_INIT],
             },
@@ -259,7 +271,7 @@ def test_public_aliases_and_method_order_survive_loading() -> None:
         "has_state": True,
         "params": {
             "cpp_type": "user::ConfigAlias", "cpp_header": "user/config.hpp", "type": "struct",
-            "fields": [{"name": "factor", "type": "f64"}],
+            "fields": [{"name": "factor", "type": "f64", "cpp_type": "double"}],
         },
         "methods": [
             {
@@ -498,7 +510,7 @@ def test_generated_bundle_split_empty_and_shadowing_pass_strict_mypy_and_ruff(
                 "params": {
                     "cpp_type": "user::UserCfg",
                     "type": "struct",
-                    "fields": [{"name": "enabled", "type": "bool"}],
+                    "fields": [{"name": "enabled", "type": "bool", "cpp_type": "bool"}],
                 },
                 "methods": [
                     {
@@ -672,11 +684,11 @@ def test_open_set_custom_struct_types_overflow_and_sink(tmp_path: Path) -> None:
                     "cpp_header": "trading/config.hpp",
                     "type": "struct",
                     "fields": [
-                        {"name": "count", "type": "u64"},
-                        {"name": "delta", "type": "i64"},
-                        {"name": "scale", "type": "f32"},
-                        {"name": "enabled", "type": "bool"},
-                        {"name": "label", "type": "string"},
+                        {"name": "count", "type": "u64", "cpp_type": "std::uint64_t"},
+                        {"name": "delta", "type": "i64", "cpp_type": "std::int64_t"},
+                        {"name": "scale", "type": "f32", "cpp_type": "float"},
+                        {"name": "enabled", "type": "bool", "cpp_type": "bool"},
+                        {"name": "label", "type": "string", "cpp_type": "std::string"},
                     ],
                 },
                 "methods": [
@@ -877,7 +889,7 @@ def test_registry_validation_rejects_collisions_templates_and_invalid_ports() ->
                             "cpp_type": "ns::Foo",
                             "cpp_header": "foo.hpp",
                             "type": "struct",
-                            "fields": [{"name": "enabled", "type": "bool"}],
+                            "fields": [{"name": "enabled", "type": "bool", "cpp_type": "bool"}],
                         },
                         "methods": [
                             {
@@ -913,7 +925,9 @@ def test_registry_validation_rejects_collisions_templates_and_invalid_ports() ->
                             "cpp_type": "ns::BadCfg",
                             "cpp_header": "config.hpp",
                             "type": "struct",
-                            "fields": [{"name": "model_config", "type": "f64"}],
+                            "fields": [
+                                {"name": "model_config", "type": "f64", "cpp_type": "double"}
+                            ],
                         },
                         "methods": [
                             {

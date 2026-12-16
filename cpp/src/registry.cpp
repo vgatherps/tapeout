@@ -69,9 +69,68 @@ std::string_view port_kind_name(PortKind kind) {
     return {};
 }
 
+Json scalar_payload_json(const NttpScalarVal& val) {
+    if (val.type == "f64") return Json(val.f64_val);
+    if (val.type == "f32") return Json(static_cast<double>(val.f32_val));
+    if (val.type == "i64") return Json(val.i64_val);
+    if (val.type == "u64") return Json(val.u64_val);
+    if (val.type == "bool") return Json(val.bool_val);
+    return Json();
+}
+
+Json to_tagged_json(const NttpScalarVal& val) {
+    return Json{{"kind", val.type}, {"value", scalar_payload_json(val)}};
+}
+
+Json to_tagged_json(const NttpValueDesc& val) {
+    if (val.type != "struct") {
+        return to_tagged_json(val.scalar);
+    }
+    Json obj = Json::object();
+    for (const auto& [name, field_val] : val.fields) {
+        obj[name] = to_tagged_json(field_val);
+    }
+    return Json{{"kind", "struct"}, {"value", std::move(obj)}};
+}
+
+Json to_json(const ParamBoundsDesc& bounds) {
+    Json obj = Json::object();
+    if (bounds.min_inc) obj["min_inc"] = scalar_payload_json(*bounds.min_inc);
+    if (bounds.min_exc) obj["min_exc"] = scalar_payload_json(*bounds.min_exc);
+    if (bounds.max_inc) obj["max_inc"] = scalar_payload_json(*bounds.max_inc);
+    if (bounds.max_exc) obj["max_exc"] = scalar_payload_json(*bounds.max_exc);
+    return obj;
+}
+
+Json to_json(const NttpParamDesc& param, bool include_source) {
+    Json obj{{"name", param.name}, {"cpp_type", param.schema.cpp_type}, {"type", param.schema.type}};
+    if (include_source) {
+        obj["source"] = param.source;
+    }
+    if (param.bounds) {
+        obj["bounds"] = to_json(*param.bounds);
+    }
+    if (param.schema.type == "struct") {
+        obj["cpp_header"] = param.schema.cpp_header;
+        Json fields = Json::array();
+        for (const ParamFieldDesc& field : param.schema.fields) {
+            fields.push_back(Json{{"name", field.name}, {"type", field.type}, {"cpp_type", field.cpp_type}});
+        }
+        obj["fields"] = std::move(fields);
+    }
+    return obj;
+}
+
 Json to_json(const TypeDesc& type) {
     Json obj{{"name", type.name}, {"cpp_type", type.cpp_type}, {"cpp_header", type.cpp_header},
              {"copy_assignable", type.copy_assignable}, {"kind", type.kind}};
+    if (!type.nttp_params.empty()) {
+        Json nttps = Json::array();
+        for (const NttpParamDesc& param : type.nttp_params) {
+            nttps.push_back(to_json(param, false));
+        }
+        obj["nttp_params"] = std::move(nttps);
+    }
     if (type.kind == "struct") {
         Json fields = Json::array();
         for (const TypeFieldDesc& field : type.fields) {
@@ -83,7 +142,16 @@ Json to_json(const TypeDesc& type) {
 }
 
 std::string type_label(const TypeDesc& type) {
-    std::string label = type.cpp_type + " (" + type.kind;
+    std::string label = type.cpp_type;
+    if (!type.nttp_params.empty()) {
+        label += "<";
+        for (std::size_t i = 0; i < type.nttp_params.size(); ++i) {
+            if (i > 0) label += ", ";
+            label += type.nttp_params[i].name + ": " + type.nttp_params[i].schema.type;
+        }
+        label += ">";
+    }
+    label += " (" + type.kind;
     for (std::size_t i = 0; i < type.fields.size(); ++i) {
         label += i == 0 ? ": " : ", ";
         label += type.fields[i].name + " " + type.fields[i].type;
@@ -97,11 +165,24 @@ Json to_json(const ParamsDesc& params) {
         obj["cpp_header"] = params.cpp_header;
         Json fields = Json::array();
         for (const ParamFieldDesc& field : params.fields) {
-            fields.push_back(Json{{"name", field.name}, {"type", field.type}});
+            fields.push_back(Json{{"name", field.name}, {"type", field.type}, {"cpp_type", field.cpp_type}});
         }
         obj["fields"] = std::move(fields);
     }
     return obj;
+}
+
+Json to_json(const PortTypeArgDesc& arg) {
+    return std::visit(
+        [](const auto& item) -> Json {
+            using T = std::decay_t<decltype(item)>;
+            if constexpr (std::is_same_v<T, PortTypeArgParam>) {
+                return Json{{"kind", "parameter"}, {"value", item.name}};
+            } else {
+                return Json{{"kind", "literal"}, {"value", to_tagged_json(item)}};
+            }
+        },
+        arg);
 }
 
 Json to_json(const PortDesc& port) {
@@ -111,8 +192,18 @@ Json to_json(const PortDesc& port) {
         {"kind", port_kind_name(port.kind)},
         {"type", port.type},
     };
+    if (!port.type_args.empty()) {
+        Json args = Json::array();
+        for (const PortTypeArgDesc& arg : port.type_args) {
+            args.push_back(to_json(arg));
+        }
+        obj["type_args"] = std::move(args);
+    }
     if (port.ephemeral) {
         obj["ephemeral"] = true;
+    }
+    if (port.immutable) {
+        obj["immutable"] = true;
     }
     return obj;
 }
@@ -143,6 +234,13 @@ Json to_json(const NodeDesc& node) {
     };
     if (node.params) {
         obj["params"] = to_json(*node.params);
+    }
+    if (!node.nttp_params.empty()) {
+        Json nttps = Json::array();
+        for (const NttpParamDesc& param : node.nttp_params) {
+            nttps.push_back(to_json(param, true));
+        }
+        obj["nttp_params"] = std::move(nttps);
     }
     Json methods = Json::array();
     for (const MethodDesc& method : node.methods) {
@@ -197,6 +295,12 @@ RegistryResult registry_json(std::span<const NodeDesc> nodes) {
     });
     std::vector<const TypeDesc*> collected;
     for (const NodeDesc* node : sorted) {
+        if (!node->error.empty()) {
+            if (!error.empty()) {
+                error += ' ';
+            }
+            error += node->error;
+        }
         check_header(error, "Node", node->name, node->cpp_header);
         check_spelling(error, "Node", node->name, node->cpp_type, false);
         if (node->params) {
@@ -204,6 +308,13 @@ RegistryResult registry_json(std::span<const NodeDesc> nodes) {
             check_spelling(error, "Parameters of node", node->name, params.cpp_type, params.type != "struct");
             if (params.type == "struct") {
                 check_header(error, "Parameters of node", node->name, params.cpp_header);
+            }
+        }
+        for (const NttpParamDesc& param : node->nttp_params) {
+            const auto& params = param.schema;
+            check_spelling(error, "NTTP parameter of node", node->name, params.cpp_type, params.type != "struct");
+            if (params.type == "struct") {
+                check_header(error, "NTTP parameter of node", node->name, params.cpp_header);
             }
         }
         for (const TypeDesc& type : node->value_types) {
@@ -225,7 +336,15 @@ RegistryResult registry_json(std::span<const NodeDesc> nodes) {
             if (std::none_of(types.begin() + group, types.end(), [type](auto other) { return *other == *type; })) {
                 check_header(error, "Value type", type->name, type->cpp_header);
                 check_spelling(error, "Value type", type->name, type->cpp_type,
-                               type->kind == "opaque" || type->kind == "builtin");
+                               type->nttp_params.empty() && (type->kind == "opaque" || type->kind == "builtin"));
+                for (const NttpParamDesc& param : type->nttp_params) {
+                    const auto& params = param.schema;
+                    check_spelling(error, "NTTP parameter of value type", type->name, params.cpp_type,
+                                   params.type != "struct");
+                    if (params.type == "struct") {
+                        check_header(error, "NTTP parameter of value type", type->name, params.cpp_header);
+                    }
+                }
                 types.push_back(type);
             }
         }

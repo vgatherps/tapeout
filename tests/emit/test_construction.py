@@ -191,7 +191,7 @@ struct Seed {
                 "has_state": True,
                 "params": {
                     "cpp_type": "Params", "cpp_header": "nodes.hpp", "type": "struct",
-                    "fields": [{"name": "bias", "type": "f64"}],
+                    "fields": [{"name": "bias", "type": "f64", "cpp_type": "double"}],
                 },
                 "methods": [
                     {"kind": "init", "name": "init", "static": True, "ports": [

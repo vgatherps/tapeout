@@ -80,8 +80,8 @@ struct Value : ValueSpec<T>, AlwaysLoadable<T>, PassByValue<T> {
 template <>
 struct ValueSpec<double> {
     static constexpr std::string_view name = "F64";
-    static double invalid() noexcept { return std::numeric_limits<double>::quiet_NaN(); }
-    static void invalidate(double& v) noexcept { v = invalid(); }
+    static constexpr double invalid() noexcept { return std::numeric_limits<double>::quiet_NaN(); }
+    static constexpr void invalidate(double& v) noexcept { v = invalid(); }
     static bool is_valid(const double& v) noexcept { return !std::isnan(v); }
 };
 
@@ -94,8 +94,8 @@ struct PassByValue<double> : std::true_type {};
 template <>
 struct ValueSpec<float> {
     static constexpr std::string_view name = "F32";
-    static float invalid() noexcept { return std::numeric_limits<float>::quiet_NaN(); }
-    static void invalidate(float& v) noexcept { v = invalid(); }
+    static constexpr float invalid() noexcept { return std::numeric_limits<float>::quiet_NaN(); }
+    static constexpr void invalidate(float& v) noexcept { v = invalid(); }
     static bool is_valid(const float& v) noexcept { return !std::isnan(v); }
 };
 
@@ -107,9 +107,9 @@ struct PassByValue<float> : std::true_type {};
 
 template <>
 struct ValueSpec<Unit> {
-    static Unit invalid() noexcept { return Unit{}; }
-    static void invalidate(Unit&) noexcept {}
-    static bool is_valid(const Unit&) noexcept { return true; }
+    static constexpr Unit invalid() noexcept { return Unit{}; }
+    static constexpr void invalidate(Unit&) noexcept {}
+    static constexpr bool is_valid(const Unit&) noexcept { return true; }
 };
 
 template <>

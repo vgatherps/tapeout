@@ -85,17 +85,17 @@ class WritePort {
 
 public:
     template <std::same_as<T> U>
-    explicit WritePort(U& storage) noexcept : value_(storage) {}
-    WritePort(const WritePort&) = default;
+    constexpr explicit WritePort(U& storage) noexcept : value_(storage) {}
+    constexpr WritePort(const WritePort&) = default;
     WritePort& operator=(const WritePort&) = delete;
 
-    void set(const T& v) noexcept(std::is_nothrow_copy_assignable_v<T>)
+    constexpr void set(const T& v) noexcept(std::is_nothrow_copy_assignable_v<T>)
         requires std::is_copy_assignable_v<T>
     {
         value_ = v;
     }
-    T& operator*() noexcept { return value_; }
-    void invalidate() noexcept { Value<T>::invalidate(value_); }
+    constexpr T& operator*() noexcept { return value_; }
+    constexpr void invalidate() noexcept { Value<T>::invalidate(value_); }
 
 private:
     T& value_;
@@ -124,11 +124,11 @@ template <class T>
 class ParamPort {
 public:
     template <std::same_as<T> U>
-    explicit ParamPort(const U& value) : value_(value) {}
+    constexpr explicit ParamPort(const U& value) : value_(value) {}
 
-    const T& operator*() const & noexcept { return value_; }
+    constexpr const T& operator*() const & noexcept { return value_; }
     const T& operator*() const && = delete;
-    const T* operator->() const & noexcept { return __builtin_addressof(value_); }
+    constexpr const T* operator->() const & noexcept { return __builtin_addressof(value_); }
     const T* operator->() const && = delete;
 
 private:
@@ -232,6 +232,18 @@ class Param : public detail::ParamPort<T> {
 public:
     static constexpr std::string_view port_name{Name.data, sizeof(Name.data) - 1};
     using detail::ParamPort<T>::ParamPort;
+};
+
+// Immutable compile-time output written by a stateless init taking no read ports.
+// Both Value<T>::invalid() and the init(...) call must be constant-evaluable; registered nodes
+// are verified in consteval and generated boards evaluate init into inline constexpr storage.
+template <class T, detail::FixedString Name>
+class ConstOut : public detail::WritePort<T> {
+    static_assert(detail::check_port_name<Name>());
+
+public:
+    static constexpr std::string_view port_name{Name.data, sizeof(Name.data) - 1};
+    using detail::WritePort<T>::WritePort;
 };
 
 }  // namespace tapeout

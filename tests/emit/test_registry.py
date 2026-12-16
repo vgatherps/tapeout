@@ -30,7 +30,7 @@ def registry() -> dict[str, Any]:
             "name": "Read", "cpp_type": "Read", "cpp_header": "read.hpp",
             "params": {
                 "type": "struct", "cpp_type": "Config", "cpp_header": "config.hpp",
-                "fields": [{"name": "scale", "type": "f64"}],
+                "fields": [{"name": "scale", "type": "f64", "cpp_type": "double"}],
             },
             "methods": [{"name": "init", "kind": "init", "ports": [
                 {"name": "config", "kind": "param", "access": "read", "type": "struct"},
