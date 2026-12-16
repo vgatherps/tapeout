@@ -26,18 +26,25 @@ target_include_directories(tapeout_headers INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}
 target_include_directories(tapeout_headers SYSTEM INTERFACE ${reflectcpp_SOURCE_DIR}/include)
 target_compile_features(tapeout_headers INTERFACE cxx_std_20)
 
-enable_testing()
+option(TAPEOUT_BUILD_TESTS "Build Tapeout's C++ tests" ${PROJECT_IS_TOP_LEVEL})
 
 find_package(nlohmann_json 3.9 CONFIG REQUIRED)
 
 add_library(tapeout_registry STATIC cpp/src/registry.cpp)
+set_target_properties(tapeout_registry PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(tapeout_registry
     PUBLIC tapeout_headers
     PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(tapeout_registry PRIVATE ${TAPEOUT_WARNINGS} ${TAPEOUT_SANITIZE_COMPILE})
+target_link_options(tapeout_registry INTERFACE ${TAPEOUT_SANITIZE_LINK})
 
 add_library(tapeout_dump_registry_main OBJECT cpp/src/dump_registry_main.cpp)
 target_link_libraries(tapeout_dump_registry_main PUBLIC tapeout_registry)
 target_compile_options(tapeout_dump_registry_main PRIVATE ${TAPEOUT_WARNINGS} ${TAPEOUT_SANITIZE_COMPILE})
 
-add_subdirectory(cpp/tests)
+include(cmake/TapeoutNodes.cmake)
+
+if(TAPEOUT_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(cpp/tests)
+endif()
