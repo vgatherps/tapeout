@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -303,6 +304,40 @@ def test_non_finite_nttp_args_rejected_on_live_and_wire() -> None:
                 "trigger_groups": [],
             }
         )
+
+
+def _sparse_snapshot(live_id: int, dead_id: int) -> GraphSnapshot:
+    return GraphSnapshot(
+        externals=(),
+        nodes={7: NodeCall(definition="Add"), live_id: NodeCall(definition="Constant", params=1.0)},
+        tags={},
+        unique_names={},
+        outputs=(),
+        trigger_groups=(),
+        dead_params=frozenset({dead_id}),
+    )
+
+
+@pytest.mark.parametrize(("live_id", "dead_id"), [(0, 2**64 - 1), (2**64 - 1, 0)])
+def test_sparse_snapshot_preserves_uint64_boundaries(live_id: int, dead_id: int) -> None:
+    snapshot = _sparse_snapshot(live_id, dead_id)
+    assert tuple(snapshot.nodes) == tuple(sorted((7, live_id)))
+    assert snapshot.dead_params == {dead_id}
+
+
+@pytest.mark.parametrize("bad_id", [-1, 2**64, True, False, 1.5, "1"])
+def test_sparse_snapshot_rejects_invalid_live_and_dead_ids(bad_id: Any) -> None:
+    for live_id, dead_id in ((bad_id, 2), (2, bad_id)):
+        with pytest.raises(GraphLoadError, match="unsigned 64-bit") as exc:
+            _sparse_snapshot(live_id, dead_id)
+        assert f"got {bad_id!r}" in str(exc.value)
+
+
+def test_oversized_ids_cannot_mask_graph_load_errors() -> None:
+    huge = 1 << 16_384
+    for live_id, dead_id in ((huge, 2), (2, huge)):
+        with pytest.raises(GraphLoadError, match="16385-bit integer"):
+            _sparse_snapshot(live_id, dead_id)
 
 
 def test_snapshot_rejects_duplicate_externals_and_bad_registry_propagates_registry_error() -> None:

@@ -8,8 +8,8 @@ from types import MappingProxyType
 
 from tapeout.emit.storage import Access
 from tapeout.ir.nodes import StructuralConstant
-from tapeout.ir.refs import Endpoint, ExternalRef, OutputRef
-from tapeout.registry import MethodSpec, NodeSpec, RegistrySpec, TypeSpec
+from tapeout.ir.refs import Endpoint, ExternalRef, OutputRef, invalid_node_id_message
+from tapeout.registry import U64_MAX, MethodSpec, NodeSpec, RegistrySpec, TypeSpec
 from tapeout.sort import EventHandler, EventId, ExecutionFrame, ExecutionPlan, NodeId, NodeItem
 
 
@@ -332,6 +332,9 @@ def _bind_calls(
 
 def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
     """Bind typed graph IDs and plans already validated by the sorter."""
+    for i in chain(spec.instances, spec.dead_params, spec.unique_names.values()):
+        if isinstance(i, bool) or not isinstance(i, int) or not 0 <= i <= U64_MAX:
+            raise ValueError(invalid_node_id_message(i))
     for i in spec.dead_params:
         if i in spec.instances:
             raise ValueError(f"invalid eliminated parameter owner {i}")
