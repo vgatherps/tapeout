@@ -39,6 +39,15 @@ class EventRef:
 type Link = Endpoint | EventRef
 
 
+def invalid_node_id_message(value: object) -> str:
+    """Bound integer diagnostics so Python's decimal digit limit cannot mask the error."""
+    if isinstance(value, int) and value.bit_length() > 256:
+        detail = f"a {value.bit_length()}-bit integer"
+    else:
+        detail = repr(value)
+    return f"node IDs must be unsigned 64-bit integers, not bools, got {detail}"
+
+
 def data_node_id(ref: Link) -> int | None:
     """Return the producing node_id for a ref, or None for externals."""
     if isinstance(ref, OutputRef):
