@@ -8,4 +8,6 @@
 
 Keep methods in declaration order: their positions select the registered C++ function pointers. Only static `init` can take a parameter. An event method can omit `event_port` because its sole `event_payload` input identifies the trigger. Methods may share ordinary ports, but only one method may write an `ephemeral` output.
 
+For a commutative operator, convert literals first, then call `a, b = tapeout.order(lhs, rhs)` in the handwritten function before `Add(a=a, b=b)`. This lets `a + b` and `b + a` share a node. `commutative=True` controls reflected dispatch only.
+
 [Codegen tests](../../../tests/test_codegen.py) cover the [C++ dump](../../../cpp/tests/golden/basic_registry.json), hand-written registries and generated factories. [Magic method tests](../../../tests/test_magic_spec.py) show how to add operators.

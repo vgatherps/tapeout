@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Generic, Protocol, Self
 from typing_extensions import TypeVar
 
 from tapeout.ir.nodes import FieldAccess
-from tapeout.ir.refs import EventRef, Link, OutputRef
+from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link, OutputRef
 from tapeout.ir.tags import Tags
 from tapeout.types.edge import Edge, make_linked_event_ref
 from tapeout.types.links import Event, External, Value
@@ -96,6 +96,21 @@ class StructValue(Scalar[L], Generic[L]):
         )
         node_id = self._graph.add_node(node)
         return field_type._make_value(OutputRef(node_id=node_id, port="field"), self._graph)
+
+
+def _endpoint_key(ref: Endpoint) -> tuple[int, str]:
+    return (-1, ref.name) if isinstance(ref, ExternalRef) else (ref.node_id, ref.port)
+
+
+def _order_key(ref: Link) -> tuple[tuple[int, str], ...]:
+    if isinstance(ref, EventRef):
+        return _endpoint_key(ref.data), _endpoint_key(ref.trigger)
+    return (_endpoint_key(ref),)
+
+
+def order[S: Scalar[Value]](a: S, b: S) -> tuple[S, S]:
+    """Order commutative operands by producer ID and port, breaking ties by trigger."""
+    return (b, a) if _order_key(b.ref) < _order_key(a.ref) else (a, b)
 
 
 def output_scalar[S: Scalar[Value]](

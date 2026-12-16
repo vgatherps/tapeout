@@ -35,6 +35,7 @@ from tapeout.types import (
     ensure_same_graph,
     event_scalar,
     make_linked_event_ref,
+    order,
     output_scalar,
 )
 
@@ -69,6 +70,7 @@ __all__ = [
     "ensure_same_graph",
     "event_scalar",
     "make_linked_event_ref",
+    "order",
     "output_scalar",
     "resolve_graph",
     "serialize_graph",
