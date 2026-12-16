@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from tapeout.ir.nodes import GraphNode, NodeCall, StructuralConstant, TensorGather, TensorIndex
+from tapeout.ir.nodes import GraphNode, NodeCall, TensorGather, TensorIndex
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link, OutputRef, data_of
 from tapeout.prep._ir_walk import (
     NodeCallPortMaps,
@@ -143,7 +143,7 @@ class _TransparentResolver:
         return (link,), None
 
     def _is_transparent(self, ep: OutputRef) -> bool:
-        return not isinstance(self._nodes[ep.node_id], (NodeCall, StructuralConstant))
+        return not isinstance(self._nodes[ep.node_id], NodeCall)
 
     def _resolve_endpoint_from_memo(self, ep: Endpoint) -> _ResolvedLinks:
         if isinstance(ep, OutputRef) and self._is_transparent(ep):

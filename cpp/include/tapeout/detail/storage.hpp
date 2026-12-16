@@ -2,18 +2,12 @@
 
 #include <tapeout/value.hpp>
 
-#include <bit>
 #include <cstddef>
 #include <memory>
 #include <new>
 #include <type_traits>
 
 namespace tapeout::detail {
-
-template <class T, auto Bits>
-struct StructuralConstant {
-    static constexpr T output = std::bit_cast<T>(Bits);
-};
 
 template <class T, std::size_t N>
 class FixedBuffer {

@@ -24,7 +24,6 @@ from tapeout.ir.nodes import (
     GraphNode,
     NodeCall,
     OutputDecl,
-    StructuralConstant,
     TensorGather,
     TensorIndex,
     TensorReshape,
@@ -279,19 +278,6 @@ class _WireNodeCall(_WireNodeBase):
         )
 
 
-class _WireStructuralConstant(_WireNodeBase):
-    model_config = _WIRE_STRICT
-    kind: Literal["StructuralConstant"]
-    type: Literal["F32", "F64"]
-    value: int | float
-
-    def to_ir(self, ctx: str) -> StructuralConstant:
-        try:
-            return StructuralConstant(self.type, self.value)
-        except ValueError as exc:
-            raise GraphLoadError(f"{ctx}: {exc}") from exc
-
-
 class _WireFieldAccess(_WireNodeBase):
     kind: Literal["FieldAccess"]
     source: _WireLink
@@ -393,7 +379,6 @@ class _WireTensorTranspose(_WireNodeBase):
 
 type _WireNode = Annotated[
     _WireNodeCall
-    | _WireStructuralConstant
     | _WireFieldAccess
     | _WireTensorIndex
     | _WireTensorSlice
