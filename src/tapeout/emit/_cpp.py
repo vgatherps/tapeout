@@ -64,6 +64,12 @@ def node_header(node: NodeSpec) -> str:
     _check_type(node.cpp_type, context)
     if (params := node.params) is not None:
         _check_type(params.cpp_type, f"{context} params", allow_builtin=not params.is_struct)
+    for np_spec in node.nttp_params:
+        _check_type(
+            np_spec.cpp_type,
+            f"{context} NTTP param {np_spec.name!r}",
+            allow_builtin=not np_spec.is_struct,
+        )
     for method in node.methods:
         for port in method.ports:
             # Port names are string literals, not C++ tokens. Keywords are legal.

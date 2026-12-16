@@ -176,10 +176,67 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
             invalid("true", "1", "node 9.enabled");
             invalid("\"abc\"", "false", "node 9.label");
             invalid("1.25", "1e39", "node 9.scale: number out of range");
+            invalid("1.25", "16777217",
+                    "node 9.scale: 16777217 cannot be represented exactly as f32");
+            invalid("1.25", "-16777217",
+                    "node 9.scale: -16777217 cannot be represented exactly as f32");
             invalid("1.25", "true", "node 9.scale: expected a number");
             invalid("1.25", "1,\"scale\":2", "duplicate parameter field: scale");
             invalid("scale", "unexpected", "node 9: missing field scale");
             invalid("-Infinity", "inf", "node 38.value");
+            invalid("\"-Infinity\"", "9007199254740993",
+                    "node 38.value: 9007199254740993 cannot be represented exactly as f64");
+            invalid("\"-Infinity\"", "-9007199254740993",
+                    "node 38.value: -9007199254740993 cannot be represented exactly as f64");
+            // Raw JSON integers outside [INT64_MIN, UINT64_MAX] must never silently round.
+            invalid("\"-Infinity\"", "18446744073709551617",
+                    "node 38.value: 18446744073709551617 cannot be represented exactly as f64");
+            invalid("\"-Infinity\"", "-9223372036854775809",
+                    "node 38.value: -9223372036854775809 cannot be represented exactly as f64");
+            invalid("1.25", "18446744073709551617",
+                    "node 9.scale: 18446744073709551617 cannot be represented exactly as f32");
+            invalid("1.25", "-9223372036854775809",
+                    "node 9.scale: -9223372036854775809 cannot be represented exactly as f32");
+            // Exact power of two 2^128 overflows float max (2^128 - 2^104).
+            invalid("1.25", "340282366920938463463374607431768211456",
+                    "node 9.scale: number out of range");
+            {
+                auto exact = both + "]";
+                exact.replace(exact.find("\"bias\":1"), 8, "\"bias\":2");
+                exact.replace(exact.find("1.25"), 4, "16777218");
+                exact.replace(exact.find("\"-Infinity\""), 11, "9007199254740994");
+                auto* ok = create(exact);
+                assert(ok && Configured::calls == 2);
+                assert(*static_cast<const double*>(d.output(ok, 0).data) == 16777216.0);
+                assert(*static_cast<const double*>(d.output(ok, 1).data) == 9007199254740994.0);
+                d.destroy(ok);
+            }
+            {
+                // Exact powers of two outside int64/uint64 range are accepted controls.
+                auto pow2 = both + "]";
+                pow2.replace(pow2.find("\"bias\":1"), 8, "\"bias\":0");
+                pow2.replace(pow2.find("1.25"), 4, "170141183460469231731687303715884105728");
+                pow2.replace(pow2.find("\"-Infinity\""), 11, "-18446744073709551616");
+                auto* ok = create(pow2);
+                assert(ok && Configured::calls == 3);
+                assert(*static_cast<const double*>(d.output(ok, 0).data) ==
+                       static_cast<double>(std::ldexp(1.0f, 127)));
+                assert(*static_cast<const double*>(d.output(ok, 1).data) ==
+                       -std::ldexp(1.0, 64));
+                d.destroy(ok);
+            }
+            {
+                auto pow2_pos = both + "]";
+                pow2_pos.replace(pow2_pos.find("\"bias\":1"), 8, "\"bias\":0");
+                pow2_pos.replace(pow2_pos.find("1.25"), 4, "18446744073709551616");
+                pow2_pos.replace(pow2_pos.find("\"-Infinity\""), 11, "18446744073709551616");
+                auto* ok = create(pow2_pos);
+                assert(ok && Configured::calls == 4);
+                assert(*static_cast<const double*>(d.output(ok, 0).data) ==
+                       static_cast<double>(std::ldexp(1.0f, 64)));
+                assert(*static_cast<const double*>(d.output(ok, 1).data) == std::ldexp(1.0, 64));
+                d.destroy(ok);
+            }
             assert(!d.create(nullptr, 0, nullptr));
         }
     """,
