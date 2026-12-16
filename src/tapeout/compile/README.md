@@ -38,6 +38,21 @@ C++20 source bundle + linker export files
 
 `graph.add_constant(value, F64)` fixes a scalar at compile time. A board can expose it directly or copy it into a gather before a consumer initializes. Neither use needs a runtime assignment. See the [gather test](../../../tests/compile/test_compile_board.py).
 
+A method reading `gather([x, y])[0]` waits for the copy of `x`, not `y`. A whole-tensor
+reader waits for every copy, including tensors in aggregate inputs and event payloads.
+Indexing through a slice, transpose or reshape selects the same source in preparation
+and scheduling. Native emission still supports only direct indexing of externals and gathers.
+
+Copies of the same source in one buffer share its [trigger set](../gather/README.md).
+In `[x, EventRef(clk, x)]` both copies run on `clk`, so a reader of slot 0 also runs in
+`clk_only` and can run unconditionally in `all`. Distinct sources do not share triggers.
+
+When one gather reads another, propagation and initialization both fill the selected slot
+before copying from it, regardless of graph ID order. A slot with no runtime writer or
+trigger needs no further copies after initialization, so reading a fixed value cannot
+remove a consumer's clock guard. See the
+[schedule tests](../../../tests/compile/test_lower_schedule.py).
+
 ## Testing Note
 
 The inline `compile_cpp` smoke tests in `tests/compile/test_compile_board.py` are a temporary

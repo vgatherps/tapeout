@@ -6,6 +6,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 
 from tapeout.ir.nodes import (
+    DimIndex,
     EventTensorSpec,
     FieldAccess,
     GraphNode,
@@ -17,7 +18,7 @@ from tapeout.ir.nodes import (
     TensorSpec,
     TensorTranspose,
 )
-from tapeout.ir.refs import Endpoint, EventRef, Link
+from tapeout.ir.refs import Endpoint, EventRef, Link, OutputRef, data_of
 from tapeout.prep.errors import GraphValidationError
 from tapeout.prep.registry import PortKind
 
@@ -92,23 +93,75 @@ def node_call_port_maps(node: NodeCall, *, node_id: int | None = None) -> NodeCa
     )
 
 
-def iter_node_call_links(node: NodeCall) -> Iterator[Link]:
-    """Yield every ``Link`` wired into ``node`` in deterministic order."""
-    for _, link in node.inputs:
-        yield link
-    for _, tspec in node.tensor_inputs:
-        if isinstance(tspec, TensorSpec):
+def column_major_index(indices: tuple[int, ...], shape: tuple[int, ...]) -> int:
+    return indices[0] if len(indices) == 1 else indices[0] + indices[1] * shape[0]
+
+
+@dataclass(frozen=True, slots=True)
+class TensorView:
+    source: Endpoint
+    transforms: tuple[TensorSlice | TensorTranspose, ...]
+    triggers: tuple[Endpoint, ...]
+
+    def source_index(self, index: TensorIndex) -> int:
+        """Map a flat index back to storage. Reshaping preserves column-major offsets."""
+        flat = column_major_index(index.indices, index.source.shape)
+        for view in self.transforms:
+            rows = view.output_shape[0]
+            if isinstance(view, TensorTranspose):
+                flat = flat // rows + (flat % rows) * view.source.shape[0]
+            else:
+                selected = iter(
+                    (flat,) if len(view.output_shape) == 1 else (flat % rows, flat // rows)
+                )
+                indices = tuple(
+                    d.index if isinstance(d, DimIndex) else d.start + d.step * next(selected)
+                    for d in view.dims
+                )
+                flat = column_major_index(indices, view.source.shape)
+        return flat
+
+
+def tensor_view(nodes: Mapping[int, GraphNode], ep: Endpoint) -> TensorView:
+    """Collect the transforms and triggers shared by every index into this tensor."""
+    transforms: list[TensorSlice | TensorTranspose] = []
+    triggers: list[Endpoint] = []
+    while isinstance(ep, OutputRef):
+        node = nodes[ep.node_id]
+        if not isinstance(node, (TensorSlice, TensorReshape, TensorTranspose)):
+            break
+        if not isinstance(node, TensorReshape):
+            transforms.append(node)
+        link = node.source.ref
+        if isinstance(link, EventRef):
+            triggers.append(link.trigger)
+        ep = data_of(link)
+    return TensorView(ep, tuple(transforms), tuple(triggers))
+
+
+def iter_node_call_links(
+    node: NodeCall, ports: frozenset[str] | None = None
+) -> Iterator[Link]:
+    """Yield wired links in deterministic order, optionally for one method's read ports."""
+    for name, link in node.inputs:
+        if ports is None or name in ports:
+            yield link
+    for name, tspec in node.tensor_inputs:
+        if (ports is None or name in ports) and isinstance(tspec, TensorSpec):
             yield tspec.ref
-    for _, links in node.aggregate_inputs:
-        yield from links
-    for _, tspecs in node.aggregate_tensor_inputs:
-        for tspec in tspecs:
-            if isinstance(tspec, TensorSpec):
-                yield tspec.ref
-    for _, ev in node.events:
-        yield ev
-    for _, tev in node.tensor_events:
-        if isinstance(tev, EventTensorSpec):
+    for name, links in node.aggregate_inputs:
+        if ports is None or name in ports:
+            yield from links
+    for name, tspecs in node.aggregate_tensor_inputs:
+        if ports is None or name in ports:
+            for tspec in tspecs:
+                if isinstance(tspec, TensorSpec):
+                    yield tspec.ref
+    for name, ev in node.events:
+        if ports is None or name in ports:
+            yield ev
+    for name, tev in node.tensor_events:
+        if (ports is None or name in ports) and isinstance(tev, EventTensorSpec):
             yield tev.ref
 
 

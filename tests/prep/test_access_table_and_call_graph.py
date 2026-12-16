@@ -455,9 +455,7 @@ def test_linear_resolution_on_growing_gather_chains_and_fan_out_fan_in() -> None
     assert reads_direct == (ExternalRef("x0"), ExternalRef(f"x{n + 1}"))
     assert res_direct.resolve_visits < 10 * n
 
-    # 2. General growing chain through reshape (cannot shortcut TensorIndex->TensorGather):
-    #    G_0 = gather(x_0, x_1), R_i = reshape(G_{i-1}, (1, 2)), G_i = gather(R_i[0, 0], x_{i+1})
-    #    Shared _DepNode unions flatten in O(N) visits while preserving ALL x_0..x_{n+1}!
+    # 2. The same selection through reshape must still read only x_0 and x_{n+1}.
     g_grow = Graph()
     for i in range(n + 2):
         g_grow.declare_scalar_external(f"x{i}", "F64")
@@ -497,7 +495,7 @@ def test_linear_resolution_on_growing_gather_chains_and_fan_out_fan_in() -> None
     assert isinstance(grow_node, NodeCall)
     grow_v = dict(grow_node.tensor_inputs)["v"].ref
     reads_grow = res_grow.flatten(res_grow.resolve_link(grow_v).reads)
-    assert set(reads_grow) == {ExternalRef(f"x{i}") for i in range(n + 2)}
+    assert reads_grow == reads_direct
     assert res_grow.resolve_visits < 10 * n  # Strictly linear (quadratic would be > 11,000)
 
     # 3. Trigger-bearing unary reshape chain (N distinct external triggers) stays linear
@@ -651,13 +649,14 @@ def test_fan_out_fan_in_reshape_dedup_is_linear() -> None:
             element_type="F64",
         )
     )
-    rs = g.add_node(
-        TensorReshape(
-            source=TensorSpec(OutputRef(g0, "value"), (n,)),
-            shape=(1, n),
-            element_type="F64",
-        )
-    )
+    rs = g0
+    shape: tuple[int, ...] = (n,)
+    ticks = [ExternalRef(f"tick{i}") for i in range(n)]
+    for tick in ticks:
+        g.declare_scalar_external(tick.name, "Unit")
+        source = TensorSpec(EventRef(tick, OutputRef(rs, "value")), shape)
+        rs = g.add_node(TensorReshape(source, (1, n), "F64"))
+        shape = (1, n)
     elems = [
         OutputRef(
             g.add_node(
@@ -695,8 +694,9 @@ def test_fan_out_fan_in_reshape_dedup_is_linear() -> None:
     res = _TransparentResolver(prepared.validated.snapshot.nodes)
     last_node = prepared.validated.snapshot.nodes[c]
     assert isinstance(last_node, NodeCall)
-    reads = res.flatten(res.resolve_link(dict(last_node.tensor_inputs)["v"].ref).reads)
-    assert len(reads) == n
+    resolved = res.resolve_link(dict(last_node.tensor_inputs)["v"].ref)
+    assert res.flatten(resolved.reads) == tuple(ExternalRef(ext.name) for ext in xs)
+    assert set(res.flatten(resolved.triggers)) == set(ticks)
     assert res.resolve_visits < 6 * n
 
 

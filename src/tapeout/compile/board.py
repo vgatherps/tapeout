@@ -33,14 +33,9 @@ from tapeout.prep import (
     index_registry,
     prepare_graph,
 )
+from tapeout.prep._ir_walk import column_major_index
 from tapeout.registry import RegistrySpec
 from tapeout.sort import CutConfig, NodeId, SchedulerFactory
-
-
-def _flat_column_major_index(indices: tuple[int, ...], shape: tuple[int, ...]) -> int:
-    if len(indices) == 1:
-        return indices[0]
-    return indices[0] + indices[1] * shape[0]
 
 
 def _resolve_ref(validated: ValidatedGraph, link: Link) -> Ref:
@@ -57,7 +52,7 @@ def _resolve_ref(validated: ValidatedGraph, link: Link) -> Ref:
         return Ref(base_ref.base, base_ref.index, base_ref.fields + res.field_path)
 
     if isinstance(node, TensorIndex):
-        flat = _flat_column_major_index(node.indices, node.source.shape)
+        flat = column_major_index(node.indices, node.source.shape)
         src_ep = data_of(node.source.ref)
         if isinstance(src_ep, ExternalRef):
             return Ref(src_ep, flat)

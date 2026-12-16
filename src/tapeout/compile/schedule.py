@@ -22,7 +22,13 @@ from tapeout.ir.nodes import (
     TensorTranspose,
 )
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link, OutputRef, data_of
-from tapeout.prep._ir_walk import iter_link_endpoints, iter_node_links
+from tapeout.prep._ir_walk import (
+    TensorView,
+    iter_link_endpoints,
+    iter_node_call_links,
+    iter_node_links,
+    tensor_view,
+)
 from tapeout.prep.access_table import CallId, CallKind, MethodAccess
 from tapeout.prep.call_graph import PreparedGraph
 from tapeout.prep.validator import ValidatedGraph
@@ -64,7 +70,13 @@ class ScheduledCopy:
 
 @dataclass(frozen=True, slots=True)
 class LoweredSchedule:
-    """Validated schedules, construction order, and call/event bindings for a pruned graph."""
+    """Validated schedules, construction order, and call/event bindings for a pruned graph.
+
+    Validate ``propagation`` against ``graph``. ``entries["all"].plan`` reuses
+    ``propagation`` unless it omits copies that cannot change after initialization.
+    Validate that reduced plan and named trigger groups against
+    ``restrict_to(graph, set(plan.all_nodes()))``.
+    """
 
     prepared: PreparedGraph
     gather_plan: GatherAllocationPlan
@@ -165,80 +177,6 @@ def _compute_instance_order(validated: ValidatedGraph) -> tuple[int, ...]:
     if len(order) != len(in_degree):
         raise ValueError("cycle detected while computing construction order")
     return tuple(order)
-
-
-def _resolve_scalar_endpoint(
-    nodes: Mapping[int, GraphNode],
-    ep: Endpoint,
-) -> tuple[Endpoint, tuple[Endpoint, ...]]:
-    """Resolve a scalar ``Endpoint`` through ``FieldAccess`` / ``TensorIndex`` to its root."""
-    triggers: list[Endpoint] = []
-    cur: Endpoint = ep
-    while isinstance(cur, OutputRef):
-        node = nodes[cur.node_id]
-        if isinstance(node, FieldAccess):
-            if isinstance(node.source, EventRef):
-                triggers.append(node.source.trigger)
-            cur = data_of(node.source)
-        elif isinstance(node, TensorIndex):
-            if isinstance(node.source.ref, EventRef):
-                triggers.append(node.source.ref.trigger)
-            src_ep = data_of(node.source.ref)
-            if isinstance(src_ep, OutputRef) and isinstance(nodes[src_ep.node_id], TensorGather):
-                gather = nodes[src_ep.node_id]
-                assert isinstance(gather, TensorGather)
-                flat = (
-                    node.indices[0]
-                    if len(node.indices) == 1
-                    else node.indices[0] + node.indices[1] * gather.shape[0]
-                )
-                sel = gather.sources[flat]
-                if isinstance(sel, EventRef):
-                    triggers.append(sel.trigger)
-                cur = data_of(sel)
-            else:
-                cur = src_ep
-        else:
-            break
-    return cur, tuple(dict.fromkeys(triggers))
-
-
-def _iter_method_read_links(node: NodeCall, method_reads: frozenset[str]) -> Iterable[Link]:
-    for pname, link in node.inputs:
-        if pname in method_reads:
-            yield link
-    for pname, spec in node.tensor_inputs:
-        if pname in method_reads:
-            yield spec.ref
-    for pname, link in node.events:
-        if pname in method_reads:
-            yield link
-
-
-def _collect_consumed_gather_buffers(
-    nodes: Mapping[int, GraphNode],
-    node: NodeCall,
-    method_reads: frozenset[str],
-) -> frozenset[int]:
-    """Return all ``TensorGather`` node IDs consumed (directly or via views) by ``node``."""
-    gathers: set[int] = set()
-    visited: set[int] = set()
-    stack: list[Link] = list(_iter_method_read_links(node, method_reads))
-    while stack:
-        ep = data_of(stack.pop())
-        if not isinstance(ep, OutputRef) or ep.node_id in visited:
-            continue
-        target = nodes[ep.node_id]
-        if isinstance(target, NodeCall):
-            continue
-        visited.add(ep.node_id)
-        if isinstance(target, TensorGather):
-            gathers.add(ep.node_id)
-        elif isinstance(
-            target, (FieldAccess, TensorIndex, TensorSlice, TensorReshape, TensorTranspose)
-        ):
-            stack.extend(iter_node_links(target))
-    return frozenset(gathers)
 
 
 def _is_init_written(validated: ValidatedGraph, ref: OutputRef) -> bool:
@@ -355,60 +293,101 @@ def lower_schedule(
         ev_handlers[ev_ref] = nid
         return nid
 
-    # 1. Inject GatherCopy nodes with data + CopySourceGroup trigger dependencies.
-    group_links: dict[tuple[int, Endpoint], tuple[Link, ...]] = {
-        (grp.dest_buffer_id, grp.source): grp.original_links
-        for grp in gather_plan.copy_source_groups
-    }
+    views: dict[Endpoint, TensorView] = {}
+
+    def read_storage(
+        ep: Endpoint, triggers: list[Endpoint] | None = None
+    ) -> tuple[Endpoint, int | None]:
+        while isinstance(ep, OutputRef):
+            node = snapshot.nodes[ep.node_id]
+            if isinstance(node, FieldAccess):
+                if triggers is not None and isinstance(node.source, EventRef):
+                    triggers.append(node.source.trigger)
+                ep = data_of(node.source)
+                continue
+            if isinstance(node, TensorIndex):
+                link = node.source.ref
+                if triggers is not None and isinstance(link, EventRef):
+                    triggers.append(link.trigger)
+                ep = data_of(link)
+            elif not isinstance(node, (TensorSlice, TensorReshape, TensorTranspose)):
+                break
+            if ep not in views:
+                views[ep] = tensor_view(snapshot.nodes, ep)
+            view = views[ep]
+            if triggers is not None:
+                triggers.extend(view.triggers)
+            source = view.source
+            if (
+                isinstance(node, TensorIndex)
+                and isinstance(source, OutputRef)
+                and isinstance(snapshot.nodes[source.node_id], TensorGather)
+            ):
+                return source, view.source_index(node)
+            return source, None
+        return ep, None
+
+    # 1. Reserve all destinations before wiring reads: graph IDs need not be topological.
     runtime_writers: dict[OutputRef, list[NodeId]] = defaultdict(list)
     for call in prepared.access_table.runtime_calls():
         if call.kind not in _SYNTHETIC_KINDS:
             for wref in call.writes:
                 runtime_writers[wref].append(NodeId(call.call_id))
 
-    copies_by_buffer: dict[int, list[NodeId]] = defaultdict(list)
-    scheduled_copies: list[ScheduledCopy] = []
-    copy_source_reads: dict[NodeId, OutputRef] = {}
-
+    copies_by_buffer: dict[int, dict[int, tuple[NodeId, GatherCopy]]] = defaultdict(dict)
     for copy in gather_plan.copy_operations:
-        cid = NodeId(next_nid)
+        copies_by_buffer[copy.dest_buffer_id][copy.dest_index] = (NodeId(next_nid), copy)
         next_nid += 1
-        root_ep, view_triggers = _resolve_scalar_endpoint(snapshot.nodes, copy.source)
 
+    # Each copy reads either a physical producer or an earlier copy. Resolve construction
+    # readiness in propagation order below, once the latter's producer is known.
+    copy_sources: dict[NodeId, tuple[GatherCopy, Endpoint | NodeId]] = {}
+    for group in gather_plan.copy_source_groups:
+        triggers: list[Endpoint] = []
+        source, slot = read_storage(group.source, triggers)
         deps: set[NodeId] = set()
-        src_node_id: int | None = None
-        init_ready = False
-        if isinstance(root_ep, ExternalRef):
-            deps.add(ensure_external_handler(root_ep))
-            init_ready = True
-        else:
-            src_node_id = root_ep.node_id
-            deps.update(runtime_writers.get(root_ep, ()))
-            copy_source_reads[cid] = root_ep
-            init_ready = _is_init_written(validated, root_ep)
+        upstream: Endpoint | NodeId = source
+        if slot is not None:
+            assert isinstance(source, OutputRef)
+            inner = copies_by_buffer.get(source.node_id, {}).get(slot)
+            if inner is not None:
+                upstream = inner[0]
+                deps.add(upstream)
+            else:
+                gather = snapshot.nodes[source.node_id]
+                assert isinstance(gather, TensorGather)
+                selected = gather.sources[slot]
+                if isinstance(selected, EventRef):
+                    triggers.append(selected.trigger)
+                upstream = data_of(selected)
 
-        all_triggers: list[Endpoint] = list(view_triggers)
-        for orig_link in group_links.get((copy.dest_buffer_id, copy.source), ()):
-            if isinstance(orig_link, EventRef):
-                all_triggers.append(orig_link.trigger)
-        for trig in dict.fromkeys(all_triggers):
+        if isinstance(upstream, ExternalRef):
+            deps.add(ensure_external_handler(upstream))
+        elif isinstance(upstream, OutputRef):
+            deps.update(runtime_writers.get(upstream, ()))
+
+        triggers.extend(link.trigger for link in group.original_links if isinstance(link, EventRef))
+        for trig in dict.fromkeys(triggers):
             if isinstance(trig, ExternalRef):
                 deps.add(ensure_external_handler(trig))
             else:
                 deps.add(ensure_event_handler(trig))
 
-        graph.add_node(cid, sorted(deps))
-        graph.set_node_type(cid, PlainNode())
-        graph.set_hints(cid, ExecutionHints.inline())
-        sc = ScheduledCopy(
-            call_id=cid,
-            copy=copy,
-            source_node_id=src_node_id,
-            source_initialized_at_init=init_ready,
-        )
-        call_bindings[cid] = sc
-        scheduled_copies.append(sc)
-        copies_by_buffer[copy.dest_buffer_id].append(cid)
+        # Share the union of original triggers without duplicating it at every destination.
+        shared = sorted(deps)
+        if len(shared) > 1 and len(group.dest_indices) > 1:
+            join = NodeId(next_nid)
+            next_nid += 1
+            graph.add_node(join, shared)
+            graph.set_hints(join, ExecutionHints.synthetic())
+            call_bindings[join] = None
+            shared = [join]
+
+        for index in group.dest_indices:
+            cid, copy = copies_by_buffer[group.dest_buffer_id][index]
+            graph.add_node(cid, shared)
+            graph.set_hints(cid, ExecutionHints.inline())
+            copy_sources[cid] = (copy, upstream)
 
     # 2. Precompute per-method lookup for gather copy dependencies (only if copies exist).
     methods_by_node: dict[int, dict[str, frozenset[str]]] = {}
@@ -443,10 +422,14 @@ def lower_schedule(
             ir_node = snapshot.nodes[call.graph_node_id]
             assert isinstance(ir_node, NodeCall)
             method_reads = methods_by_node[call.graph_node_id].get(call.method_name, frozenset())
-            for buf_id in sorted(
-                _collect_consumed_gather_buffers(snapshot.nodes, ir_node, method_reads)
-            ):
-                deps_set.update(copies_by_buffer.get(buf_id, ()))
+            for link in iter_node_call_links(ir_node, method_reads):
+                source, slot = read_storage(data_of(link))
+                if isinstance(source, OutputRef) and source.node_id in copies_by_buffer:
+                    slots = copies_by_buffer[source.node_id]
+                    if slot is None:
+                        deps_set.update(cid for cid, _ in slots.values())
+                    elif slot in slots:
+                        deps_set.add(slots[slot][0])
 
         triggered = tuple(
             event_ids[ev_ref]
@@ -473,32 +456,50 @@ def lower_schedule(
                 if isinstance(ep, OutputRef) and ep in single_writer_edges:
                     graph.add_consumed_edge(nid, single_writer_edges[ep])
 
-    for cid, src_ref in copy_source_reads.items():
-        if src_ref in single_writer_edges:
+    for cid, (_, src_ref) in copy_sources.items():
+        if isinstance(src_ref, OutputRef) and src_ref in single_writer_edges:
             graph.add_consumed_edge(cid, single_writer_edges[src_ref])
 
-    # 4. Compute construction order and init_copies boundaries.
-    instance_order = _compute_instance_order(validated)
-    instance_pos = {nid: idx for idx, nid in enumerate(instance_order)}
-    init_copies_map: dict[int, list[NodeId]] = defaultdict(list)
-    for sc in scheduled_copies:
-        if not sc.source_initialized_at_init:
-            continue
-        boundary = 0 if sc.source_node_id is None else instance_pos[sc.source_node_id] + 1
-        init_copies_map[boundary].append(sc.call_id)
-    init_copies = {b: tuple(cids) for b, cids in sorted(init_copies_map.items())}
-
-    # 5. Sort full propagation / "all" plan and each declared trigger-group plan.
+    # 4. Within a construction boundary the same copy-before-read order applies at init.
     def _run_sort(target: ExecutionGraph) -> ExecutionPlan:
         sched = scheduler() if scheduler is not None else None
         if cut_config is not None:
             return topological_sort(target, scheduler=sched, cut_config=cut_config)
         return topological_sort(target, scheduler=sched)
 
-    all_externals = tuple(ext.name for ext in snapshot.externals)
     full_plan = _run_sort(graph)
-    entries: dict[str, Entry] = {"all": Entry(full_plan, all_externals)}
+    init_only: set[NodeId] = set()
+    instance_order = _compute_instance_order(validated)
+    instance_pos = {nid: idx for idx, nid in enumerate(instance_order)}
+    init_copies_map: dict[int, list[NodeId]] = defaultdict(list)
+    if copy_sources:
+        for cid in full_plan.all_nodes():
+            if cid not in copy_sources:
+                continue
+            copy, src = copy_sources[cid]
+            if isinstance(src, OutputRef):
+                owner, ready = src.node_id, _is_init_written(validated, src)
+            elif isinstance(src, ExternalRef):
+                owner, ready = None, True
+            else:
+                prior = call_bindings[src]
+                assert isinstance(prior, ScheduledCopy)
+                owner, ready = prior.source_node_id, prior.source_initialized_at_init
+            call_bindings[cid] = ScheduledCopy(cid, copy, owner, ready)
+            if ready:
+                boundary = 0 if owner is None else instance_pos[owner] + 1
+                init_copies_map[boundary].append(cid)
+                if all(dep in init_only for dep in graph.nodes[cid]):
+                    init_only.add(cid)
+    init_copies = {b: tuple(cids) for b, cids in sorted(init_copies_map.items())}
 
+    # 5. A fixed slot is already populated. Keeping its unconditional copy as a runtime
+    # dependency would pull a clock-triggered reader out of its event frame.
+    all_externals = tuple(ext.name for ext in snapshot.externals)
+    runtime = full_plan
+    if init_only:
+        runtime = _run_sort(restrict_to(graph, graph.nodes.keys() - init_only))
+    entries: dict[str, Entry] = {"all": Entry(runtime, all_externals)}
     if snapshot.trigger_groups:
         reach = ReachabilityIndex.from_graph(graph)
         for group_name, ext_names in snapshot.trigger_groups:
