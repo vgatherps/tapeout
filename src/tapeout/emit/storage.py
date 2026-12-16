@@ -1,7 +1,7 @@
 """Route complete-overwrite outputs across a family of runtime entry points."""
 
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from heapq import heappop, heappush
 from types import MappingProxyType
@@ -190,10 +190,11 @@ def _lifetimes(
 
 
 def _color(
-    crossing: list[_Lifetime], types: Mapping[OutputRef, str] | None,
+    crossing: list[_Lifetime], types: Mapping[OutputRef, Hashable] | None,
 ) -> Mapping[OutputRef, int]:
-    active: list[tuple[_Position, int, str | None]] = []
-    free: defaultdict[str | None, list[int]] = defaultdict(list)
+    active: list[tuple[_Position, int, int]] = []
+    free: defaultdict[int, list[int]] = defaultdict(list)
+    kind_ids: dict[Hashable, int] = {}
     slots: dict[OutputRef, int] = {}
     count = 0
     for life in crossing:
@@ -202,7 +203,8 @@ def _color(
         while active and active[0][0] < life.first:
             _, slot, kind = heappop(active)
             heappush(free[kind], slot)
-        kind = types[life.value] if types is not None else None
+        raw_kind: Hashable = types[life.value] if types is not None else None
+        kind = kind_ids.setdefault(raw_kind, len(kind_ids))
         if free[kind]:
             slot = heappop(free[kind])
         else:
@@ -215,7 +217,7 @@ def _color(
 
 def _route(
     runs: tuple[Chunk, ...], lives: dict[OutputRef, _Lifetime],
-    off_board: frozenset[OutputRef], candidates: Mapping[OutputRef, str],
+    off_board: frozenset[OutputRef], candidates: Mapping[OutputRef, Hashable],
 ) -> Routes:
     # Insertion order is writer order, so the coloring sweep needs no sort.
     crossing = [
@@ -223,7 +225,7 @@ def _route(
         if life.first[0] != life.last[0] and life.value in off_board
     ]
     slots = _color(crossing, None)
-    kinds: dict[int, str] = {}
+    kinds: dict[int, Hashable] = {}
     for value, slot in slots.items():
         kind = candidates[value]
         if kinds.setdefault(slot, kind) != kind:
@@ -233,7 +235,7 @@ def _route(
 
 def plan_storage(
     plans: Sequence[ExecutionPlan], access: Mapping[NodeId, Access | None],
-    candidates: Mapping[OutputRef, str],
+    candidates: Mapping[OutputRef, Hashable],
 ) -> Layout:
     """Plan validated runtime entries together. An uncovered read pins every entry.
 

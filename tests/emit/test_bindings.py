@@ -19,7 +19,7 @@ from tapeout.emit.bindings import (
 from tapeout.emit.storage import Access
 from tapeout.ir.nodes import StructuralConstant
 from tapeout.ir.refs import ExternalRef, OutputRef
-from tapeout.registry import MethodSpec, NodeSpec, PortSpec, load_registry_schema
+from tapeout.registry import MethodSpec, NodeSpec, PortSpec, ValueType, load_registry_schema
 from tapeout.sort.types import (
     CutContinuation,
     EventHandler,
@@ -85,8 +85,8 @@ def test_unit_trigger_with_unrelated_projected_payload_and_scoped_clears() -> No
     board = check_board(REGISTRY, spec)
     assert {i: n.name for i, n in board.nodes.items()} == {0: "Pulse", 1: "EventLogger"}
     assert {i: m.name for i, m in board.methods.items()} == {COMPUTE: "compute", LOG: "on_log"}
-    assert board.type_of(Ref(BOOKS, 1, ("bid", "price"))) == "F64"
-    assert board.types[PULSE] == "Unit"
+    assert board.type_of(Ref(BOOKS, 1, ("bid", "price"))) == ValueType.plain("F64")
+    assert board.types[PULSE] == ValueType.plain("Unit")
     assert board.access[COMPUTE] == Access((), (PULSE,), (ALERT,))
     assert board.access[JOIN] is None
 
@@ -104,7 +104,7 @@ def test_no_id_required_for_an_unguarded_event_output() -> None:
             propagation=plan,
         ),
     )
-    assert board.types[PULSE] == "Unit"
+    assert board.types[PULSE] == ValueType.plain("Unit")
 
 
 @pytest.mark.parametrize(
@@ -255,8 +255,8 @@ def test_in_place_projection_is_a_buffer_read_for_copies_and_consumers() -> None
         ),
     ))
     assert board.resolve(POINT_X) == Ref(POINTS, 1, ("x",))
-    assert board.types[POINT] == "Point2D"
-    assert board.type_of(POINT_X) == "F64"
+    assert board.types[POINT] == ValueType.plain("Point2D")
+    assert board.type_of(POINT_X) == ValueType.plain("F64")
     assert board.access[COMPUTE] == board.access[COPY] == Access()
     assert board.access[LOG] == Access((), (LAST,))
 
@@ -355,7 +355,7 @@ def test_init_copies_at_one_boundary_run_in_tuple_order() -> None:
         init_copies={1: (COPY, save)},
         propagation=plan,
     )
-    assert check_board(REGISTRY, spec).type_of(Ref(final, 0)) == "F64"
+    assert check_board(REGISTRY, spec).type_of(Ref(final, 0)) == ValueType.plain("F64")
     with pytest.raises(ValueError, match="init copy 31 .*before construction"):
         check_board(REGISTRY, replace(spec, init_copies={1: (save, COPY)}))
 
@@ -408,7 +408,7 @@ def test_init_can_read_a_copied_buffer_but_not_a_later_instance() -> None:
         **spec.instances, 9: Instance("Seed", {"seed": seed_input}), 2: Instance("Constant", {}),
     }
     spec = replace(spec, instances=instances)
-    assert check_board(WITH_SEED, spec).type_of(seed_input) == "F64"
+    assert check_board(WITH_SEED, spec).type_of(seed_input) == ValueType.plain("F64")
     for copies in ({2: (COPY,)}, {}):
         with pytest.raises(ValueError, match="init of instance 9 .*before construction"):
             check_board(WITH_SEED, replace(spec, init_copies=copies))
@@ -438,7 +438,7 @@ def test_strided_init_copies_propagate_readiness_per_element_through_a_second_co
         entries={"all": Entry(plan, ("books",))}, propagation=plan, init_copies={1: (COPY, save)},
     )
     # No producer for points[0]: the initializer can observe its default invalid value.
-    assert check_board(WITH_SEED, spec).type_of(Ref(final, 0)) == "F64"
+    assert check_board(WITH_SEED, spec).type_of(Ref(final, 0)) == ValueType.plain("F64")
     # points[1] is written only by compute. Copying it twice doesn't make it initialized.
     calls = {**spec.calls, save: Copy(Ref(PRICES, 3), Ref(final, 0))}
     with pytest.raises(ValueError, match="without an initializing writer"):
@@ -474,7 +474,7 @@ def test_sparse_identical_instances_remain_distinct_when_only_one_escapes() -> N
     board = check_board(REGISTRY, spec)
     assert list(board.nodes) == [9, high, 2]
     assert board.resolve(Ref(left)) == Ref(left)
-    assert board.candidates == {right: "F64"}
+    assert board.candidates == {right: ValueType.plain("F64")}
     assert board.access[COPY] == Access((right,))
     assert board.access[MARK] == Access((OutputRef(9, "output"),) * 2, (right,))
 
@@ -610,7 +610,7 @@ def test_structural_constants_are_immutable_values_not_parameterized_instances()
     board = check_board(REGISTRY, spec)
     literal = OutputRef(9, "output")
     assert not board.nodes and not board.methods
-    assert board.type_of(Ref(literal)) == "F64"
+    assert board.type_of(Ref(literal)) == ValueType.plain("F64")
     assert board.access[COPY] == Access((literal,))
     assert literal not in board.candidates
     with pytest.raises(ValueError, match="registered method output"):
@@ -631,7 +631,7 @@ def test_structural_value_must_fit_the_registered_float_type() -> None:
     constant = StructuralConstant("F32", 1.0 + 2**-25)
     assert constant.value == 1.0
     spec = _structural(constant)
-    assert check_board(registry, spec).type_of(Ref(PRICES)) == "F32"
+    assert check_board(registry, spec).type_of(Ref(PRICES)) == ValueType.plain("F32")
     with pytest.raises(ValueError, match="overflows F32"):
         StructuralConstant("F32", 1e100)
     wrong = REGISTRY.model_copy(
