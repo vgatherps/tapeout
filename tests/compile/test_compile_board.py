@@ -158,13 +158,13 @@ def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) 
         TensorGather(
             sources=(
                 OutputRef(summed, "output"), ExternalRef("bias"), OutputRef(bid_px, "field"),
-                fixed.ref,
+                fixed.ref, OutputRef(summed, "output"),
             ),
-            shape=(4,),
+            shape=(5,),
             element_type="F64",
         )
     )
-    g.add_output_ref("vec", OutputRef(gathered, "value"), type_name="F64", shape=(4,))
+    g.add_output_ref("vec", OutputRef(gathered, "value"), type_name="F64", shape=(5,))
     g.add_output_ref("bid_px", OutputRef(bid_px, "field"), type_name="F64")
 
     spec = lower_board(g, registry)
@@ -197,6 +197,13 @@ def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) 
             assert(vec[2] == 100.25);
             assert(vec[3] == 2.5);
             assert(value(host.output("bid_px")) == 100.25);
+            assert(vec[4] == 101.0);
+
+            *static_cast<double*>(host.input("bias").data) = 1.75;
+            tapeout_mark(host.input("bias"));
+            host.run("all");
+            assert(vec[0] == 102.0);
+            assert(vec[4] == 102.0);
         }
         """,
         gather_board=bundle,

@@ -218,8 +218,12 @@ def _claim_storage(
         name = board.type_of(src, scalar=True)
         if not types[name].copy_assignable:
             raise ValueError(f"{name} is not copy assignable: {dst}")
-        if board.resolve(src).base == dst.base:
-            raise ValueError(f"copy requires distinct storage roots: {call}")
+        resolved = board.resolve(src)
+        if resolved.base == dst.base:
+            if call.count > 1:
+                raise ValueError(f"multi-element copy requires distinct storage roots: {call}")
+            if resolved.index == dst.index:
+                raise ValueError(f"copy requires distinct storage elements: {call}")
         if call.count > 1:
             if src.index is None:
                 raise ValueError(f"strided copy requires explicit element indices: {call}")

@@ -261,6 +261,16 @@ def test_in_place_projection_is_a_buffer_read_for_copies_and_consumers() -> None
     assert board.access[LOG] == Access((), (LAST,))
 
 
+@pytest.mark.parametrize("source", [Ref(POINT), Ref(POINTS, 1)])
+def test_copy_between_buffer_elements_depends_on_the_in_place_writer(source: Ref) -> None:
+    spec = _copy_board(Copy(source, Ref(POINTS, 0)))
+    board = check_board(REGISTRY, spec)
+    assert board.resolve(source) == Ref(POINTS, 1)
+    assert board.access[COPY] == Access()
+    with pytest.raises(ValueError, match="init copy .*before construction"):
+        check_board(REGISTRY, replace(spec, init_copies={0: (COPY,)}))
+
+
 def test_resolution_does_not_follow_later_mutations_of_the_input_mapping() -> None:
     destinations = {POINT: Ref(POINTS, 1)}
     board = check_board(REGISTRY, replace(_copy_board(), in_place=destinations))
@@ -279,7 +289,10 @@ def test_resolution_does_not_follow_later_mutations_of_the_input_mapping() -> No
         (replace(STRIDED, source_stride=2**64), "positive"),
         (replace(STRIDED, target=Ref(PRICES, False)), "invalid element index"),
         (Copy(Ref(POINT), Ref(PRICES, 0)), "type mismatch"),
-        (Copy(Ref(POINT), Ref(POINTS, 0)), "distinct storage"),
+        (Copy(Ref(POINT), Ref(POINTS, 1)), "distinct storage elements"),
+        (Copy(Ref(PRICES, 0), Ref(PRICES, 0)), "distinct storage elements"),
+        (Copy(Ref(PRICES, 0), Ref(PRICES, 2), count=2), "distinct storage roots"),
+        (Copy(Ref(POINTS, 0), Ref(POINTS, 1)), "overlapping writes"),
         (Copy(POINT_X, Ref(BOOKS, 0)), "owned buffer"),
         (Copy(POINT_X, Ref(POINT)), "owned buffer"),
         (Copy(STRIDED.source, Ref(POINTS, 0, ("x",))), "whole owned buffer"),
