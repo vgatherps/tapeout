@@ -333,6 +333,13 @@ def test_sparse_snapshot_rejects_invalid_live_and_dead_ids(bad_id: Any) -> None:
         assert f"got {bad_id!r}" in str(exc.value)
 
 
+def test_oversized_ids_cannot_mask_graph_load_errors() -> None:
+    huge = 1 << 16_384
+    for live_id, dead_id in ((huge, 2), (2, huge)):
+        with pytest.raises(GraphLoadError, match="16385-bit integer"):
+            _sparse_snapshot(live_id, dead_id)
+
+
 def test_snapshot_rejects_duplicate_externals_and_bad_registry_propagates_registry_error() -> None:
     with pytest.raises(GraphLoadError, match="duplicate external"):
         load_graph_dict(

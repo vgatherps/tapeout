@@ -32,7 +32,7 @@ from tapeout.ir.nodes import (
     TensorSpec,
     TensorTranspose,
 )
-from tapeout.ir.refs import EventRef, ExternalRef, OutputRef
+from tapeout.ir.refs import EventRef, ExternalRef, OutputRef, invalid_node_id_message
 from tapeout.prep.errors import GraphLoadError
 from tapeout.registry import U64_MAX
 from tapeout.registry._json import loads_strict_json
@@ -67,10 +67,7 @@ class GraphSnapshot:
             by_name[ext.name] = ext
         for nid in chain(self.nodes, self.dead_params):
             if isinstance(nid, bool) or not isinstance(nid, int) or not 0 <= nid <= U64_MAX:
-                raise GraphLoadError(
-                    "node IDs in nodes and dead_params must be unsigned 64-bit integers, "
-                    f"not bools, got {nid!r}"
-                )
+                raise GraphLoadError(invalid_node_id_message(nid))
         object.__setattr__(
             self, "nodes", MappingProxyType({nid: self.nodes[nid] for nid in sorted(self.nodes)})
         )
