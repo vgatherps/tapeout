@@ -2,11 +2,53 @@
 
 from pathlib import Path
 
+from tapeout.compile import compile_board, export_params_json
 from tapeout.emit import BoardSpec, Entry, Instance, Ref, StructuralConstant, emit_board
-from tapeout.ir.refs import OutputRef
+from tapeout.ir import Graph, OutputRef
+from tapeout.prep import load_graph_json, load_registry
 from tapeout.registry import load_registry_schema
 from tapeout.sort.types import ExecutionPlan
 from tests.emit import compile_cpp, dump_registry
+from tests.prep.builders import BASIC_REGISTRY_PATH, import_generated_basic_module
+
+
+def test_independent_parameters_on_one_compiled_board(tmp_path: Path) -> None:
+    m = import_generated_basic_module(tmp_path)
+    registry = load_registry(BASIC_REGISTRY_PATH)
+
+    def configured(left: float, right: float) -> Graph:
+        with Graph() as graph:
+            a = m.Constant(m.ConstantInit(value=left)).unique_name("left")
+            m.Constant(m.ConstantInit(value=-1)).unique_name("removed")
+            b = m.Constant(m.ConstantInit(value=right)).unique_name("right")
+            graph.add_output("a", a)
+            graph.add_output("b", b)
+        return graph
+
+    default = configured(5, 5)
+    changed = load_graph_json(configured(7, 11).to_json())
+    compile_cpp(
+        tmp_path,
+        f"""
+        #include <tapeout/board.h>
+        #include <cassert>
+        #include <string_view>
+        int main() {{
+            const auto& d = *tapeout_boards[0];
+            auto check = [&](std::string_view json, double a, double b) {{
+                tapeout_error error{{}};
+                auto* board = d.create(json.data(), json.size(), &error);
+                assert(board);
+                assert(*static_cast<const double*>(d.output(board, 0).data) == a);
+                assert(*static_cast<const double*>(d.output(board, 1).data) == b);
+                d.destroy(board);
+            }};
+            check(R"({export_params_json(default)})", 5, 5);
+            check(R"({export_params_json(changed)})", 7, 11);
+        }}
+        """,
+        board=compile_board(default, registry, shared=False),
+    )
 
 
 def test_sparse_configuration_and_explicit_selectors(tmp_path: Path) -> None:

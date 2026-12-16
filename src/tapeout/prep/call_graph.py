@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from tapeout.ir.nodes import GraphNode, NodeCall, TensorGather, TensorIndex
+from tapeout.ir.nodes import GraphNode, NodeCall, StructuralConstant, TensorGather, TensorIndex
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link, OutputRef, data_of
 from tapeout.prep._ir_walk import (
     NodeCallPortMaps,
@@ -143,8 +143,11 @@ class _TransparentResolver:
                     return (selected,)
         return tuple(iter_node_links(node))
 
+    def _is_transparent(self, ep: OutputRef) -> bool:
+        return not isinstance(self._nodes[ep.node_id], (NodeCall, StructuralConstant))
+
     def _resolve_endpoint_from_memo(self, ep: Endpoint) -> _ResolvedLinks:
-        if isinstance(ep, OutputRef) and not isinstance(self._nodes[ep.node_id], NodeCall):
+        if isinstance(ep, OutputRef) and self._is_transparent(ep):
             return self._memo[ep.node_id]
         return _ResolvedLinks(reads=_DepNode(items=(ep,)), triggers=None)
 
@@ -179,8 +182,6 @@ class _TransparentResolver:
             if nid in self._memo:
                 continue
             node = self._nodes[nid]
-            if isinstance(node, NodeCall):
-                continue
             links = self._effective_links(node)
             if not expanded:
                 stack.append((nid, True))
@@ -189,7 +190,7 @@ class _TransparentResolver:
                     if (
                         isinstance(ep, OutputRef)
                         and ep.node_id not in self._memo
-                        and not isinstance(self._nodes[ep.node_id], NodeCall)
+                        and self._is_transparent(ep)
                     ):
                         stack.append((ep.node_id, False))
             else:
@@ -204,7 +205,7 @@ class _TransparentResolver:
 
     def resolve_link(self, link: Link) -> _ResolvedLinks:
         ep = data_of(link)
-        if isinstance(ep, OutputRef) and not isinstance(self._nodes[ep.node_id], NodeCall):
+        if isinstance(ep, OutputRef) and self._is_transparent(ep):
             self._resolve_transparent_node(ep.node_id)
         return self._resolve_link_from_memo(link)
 

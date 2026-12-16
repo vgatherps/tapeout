@@ -45,7 +45,7 @@ def test_end_to_end_generated_dsl_to_compiled_board_live_and_wire(tmp_path: Path
 
         limit = m.Constant(m.ConstantInit(value=10.0)).unique_name("limit")
         cnt = m.Counter(trigger=tick, new_value=reset, initial=8.0).unique_name("counter")
-        total = m.Add(a=cnt, b=px)
+        total = m.Add(a=cnt, b=px).unique_name("total")
         alert = m.ThresholdAlert(threshold=limit, value=total)
         logged = m.EventLogger(alert.alert)
 
@@ -60,8 +60,11 @@ def test_end_to_end_generated_dsl_to_compiled_board_live_and_wire(tmp_path: Path
     live_spec = lower_board(g, registry)
     wire_spec = lower_board(wire_snap, registry)
     assert live_spec == wire_spec
-    assert "dead_limit" in live_spec.unique_names
-    assert "dead_add" not in live_spec.unique_names
+    assert live_spec.unique_names == {
+        "dead_limit": _dead_const.ref.node_id,
+        "limit": limit.ref.node_id,
+        "counter": cnt.ref.node_id,
+    }
     assert live_spec.dead_params == frozenset({_dead_const.ref.node_id})
 
     bundle = compile_board(g, registry, name="signal_board", shared=False, chunks_per_tu=2)
@@ -148,19 +151,27 @@ def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) 
             inputs=(("a", OutputRef(bid_px, "field")), ("b", ExternalRef("bias"))),
         )
     )
-    # Gather [summed (nested in-place!), bias (copied!), bid_px (copied!)]
+    m = import_generated_basic_module(tmp_path)
+    fixed = g.add_constant(2.5, m.F64).unique_name("literal")
+    g.add_output("fixed", fixed)
     gathered = g.add_node(
         TensorGather(
-            sources=(OutputRef(summed, "output"), ExternalRef("bias"), OutputRef(bid_px, "field")),
-            shape=(3,),
+            sources=(
+                OutputRef(summed, "output"), ExternalRef("bias"), OutputRef(bid_px, "field"),
+                fixed.ref,
+            ),
+            shape=(4,),
             element_type="F64",
         )
     )
-    g.add_output_ref("vec", OutputRef(gathered, "value"), type_name="F64", shape=(3,))
+    g.add_output_ref("vec", OutputRef(gathered, "value"), type_name="F64", shape=(4,))
     g.add_output_ref("bid_px", OutputRef(bid_px, "field"), type_name="F64")
 
     spec = lower_board(g, registry)
     assert OutputRef(summed, "output") in spec.in_place
+    assert fixed.ref not in spec.in_place
+    assert not spec.unique_names
+    assert spec == lower_board(load_graph_json(g.to_json()), registry)
 
     bundle = compile_board(g, registry, name="gather_board", shared=False)
     compile_cpp(
@@ -170,6 +181,9 @@ def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) 
         #include <nodes/structs.hpp>
         int main() {
             Host host(lookup("gather_board"));
+            assert(value(host.output("fixed")) == 2.5);
+            const auto* vec = static_cast<const double*>(host.output("vec").data);
+            assert(vec[3] == 2.5);
             auto* books = static_cast<tapeout_test::BBO*>(host.input("books").data);
             books[1].bid.price = 100.25;
             books[1].bid.size = 5.0;
@@ -178,10 +192,10 @@ def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) 
             tapeout_mark(host.input("bias"));
             host.run("all");
 
-            const auto* vec = static_cast<const double*>(host.output("vec").data);
             assert(vec[0] == 101.0);
             assert(vec[1] == 0.75);
             assert(vec[2] == 100.25);
+            assert(vec[3] == 2.5);
             assert(value(host.output("bid_px")) == 100.25);
         }
         """,

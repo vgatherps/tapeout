@@ -85,6 +85,12 @@ Consider `VecSum(gather(x, x))`:
   later-declared external handler on a distinct external (matching Breadboard
   `builder.rs:1169-1185`), and all `EVENT_HANDLER` calls on a node precede its `COMPUTE`.
 
+## Runtime parameter identity
+
+Unlike Breadboard, Tapeout keeps two calls to a parameterized node distinct even when they have identical inputs and defaults. A compiled board can then load different values for the two calls without changing its graph. Reuse the same edge to share an assignment. Parameterless calls and fixed literals still deduplicate.
+
+Use [`tapeout.compile.export_params_json(graph)`](../compile/params.py) for the JSON passed to `create`. A graph or wire snapshot includes all assignments. `export_params_json(prepared.validated.snapshot)` omits eliminated owners without renumbering surviving nodes. See the [runtime parameter tests](../../../tests/prep/test_runtime_params.py).
+
 ## Live vs. Wire `NodeCall.params` Handling
 
 `prep` treats `NodeCall.params` as an opaque JSON/Python descriptor and only checks

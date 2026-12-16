@@ -6,7 +6,15 @@ from pathlib import Path
 
 from tapeout.compile import ScheduledCopy, immovable_for_emit, lower_schedule
 from tapeout.ir.graph import Graph
-from tapeout.ir.nodes import ExternalDecl, NodeCall, OutputDecl, TensorGather, TensorSpec
+from tapeout.ir.nodes import (
+    ExternalDecl,
+    NodeCall,
+    OutputDecl,
+    StructuralConstant,
+    TensorGather,
+    TensorIndex,
+    TensorSpec,
+)
 from tapeout.ir.refs import EventRef, ExternalRef, OutputRef
 from tapeout.prep import (
     DecodedParamStruct,
@@ -198,6 +206,30 @@ def test_lower_schedule_gather_copies_triggers_and_init_copy_boundaries() -> Non
     assert by_slot[2].call_id in clk_nodes
     assert vec3_nid in clk_nodes
     assert by_slot[0].call_id not in clk_nodes
+
+
+def test_literal_is_copied_into_gather_before_its_consumer_is_constructed() -> None:
+    source = OutputRef(7, "output")
+    element = OutputRef(1, "element")
+    snapshot = GraphSnapshot(
+        externals=(),
+        nodes={
+            0: NodeCall("Add", inputs=(("a", element), ("b", element))),
+            1: TensorIndex(TensorSpec(OutputRef(2, "value"), (1,)), (0,), "F64"),
+            2: TensorGather((source,), (1,), "F64"),
+            7: StructuralConstant("F64", 3.0),
+        },
+        tags={nid: frozenset() for nid in (0, 1, 2, 7)},
+        unique_names={nid: () for nid in (0, 1, 2, 7)},
+        outputs=(OutputDecl("sum", OutputRef(0, "output"), "F64"),),
+        trigger_groups=(),
+    )
+    schedule = lower_schedule(prepare_graph(snapshot, load_registry(REGISTRY_PATH)))
+    assert schedule.instance_order == (7, 0)
+    (copy_id,) = schedule.init_copies[1]
+    copy = schedule.call_bindings[copy_id]
+    assert isinstance(copy, ScheduledCopy)
+    assert copy.copy.source == source and copy.copy.dest_buffer_id == 2
 
 
 def test_lower_schedule_topologically_orders_out_of_order_wire_instances() -> None:

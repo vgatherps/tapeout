@@ -12,10 +12,10 @@ from tapeout.emit.bindings import (
     Instance,
     Method,
     Ref,
-    StructuralConstant,
     check_board,
 )
 from tapeout.emit.storage import Chunk, plan_storage
+from tapeout.ir.nodes import StructuralConstant
 from tapeout.ir.refs import ExternalRef, OutputRef
 from tapeout.registry import MethodSpec, RegistrySpec
 from tapeout.sort.types import NodeId

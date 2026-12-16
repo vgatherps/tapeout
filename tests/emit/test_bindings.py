@@ -14,10 +14,10 @@ from tapeout.emit.bindings import (
     Instance,
     Method,
     Ref,
-    StructuralConstant,
     check_board,
 )
 from tapeout.emit.storage import Access
+from tapeout.ir.nodes import StructuralConstant
 from tapeout.ir.refs import ExternalRef, OutputRef
 from tapeout.registry import MethodSpec, NodeSpec, PortSpec, load_registry_schema
 from tapeout.sort.types import (
@@ -608,17 +608,19 @@ def test_structural_constants_are_immutable_values_not_parameterized_instances()
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf"), True, "2.0"])
 def test_structural_value_requires_a_finite_float(bad: Any) -> None:
-    with pytest.raises(ValueError, match="instance 9.*finite float"):
-        check_board(REGISTRY, _structural(StructuralConstant("F64", bad)))
+    with pytest.raises(ValueError, match="finite float"):
+        StructuralConstant("F64", bad)
 
 
 def test_structural_value_must_fit_the_registered_float_type() -> None:
     f32 = REGISTRY.type_map()["F64"].model_copy(update={"name": "F32", "cpp_type": "float"})
     registry = REGISTRY.model_copy(update={"types": (*REGISTRY.types, f32)})
-    spec = _structural(StructuralConstant("F32", 0.1))
+    constant = StructuralConstant("F32", 1.0 + 2**-25)
+    assert constant.value == 1.0
+    spec = _structural(constant)
     assert check_board(registry, spec).type_of(Ref(PRICES)) == "F32"
     with pytest.raises(ValueError, match="overflows F32"):
-        check_board(registry, _structural(StructuralConstant("F32", 1e100)))
+        StructuralConstant("F32", 1e100)
     wrong = REGISTRY.model_copy(
         update={"types": (*REGISTRY.types, f32.model_copy(update={"cpp_type": "double"}))}
     )
