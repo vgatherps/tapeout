@@ -5,6 +5,7 @@
 #include "nodes/basic.hpp"
 #include "nodes/structs.hpp"
 
+#include <tapeout/constant.hpp>
 #include <tapeout/describe.hpp>
 
 #include <array>
@@ -413,3 +414,576 @@ TEST_CASE("the default registry name follows the C++ alias on both ports and typ
     };
     CHECK(d.value_types == expected);
 }
+
+namespace describe_fixture {
+
+struct ScaleConfig {
+    double factor;
+    std::int64_t shift;
+};
+
+template <ScaleConfig Cfg, bool Clamp>
+struct ScaleAndShift {
+    double offset;
+    static ScaleAndShift init(tapeout::Param<double, "offset"> off) { return {*off}; }
+    void compute(tapeout::In<double, "x"> x, tapeout::Out<double, "y"> y) const {
+        double v = *x * Cfg.factor + static_cast<double>(Cfg.shift) + offset;
+        if constexpr (Clamp) {
+            if (v < 0.0) v = 0.0;
+        }
+        y.set(v);
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, ScaleAndShift, init),
+                                             TAPEOUT_METHOD(compute, ScaleAndShift, compute)>;
+};
+
+template <std::uint64_t Window>
+struct WindowSum {
+    static_assert(Window > 0);
+    std::array<double, Window> ring{};
+    std::uint64_t pos = 0;
+    std::uint64_t count = 0;
+    double sum = 0.0;
+
+    static WindowSum init() { return {}; }
+    void compute(tapeout::In<double, "x"> x, tapeout::Out<double, "out"> out) {
+        if (count == Window) {
+            sum -= ring[pos];
+        } else {
+            ++count;
+        }
+        ring[pos] = *x;
+        sum += *x;
+        pos = (pos + 1) % Window;
+        out.set(sum);
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, WindowSum, init),
+                                             TAPEOUT_METHOD(compute, WindowSum, compute)>;
+};
+
+struct ImmovableConstVal {
+    double x = 0.0;
+    constexpr ImmovableConstVal() = default;
+    ImmovableConstVal(const ImmovableConstVal&) = delete;
+    ImmovableConstVal& operator=(const ImmovableConstVal&) = delete;
+    ImmovableConstVal(ImmovableConstVal&&) = delete;
+    ImmovableConstVal& operator=(ImmovableConstVal&&) = delete;
+};
+
+}  // namespace describe_fixture
+
+template <>
+struct tapeout::ValueSpec<describe_fixture::ImmovableConstVal> {
+    static constexpr describe_fixture::ImmovableConstVal invalid() noexcept { return {}; }
+    static constexpr void invalidate(describe_fixture::ImmovableConstVal& v) noexcept { v.x = 0.0; }
+    static constexpr bool is_valid(const describe_fixture::ImmovableConstVal& v) noexcept { return v.x == v.x; }
+};
+
+namespace describe_fixture {
+
+template <double X>
+struct ConstImmovable {
+    static constexpr ConstImmovable init(tapeout::ConstOut<ImmovableConstVal, "out"> out);
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, ConstImmovable, init)>;
+};
+
+template <double X>
+constexpr ConstImmovable<X> ConstImmovable<X>::init(tapeout::ConstOut<ImmovableConstVal, "out"> out) {
+    (*out).x = X;
+    return {};
+}
+
+}  // namespace describe_fixture
+
+TAPEOUT_TYPE(describe_fixture::ScaleConfig, "describe_test.cpp");
+TAPEOUT_TYPE(describe_fixture::ImmovableConstVal, "describe_test.cpp");
+TAPEOUT_TEMPLATE(describe_fixture::ScaleAndShift, "describe_test.cpp",
+                 tapeout::Nttp<describe_fixture::ScaleConfig, "cfg">, tapeout::Nttp<bool, "clamp">);
+TAPEOUT_TEMPLATE(describe_fixture::WindowSum, "describe_test.cpp", tapeout::Nttp<std::uint64_t, "window">);
+TAPEOUT_TEMPLATE(describe_fixture::ConstImmovable, "describe_test.cpp", tapeout::Nttp<double, "x">);
+
+namespace describe_fixture {
+
+template <std::size_t N>
+struct Vec {
+    std::array<double, N> data{};
+    bool valid = false;
+};
+
+}  // namespace describe_fixture
+
+template <std::size_t N>
+struct tapeout::ValueSpec<describe_fixture::Vec<N>> {
+    static constexpr describe_fixture::Vec<N> invalid() noexcept { return {}; }
+    static constexpr void invalidate(describe_fixture::Vec<N>& v) noexcept { v.valid = false; }
+    static constexpr bool is_valid(const describe_fixture::Vec<N>& v) noexcept { return v.valid; }
+};
+
+template <std::size_t N>
+struct tapeout::AlwaysLoadable<describe_fixture::Vec<N>> : std::true_type {};
+
+TAPEOUT_TEMPLATE(describe_fixture::Vec, "describe_test.cpp",
+                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>);
+
+namespace describe_fixture {
+
+template <std::size_t N>
+struct FillVec {
+    static void compute(tapeout::In<double, "v"> v, tapeout::Out<Vec<N>, "out"> out) {
+        Vec<N> res{};
+        res.data.fill(*v);
+        res.valid = true;
+        out.set(res);
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, FillVec, compute)>;
+};
+
+template <std::size_t N, std::size_t Window>
+struct RollingVector {
+    static_assert(N >= 1 && Window >= 1);
+    std::array<double, N * Window> history{};
+    std::size_t pos = 0;
+
+    void compute(tapeout::In<Vec<N>, "x"> x, tapeout::Out<Vec<N>, "out"> out) {
+        out.set(*x);
+        pos = (pos + 1) % Window;
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, RollingVector, compute)>;
+};
+
+template <std::size_t N>
+struct DotVec {
+    static void compute(tapeout::In<Vec<N>, "a"> a, tapeout::In<Vec<N>, "b"> b,
+                        tapeout::Out<double, "out"> out) {
+        double acc = 0.0;
+        for (std::size_t i = 0; i < N; ++i) acc += (*a).data[i] * (*b).data[i];
+        out.set(acc);
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, DotVec, compute)>;
+};
+
+struct FixedVec4 {
+    static void compute(tapeout::In<Vec<4>, "x"> x, tapeout::Out<Vec<4>, "out"> out) { out.set(*x); }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, FixedVec4, compute)>;
+};
+
+template <std::size_t N>
+struct BadOffsetVec {
+    static void compute(tapeout::In<Vec<N>, "x"> x, tapeout::Out<Vec<N + 1>, "out"> out) {
+        (void)x;
+        out.set(Vec<N + 1>{});
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, BadOffsetVec, compute)>;
+};
+
+template <std::size_t M, std::size_t N>
+struct BadSumVec {
+    static void compute(tapeout::In<Vec<M>, "a"> a, tapeout::In<Vec<N>, "b"> b,
+                        tapeout::Out<Vec<M + N>, "out"> out) {
+        (void)a;
+        (void)b;
+        out.set(Vec<M + N>{});
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, BadSumVec, compute)>;
+};
+
+template <std::size_t N>
+struct BadStateFamily {
+    std::array<double, N> buf{};
+    void compute(tapeout::In<double, "x"> x, tapeout::Out<double, "out"> out) { out.set(*x + buf[0]); }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, BadStateFamily, compute)>;
+};
+
+template <>
+struct BadStateFamily<3> {
+    static void compute(tapeout::In<double, "x"> x, tapeout::Out<double, "out"> out) { out.set(*x); }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, BadStateFamily, compute)>;
+};
+
+template <std::size_t N>
+struct BadMethodFamily {
+    double acc = 0.0;
+    void compute(tapeout::In<double, "x"> x, tapeout::Out<double, "out"> out) { out.set(*x + acc); }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, BadMethodFamily, compute)>;
+};
+
+template <>
+struct BadMethodFamily<3> {
+    double acc = 10.0;
+    static BadMethodFamily init() { return {10.0}; }
+    void compute(tapeout::In<double, "x"> x, tapeout::Out<double, "out"> out) { out.set(*x + acc); }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, BadMethodFamily, compute),
+                                             TAPEOUT_METHOD(init, BadMethodFamily, init)>;
+};
+
+}  // namespace describe_fixture
+
+TAPEOUT_TEMPLATE(describe_fixture::FillVec, "describe_test.cpp",
+                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>);
+TAPEOUT_TEMPLATE(describe_fixture::RollingVector, "describe_test.cpp",
+                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>,
+                 tapeout::Nttp<std::size_t, "window", tapeout::min_inc<std::size_t>(1)>);
+TAPEOUT_TEMPLATE(describe_fixture::DotVec, "describe_test.cpp",
+                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>);
+TAPEOUT_TYPE(describe_fixture::FixedVec4, "describe_test.cpp");
+TAPEOUT_TEMPLATE(describe_fixture::BadOffsetVec, "describe_test.cpp", tapeout::Nttp<std::size_t, "n">);
+TAPEOUT_TEMPLATE(describe_fixture::BadSumVec, "describe_test.cpp",
+                 tapeout::Nttp<std::size_t, "m">, tapeout::Nttp<std::size_t, "n">);
+TAPEOUT_TEMPLATE(describe_fixture::BadStateFamily, "describe_test.cpp", tapeout::Nttp<std::size_t, "n">);
+TAPEOUT_TEMPLATE(describe_fixture::BadMethodFamily, "describe_test.cpp", tapeout::Nttp<std::size_t, "n">);
+
+TEST_CASE("ConstantF32 and ConstantF64 describe NTTP parameters and immutable ConstOut ports") {
+    const auto d64 = tapeout::describe_family<tapeout::ConstantF64>();
+    CHECK(d64.error.empty());
+    CHECK(d64.name == "ConstantF64");
+    CHECK(d64.cpp_type == "tapeout::ConstantF64");
+    CHECK_FALSE(d64.has_state);
+    CHECK_FALSE(d64.params.has_value());
+    REQUIRE(d64.nttp_params.size() == 1);
+    CHECK(d64.nttp_params[0].name == "value");
+    CHECK(d64.nttp_params[0].source == "explicit");
+    CHECK(d64.nttp_params[0].schema.type == "f64");
+    CHECK(d64.nttp_params[0].schema.cpp_type == "double");
+    REQUIRE(d64.methods.size() == 1);
+    REQUIRE(d64.methods[0].ports.size() == 1);
+    CHECK(d64.methods[0].ports[0].name == "output");
+    CHECK(d64.methods[0].ports[0].immutable == true);
+
+    constexpr double evaluated = [] {
+        double out = tapeout::Value<double>::invalid();
+        (void)tapeout::ConstantF64<3.5>::init(tapeout::ConstOut<double, "output">{out});
+        return out;
+    }();
+    CHECK(evaluated == 3.5);
+
+    const auto d32 = tapeout::describe_family<tapeout::ConstantF32>();
+    CHECK(d32.error.empty());
+    REQUIRE(d32.nttp_params.size() == 1);
+    CHECK(d32.nttp_params[0].schema.type == "f32");
+    CHECK(d32.methods[0].ports[0].immutable == true);
+
+    const auto dimmov = tapeout::describe_family<describe_fixture::ConstImmovable>();
+    CHECK(dimmov.error.empty());
+    CHECK_FALSE(dimmov.has_state);
+    REQUIRE(dimmov.nttp_params.size() == 1);
+    CHECK(dimmov.methods[0].ports[0].immutable == true);
+}
+
+TEST_CASE("templated nodes support struct NTTPs, runtime Params, and NTTP-sized storage") {
+    const auto d = tapeout::describe_family<describe_fixture::ScaleAndShift>();
+    CHECK(d.error.empty());
+    CHECK(d.name == "ScaleAndShift");
+    CHECK(d.cpp_type == "describe_fixture::ScaleAndShift");
+    CHECK(d.has_state);
+    REQUIRE(d.params.has_value());
+    CHECK(d.params->type == "f64");
+    REQUIRE(d.nttp_params.size() == 2);
+    CHECK(d.nttp_params[0].name == "cfg");
+    CHECK(d.nttp_params[0].source == "explicit");
+    CHECK(d.nttp_params[0].schema.type == "struct");
+    CHECK(d.nttp_params[0].schema.cpp_type == "describe_fixture::ScaleConfig");
+    REQUIRE(d.nttp_params[0].schema.fields.size() == 2);
+    CHECK(d.nttp_params[0].schema.fields[0].name == "factor");
+    CHECK(d.nttp_params[0].schema.fields[1].name == "shift");
+    CHECK(d.nttp_params[1].name == "clamp");
+    CHECK(d.nttp_params[1].source == "explicit");
+    CHECK(d.nttp_params[1].schema.type == "bool");
+
+    const auto w = tapeout::describe_family<describe_fixture::WindowSum>();
+    CHECK(w.error.empty());
+    CHECK(w.name == "WindowSum");
+    CHECK(w.cpp_type == "describe_fixture::WindowSum");
+    CHECK(w.has_state);
+    REQUIRE(w.nttp_params.size() == 1);
+    CHECK(w.nttp_params[0].name == "window");
+    CHECK(w.nttp_params[0].source == "explicit");
+    CHECK(w.nttp_params[0].schema.type == "u64");
+}
+
+TEST_CASE("family contract infers parameterized value type arguments and distinguishes fixed literals") {
+    const auto rolling = tapeout::describe_family<describe_fixture::RollingVector>();
+    REQUIRE(rolling.error.empty());
+    CHECK(rolling.has_state);
+    REQUIRE(rolling.nttp_params.size() == 2);
+    CHECK(rolling.nttp_params[0].name == "n");
+    CHECK(rolling.nttp_params[0].source == "inferred");
+    REQUIRE(rolling.nttp_params[0].bounds.has_value());
+    REQUIRE(rolling.nttp_params[0].bounds->min_inc.has_value());
+    CHECK(rolling.nttp_params[0].bounds->min_inc->u64_val == 1);
+    CHECK(rolling.nttp_params[1].name == "window");
+    CHECK(rolling.nttp_params[1].source == "explicit");
+    REQUIRE(rolling.methods.size() == 1);
+    REQUIRE(rolling.methods[0].ports.size() == 2);
+    CHECK(rolling.methods[0].ports[0].type == "Vec");
+    REQUIRE(rolling.methods[0].ports[0].type_args.size() == 1);
+    CHECK(rolling.methods[0].ports[0].type_args[0].param == "n");
+    CHECK(rolling.methods[0].ports[1].type == "Vec");
+    REQUIRE(rolling.methods[0].ports[1].type_args.size() == 1);
+    CHECK(rolling.methods[0].ports[1].type_args[0].param == "n");
+    REQUIRE(rolling.value_types.size() == 1);
+    CHECK(rolling.value_types[0].name == "Vec");
+    REQUIRE(rolling.value_types[0].nttp_params.size() == 1);
+    CHECK(rolling.value_types[0].nttp_params[0].name == "n");
+
+    const auto fill = tapeout::describe_family<describe_fixture::FillVec>();
+    REQUIRE(fill.error.empty());
+    REQUIRE(fill.nttp_params.size() == 1);
+    CHECK(fill.nttp_params[0].name == "n");
+    CHECK(fill.nttp_params[0].source == "explicit");
+    REQUIRE(fill.methods[0].ports[1].type_args.size() == 1);
+    CHECK(fill.methods[0].ports[1].type_args[0].param == "n");
+
+    const auto dot = tapeout::describe_family<describe_fixture::DotVec>();
+    REQUIRE(dot.error.empty());
+    REQUIRE(dot.nttp_params.size() == 1);
+    CHECK(dot.nttp_params[0].source == "inferred");
+    CHECK(dot.methods[0].ports[0].type_args[0].param == "n");
+    CHECK(dot.methods[0].ports[1].type_args[0].param == "n");
+
+    const auto fixed = tapeout::describe<describe_fixture::FixedVec4>();
+    REQUIRE(fixed.error.empty());
+    REQUIRE(fixed.methods[0].ports[0].type_args.size() == 1);
+    CHECK(fixed.methods[0].ports[0].type_args[0].param.empty());
+    REQUIRE(fixed.methods[0].ports[0].type_args[0].value.has_value());
+    CHECK(fixed.methods[0].ports[0].type_args[0].value->scalar.u64_val == 4);
+}
+
+TEST_CASE("family contract diagnoses unrepresentable dependencies and specialization drift") {
+    const auto offset = tapeout::describe_family<describe_fixture::BadOffsetVec>();
+    CHECK_FALSE(offset.error.empty());
+    CHECK(offset.error.find("unrepresentable") != std::string::npos);
+
+    const auto sum = tapeout::describe_family<describe_fixture::BadSumVec>();
+    CHECK_FALSE(sum.error.empty());
+    CHECK(sum.error.find("unrepresentable") != std::string::npos);
+
+    const auto state = tapeout::describe_family<describe_fixture::BadStateFamily>();
+    CHECK_FALSE(state.error.empty());
+    CHECK(state.error.find("has_state") != std::string::npos);
+
+    const auto method = tapeout::describe_family<describe_fixture::BadMethodFamily>();
+    CHECK_FALSE(method.error.empty());
+    CHECK(method.error.find("method count") != std::string::npos);
+}
+
+namespace describe_fixture {
+
+template <float S>
+struct Scaled {
+    double v = 0.0;
+};
+
+}  // namespace describe_fixture
+
+template <float S>
+struct tapeout::ValueSpec<describe_fixture::Scaled<S>> {
+    static constexpr describe_fixture::Scaled<S> invalid() noexcept { return {}; }
+    static constexpr void invalidate(describe_fixture::Scaled<S>& x) noexcept { x.v = 0.0; }
+    static constexpr bool is_valid(const describe_fixture::Scaled<S>&) noexcept { return true; }
+};
+
+template <float S>
+struct tapeout::AlwaysLoadable<describe_fixture::Scaled<S>> : std::true_type {};
+
+TAPEOUT_TEMPLATE(describe_fixture::Scaled, "describe_test.cpp",
+                 tapeout::Nttp<float, "s", tapeout::min_inc<float>(1e9f)>);
+
+namespace describe_fixture {
+
+template <float S>
+struct UseScaledLargeBound {
+    static void compute(tapeout::In<Scaled<S>, "x"> x, tapeout::Out<Scaled<S>, "out"> out) { out.set(*x); }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, UseScaledLargeBound, compute)>;
+};
+
+template <float S>
+struct SingletonFloatBound {
+    static void compute(tapeout::In<double, "x"> x, tapeout::Out<double, "out"> out) { out.set(*x + S); }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, SingletonFloatBound, compute)>;
+};
+
+template <float S>
+struct MaxFloatBound {
+    static void compute(tapeout::In<double, "x"> x, tapeout::Out<double, "out"> out) { out.set(*x + S); }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, MaxFloatBound, compute)>;
+};
+
+template <std::size_t N>
+struct OutOfBoundsProbes {
+    static void compute(tapeout::In<double, "x"> x, tapeout::Out<double, "out"> out) {
+        out.set(*x + static_cast<double>(N));
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, OutOfBoundsProbes, compute)>;
+};
+
+template <std::size_t N>
+struct DuplicateProbes {
+    static void compute(tapeout::In<double, "x"> x, tapeout::Out<double, "out"> out) {
+        out.set(*x + static_cast<double>(N));
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, DuplicateProbes, compute)>;
+};
+
+template <std::size_t N>
+struct FFT {
+    static_assert(std::has_single_bit(N), "FFT requires power-of-two N");
+    std::array<double, N> scratch{};
+
+    void compute(tapeout::In<Vec<N>, "x"> x, tapeout::Out<Vec<N>, "out"> out) {
+        out.set(*x);
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, FFT, compute)>;
+};
+
+}  // namespace describe_fixture
+
+TAPEOUT_TEMPLATE(describe_fixture::UseScaledLargeBound, "describe_test.cpp",
+                 tapeout::Nttp<float, "s", tapeout::min_inc<float>(1e9f)>);
+TAPEOUT_TEMPLATE(describe_fixture::SingletonFloatBound, "describe_test.cpp",
+                 tapeout::Nttp<float, "scale", tapeout::range_inc<float>(1e9f, 1e9f)>);
+TAPEOUT_TEMPLATE(describe_fixture::MaxFloatBound, "describe_test.cpp",
+                 tapeout::Nttp<float, "hi_scale",
+                               tapeout::min_inc<float>(std::numeric_limits<float>::max())>);
+TAPEOUT_TEMPLATE(describe_fixture::OutOfBoundsProbes, "describe_test.cpp",
+                 tapeout::Nttp<std::size_t, "width",
+                               tapeout::min_inc<std::size_t>(10).with_probes(2, 4)>);
+TAPEOUT_TEMPLATE(describe_fixture::DuplicateProbes, "describe_test.cpp",
+                 tapeout::Nttp<std::size_t, "lanes", tapeout::probes<std::size_t>(8, 8)>);
+TAPEOUT_TEMPLATE(describe_fixture::FFT, "describe_test.cpp",
+                 tapeout::Nttp<std::size_t, "n",
+                               tapeout::min_inc<std::size_t>(2).with_probes(8, 16)>);
+
+TEST_CASE("large float bounds produce distinct probes and infer direct dependencies") {
+    const auto d = tapeout::describe_family<describe_fixture::UseScaledLargeBound>();
+    REQUIRE(d.error.empty());
+    REQUIRE(d.nttp_params.size() == 1);
+    CHECK(d.nttp_params[0].name == "s");
+    CHECK(d.nttp_params[0].source == "inferred");
+    REQUIRE(d.methods.size() == 1);
+    REQUIRE(d.methods[0].ports.size() == 2);
+    REQUIRE(d.methods[0].ports[0].type_args.size() == 1);
+    CHECK(d.methods[0].ports[0].type_args[0].param == "s");
+    CHECK_FALSE(d.methods[0].ports[0].type_args[0].value.has_value());
+    REQUIRE(d.methods[0].ports[1].type_args.size() == 1);
+    CHECK(d.methods[0].ports[1].type_args[0].param == "s");
+}
+
+TEST_CASE("unprobable bounds or invalid author probes fail registration naming the parameter") {
+    const auto singleton = tapeout::describe_family<describe_fixture::SingletonFloatBound>();
+    CHECK_FALSE(singleton.error.empty());
+    CHECK(singleton.error.find("scale") != std::string::npos);
+
+    const auto at_max = tapeout::describe_family<describe_fixture::MaxFloatBound>();
+    CHECK_FALSE(at_max.error.empty());
+    CHECK(at_max.error.find("hi_scale") != std::string::npos);
+
+    const auto oob = tapeout::describe_family<describe_fixture::OutOfBoundsProbes>();
+    CHECK_FALSE(oob.error.empty());
+    CHECK(oob.error.find("width") != std::string::npos);
+
+    const auto dup = tapeout::describe_family<describe_fixture::DuplicateProbes>();
+    CHECK_FALSE(dup.error.empty());
+    CHECK(dup.error.find("lanes") != std::string::npos);
+}
+
+TEST_CASE("author-supplied reflection probes register constrained families like FFT<N>") {
+    const auto fft = tapeout::describe_family<describe_fixture::FFT>();
+    REQUIRE(fft.error.empty());
+    REQUIRE(fft.nttp_params.size() == 1);
+    CHECK(fft.nttp_params[0].name == "n");
+    CHECK(fft.nttp_params[0].source == "inferred");
+    REQUIRE(fft.nttp_params[0].bounds.has_value());
+    REQUIRE(fft.nttp_params[0].bounds->min_inc.has_value());
+    CHECK(fft.nttp_params[0].bounds->min_inc->u64_val == 2);
+    REQUIRE(fft.methods[0].ports[0].type_args.size() == 1);
+    CHECK(fft.methods[0].ports[0].type_args[0].param == "n");
+    REQUIRE(fft.methods[0].ports[1].type_args.size() == 1);
+    CHECK(fft.methods[0].ports[1].type_args[0].param == "n");
+    // Probes are reflection-only; FFT<32> remains a valid specialization.
+    static_assert(sizeof(describe_fixture::FFT<32>) >= 32 * sizeof(double));
+}
+
+namespace describe_fixture {
+
+struct NonConstexprEqCfg {
+    std::uint64_t a;
+    std::uint64_t b;
+    bool operator==(const NonConstexprEqCfg& o) const { return a == o.a && b == o.b; }
+};
+
+struct PartialEqCfg {
+    std::uint64_t a;
+    std::uint64_t b;
+    constexpr bool operator==(const PartialEqCfg& o) const { return a == o.a; }
+};
+
+struct AlwaysFalseEqCfg {
+    std::uint64_t a;
+    std::uint64_t b;
+    constexpr bool operator==(const AlwaysFalseEqCfg&) const { return false; }
+};
+
+}  // namespace describe_fixture
+
+TAPEOUT_TYPE(describe_fixture::NonConstexprEqCfg, "describe_test.cpp");
+TAPEOUT_TYPE(describe_fixture::PartialEqCfg, "describe_test.cpp");
+TAPEOUT_TYPE(describe_fixture::AlwaysFalseEqCfg, "describe_test.cpp");
+
+namespace describe_fixture {
+
+template <NonConstexprEqCfg C>
+struct UseNonConstexprEqCfg {
+    static void compute(tapeout::In<double, "x"> x, tapeout::Out<double, "out"> out) {
+        out.set(*x + static_cast<double>(C.a + C.b));
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, UseNonConstexprEqCfg, compute)>;
+};
+
+template <PartialEqCfg C>
+struct UsePartialEqCfg {
+    static void compute(tapeout::In<double, "x"> x, tapeout::Out<double, "out"> out) {
+        out.set(*x + static_cast<double>(C.a + C.b));
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, UsePartialEqCfg, compute)>;
+};
+
+template <AlwaysFalseEqCfg C>
+struct UseDuplicateAggregateProbes {
+    static void compute(tapeout::In<double, "x"> x, tapeout::Out<double, "out"> out) {
+        out.set(*x + static_cast<double>(C.a + C.b));
+    }
+    using tapeout_methods =
+        tapeout::methods<TAPEOUT_METHOD(compute, UseDuplicateAggregateProbes, compute)>;
+};
+
+}  // namespace describe_fixture
+
+TAPEOUT_TEMPLATE(
+    describe_fixture::UseNonConstexprEqCfg, "describe_test.cpp",
+    tapeout::Nttp<describe_fixture::NonConstexprEqCfg, "cfg",
+                  tapeout::probes<describe_fixture::NonConstexprEqCfg>({1, 10}, {1, 20})>);
+TAPEOUT_TEMPLATE(
+    describe_fixture::UsePartialEqCfg, "describe_test.cpp",
+    tapeout::Nttp<describe_fixture::PartialEqCfg, "cfg",
+                  tapeout::probes<describe_fixture::PartialEqCfg>({1, 10}, {1, 20})>);
+TAPEOUT_TEMPLATE(
+    describe_fixture::UseDuplicateAggregateProbes, "describe_test.cpp",
+    tapeout::Nttp<describe_fixture::AlwaysFalseEqCfg, "cfg",
+                  tapeout::probes<describe_fixture::AlwaysFalseEqCfg>({1, 10}, {1, 10})>);
+
+TEST_CASE("explicit aggregate probes use reflected field equality instead of user operator==") {
+    const auto non_ce = tapeout::describe_family<describe_fixture::UseNonConstexprEqCfg>();
+    REQUIRE(non_ce.error.empty());
+    REQUIRE(non_ce.nttp_params.size() == 1);
+    CHECK(non_ce.nttp_params[0].name == "cfg");
+
+    const auto partial = tapeout::describe_family<describe_fixture::UsePartialEqCfg>();
+    REQUIRE(partial.error.empty());
+    REQUIRE(partial.nttp_params.size() == 1);
+    CHECK(partial.nttp_params[0].name == "cfg");
+
+    const auto dup = tapeout::describe_family<describe_fixture::UseDuplicateAggregateProbes>();
+    CHECK_FALSE(dup.error.empty());
+    CHECK(dup.error.find("identical reflection probes") != std::string::npos);
+}
+

@@ -15,25 +15,42 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    PlainSerializer,
     ValidationError,
     model_validator,
 )
 
-from tapeout.registry._json import checked_finite_float, load_strict_json_object
+from tapeout.registry._json import load_strict_json_object
+from tapeout.registry.structural import (
+    F32_MAX as F32_MAX,
+)
+from tapeout.registry.structural import (
+    I64_MAX as I64_MAX,
+)
+from tapeout.registry.structural import (
+    I64_MIN as I64_MIN,
+)
+from tapeout.registry.structural import (
+    U64_MAX as U64_MAX,
+)
+from tapeout.registry.structural import (
+    StructuralScalar,
+    StructuralStruct,
+    StructuralValue,
+    coerce_scalar_raw,
+    structural_value_from_wire,
+)
 
 # ===== Schema Constants & Type Aliases =====
 
 SUPPORTED_SCHEMA_VERSION = 2
 
 SCALAR_PARAM_TYPES: frozenset[str] = frozenset({"f64", "f32", "i64", "u64", "bool", "string"})
+NTTP_SCALAR_TYPES: frozenset[str] = frozenset({"f64", "f32", "i64", "u64", "bool"})
 NUMERIC_PARAM_TYPES: frozenset[str] = frozenset({"f64", "f32", "i64", "u64"})
 
-I64_MIN = -(1 << 63)
-I64_MAX = (1 << 63) - 1
-U64_MAX = (1 << 64) - 1
-F32_MAX = 3.4028234663852886e38
-
 type TypeKind = Literal["builtin", "struct", "opaque"]
+type NttpSource = Literal["explicit", "inferred"]
 type PortAccess = Literal["read", "write"]
 type PortKind = Literal[
     "scalar",
@@ -48,6 +65,47 @@ type PortKind = Literal[
 ]
 type MethodKind = Literal["init", "compute", "event", "cleanup"]
 type ParamBoundScalar = int | float | bool | str
+
+# Known built-in / standard-library C++ scalar spellings mapped to their Tapeout param type
+# (or None when unsupported by Tapeout). Custom typedef aliases (e.g. "Start") are omitted
+# here and checked at C++ compile time via static_assert against the live header.
+_KNOWN_CPP_SCALAR_TYPES: dict[str, str | None] = {
+    "double": "f64",
+    "float": "f32",
+    "bool": "bool",
+    "int64_t": "i64",
+    "std::int64_t": "i64",
+    "uint64_t": "u64",
+    "std::uint64_t": "u64",
+    "size_t": "u64",
+    "std::size_t": "u64",
+    "std::string": "string",
+    "int": None,
+    "unsigned": None,
+    "unsigned int": None,
+    "short": None,
+    "unsigned short": None,
+    "long": None,
+    "unsigned long": None,
+    "long long": None,
+    "unsigned long long": None,
+    "long double": None,
+    "char": None,
+    "signed char": None,
+    "unsigned char": None,
+    "int8_t": None,
+    "std::int8_t": None,
+    "uint8_t": None,
+    "std::uint8_t": None,
+    "int16_t": None,
+    "std::int16_t": None,
+    "uint16_t": None,
+    "std::uint16_t": None,
+    "int32_t": None,
+    "std::int32_t": None,
+    "uint32_t": None,
+    "std::uint32_t": None,
+}
 
 _VALID_READ_PORT_KINDS: frozenset[str] = frozenset(
     {
@@ -70,7 +128,7 @@ _EVENT_PORT_KINDS: frozenset[str] = frozenset(
 _EVENT_READ_PORT_KINDS: frozenset[str] = frozenset({"event_payload", "event_tensor_payload"})
 _AGGREGATE_PORT_KINDS: frozenset[str] = frozenset({"aggregate_scalar", "aggregate_tensor"})
 
-_SCHEMA_CFG = ConfigDict(frozen=True, strict=True, extra="ignore", populate_by_name=True)
+_SCHEMA_CFG = ConfigDict(frozen=True, strict=True, extra="forbid", populate_by_name=True)
 
 
 def _list_to_tuple(value: Any) -> Any:
@@ -134,34 +192,39 @@ def _validate_param_type_name(type_name: str, *, context: str, allow_struct: boo
     raise ValueError(f"{context} has unsupported parameter type {type_name!r}")
 
 
-def _validate_bound_scalar(value: Any, *, type_name: str, context: str) -> None:
-    if type_name in ("f64", "f32"):
-        checked_finite_float(
-            value, context=context, max_abs=F32_MAX if type_name == "f32" else None
-        )
-    elif type_name in ("i64", "u64"):
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError(f"{context} must be an integer, got {value!r}")
-        lo, hi = (I64_MIN, I64_MAX) if type_name == "i64" else (0, U64_MAX)
-        if not (lo <= value <= hi):
-            raise ValueError(f"{context} out of {type_name} range [{lo}, {hi}]: {value!r}")
-    elif type_name == "bool":
-        if not isinstance(value, bool):
-            raise ValueError(f"{context} must be a bool, got {value!r}")
-    elif type_name == "string":
+def _validate_scalar_cpp_type_consistency(
+    type_name: str, cpp_type_str: str, *, context: str
+) -> None:
+    normalized = " ".join(cpp_type_str.strip().removeprefix("::").split())
+    if normalized in _KNOWN_CPP_SCALAR_TYPES:
+        expected = _KNOWN_CPP_SCALAR_TYPES[normalized]
+        if expected != type_name:
+            raise ValueError(
+                f"{context}: cpp_type {cpp_type_str!r} is incompatible with declared type "
+                f"{type_name!r}"
+            )
+
+
+def _validate_bound_scalar(value: Any, *, type_name: str, context: str) -> int | float | bool | str:
+    if type_name in NTTP_SCALAR_TYPES:
+        return coerce_scalar_raw(value, type_name, context=context)
+    if type_name == "string":
         if not isinstance(value, str):
             raise ValueError(f"{context} must be a string, got {value!r}")
-    else:
-        raise ValueError(f"{context} is not supported for parameter type {type_name!r}")
+        return value
+    raise ValueError(f"{context} is not supported for parameter type {type_name!r}")
 
 
-def _validate_param_bounds(bounds: ParamBounds | None, *, type_name: str, context: str) -> None:
+def _validate_param_bounds(
+    bounds: ParamBounds | None, *, type_name: str, context: str
+) -> ParamBounds | None:
     if bounds is None:
-        return
+        return None
     if type_name not in SCALAR_PARAM_TYPES:
         raise ValueError(
             f"{context} is only supported on scalar parameter types, not {type_name!r}"
         )
+    updates: dict[str, Any] = {}
     for key in ("min_inc", "min_exc", "max_inc", "max_exc"):
         val = getattr(bounds, key)
         if val is not None:
@@ -169,12 +232,50 @@ def _validate_param_bounds(bounds: ParamBounds | None, *, type_name: str, contex
                 raise ValueError(
                     f"{context}.{key} is only supported on numeric types, not {type_name!r}"
                 )
-            _validate_bound_scalar(val, type_name=type_name, context=f"{context}.{key}")
+            norm = _validate_bound_scalar(val, type_name=type_name, context=f"{context}.{key}")
+            if type(norm) is not type(val) or norm != val:
+                updates[key] = norm
     if bounds.non_empty and type_name != "string":
         raise ValueError(f"{context}.non_empty is only supported on 'string', not {type_name!r}")
     if bounds.allowed_values is not None:
-        for item in bounds.allowed_values:
+        norm_allowed = tuple(
             _validate_bound_scalar(item, type_name=type_name, context=f"{context}.allowed_values")
+            for item in bounds.allowed_values
+        )
+        if any(
+            type(a) is not type(b) or a != b
+            for a, b in zip(norm_allowed, bounds.allowed_values, strict=True)
+        ):
+            updates["allowed_values"] = norm_allowed
+    return bounds.model_copy(update=updates) if updates else bounds
+
+
+def check_value_against_bounds(
+    value: int | float | bool | str,
+    bounds: ParamBounds | None,
+    *,
+    context: str,
+) -> None:
+    """Enforce declared ``ParamBounds`` constraints on a validated scalar value."""
+    if bounds is None:
+        return
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if bounds.min_inc is not None and value < bounds.min_inc:
+            raise ValueError(f"{context}={value!r} violates min_inc={bounds.min_inc!r}")
+        if bounds.min_exc is not None and value <= bounds.min_exc:
+            raise ValueError(f"{context}={value!r} violates min_exc={bounds.min_exc!r}")
+        if bounds.max_inc is not None and value > bounds.max_inc:
+            raise ValueError(f"{context}={value!r} violates max_inc={bounds.max_inc!r}")
+        if bounds.max_exc is not None and value >= bounds.max_exc:
+            raise ValueError(f"{context}={value!r} violates max_exc={bounds.max_exc!r}")
+    if bounds.non_empty and isinstance(value, str) and not value:
+        raise ValueError(f"{context} must be non-empty")
+    if bounds.allowed_values is not None and not any(
+        type(value) is type(allowed) and value == allowed for allowed in bounds.allowed_values
+    ):
+        raise ValueError(
+            f"{context}={value!r} is not in allowed_values {list(bounds.allowed_values)!r}"
+        )
 
 
 # ===== Public Immutable Pydantic v2 Schema Model =====
@@ -188,40 +289,40 @@ class TypeFieldSpec(BaseModel):
     type: _NonEmptyStr
 
 
-class TypeSpec(BaseModel):
-    """Registered C++ value type declaration."""
+class TypeArgParam(BaseModel):
+    """Port template argument referencing a declared node template parameter."""
 
-    model_config = _SCHEMA_CFG
-    name: _NonEmptyStr
-    cpp_type: _NonEmptyStr
-    kind: TypeKind
-    fields: _OptSeq[TypeFieldSpec] = ()
-    doc: str | None = None
-    has_cleanup: bool = False
-    cpp_header: str | None = None
-    copy_assignable: bool = True
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+    kind: Literal["parameter"] = "parameter"
+    value: _NonEmptyStr
 
-    @property
-    def python_name(self) -> str:
-        return unqualified_cpp_name(self.name)
 
-    @model_validator(mode="after")
-    def _check_type(self) -> TypeSpec:
-        _validate_cpp_header(self.cpp_header, context=f"type {self.name!r}")
-        if self.kind != "struct":
-            if self.fields:
-                raise ValueError(
-                    f"non-struct type {self.name!r} (kind={self.kind!r}) must not declare fields"
-                )
-            return self
-        if not self.fields:
-            raise ValueError(f"struct type {self.name!r} 'fields' must be a non-empty list")
-        seen: set[str] = set()
-        for f in self.fields:
-            if f.name in seen:
-                raise ValueError(f"duplicate field {f.name!r} in struct type {self.name!r}")
-            seen.add(f.name)
-        return self
+def _parse_structural_literal(raw: Any) -> StructuralValue:
+    if isinstance(raw, (StructuralScalar, StructuralStruct)):
+        return raw
+    return structural_value_from_wire(raw, context="type_arg literal")
+
+
+def _serialize_structural_literal(val: StructuralValue) -> dict[str, Any]:
+    return val.to_wire()
+
+
+_TaggedStructuralField = Annotated[
+    StructuralScalar | StructuralStruct,
+    BeforeValidator(_parse_structural_literal),
+    PlainSerializer(_serialize_structural_literal, return_type=dict[str, Any]),
+]
+
+
+class TypeArgLiteral(BaseModel):
+    """Port template argument bound to a fixed concrete structural literal."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+    kind: Literal["literal"] = "literal"
+    value: _TaggedStructuralField
+
+
+TypeArgSpec = Annotated[TypeArgParam | TypeArgLiteral, Field(discriminator="kind")]
 
 
 class ParamBounds(BaseModel):
@@ -242,6 +343,7 @@ class ParamFieldSpec(BaseModel):
     model_config = _SCHEMA_CFG
     name: _NonEmptyStr
     type: _NonEmptyStr
+    cpp_type: _NonEmptyStr | None = None
     doc: str | None = None
     bounds: ParamBounds | None = None
 
@@ -261,9 +363,10 @@ class ParamFieldSpec(BaseModel):
 
     @model_validator(mode="after")
     def _check_field(self) -> ParamFieldSpec:
-        _validate_param_type_name(
-            self.type, context=f"param field {self.name!r}", allow_struct=False
-        )
+        ctx = f"param field {self.name!r}"
+        _validate_param_type_name(self.type, context=ctx, allow_struct=False)
+        if self.cpp_type is not None:
+            _validate_scalar_cpp_type_consistency(self.type, self.cpp_type, context=ctx)
         return self
 
 
@@ -298,6 +401,7 @@ class ParamsSpec(BaseModel):
         _validate_param_type_name(self.type, context=ctx, allow_struct=True)
         _validate_cpp_header(self.cpp_header, context=ctx)
         if self.type != "struct":
+            _validate_scalar_cpp_type_consistency(self.type, self.cpp_type, context=ctx)
             if self.fields:
                 raise ValueError(f"{ctx} of non-struct type {self.type!r} must not declare fields")
             if self.cpp_header is not None:
@@ -313,6 +417,128 @@ class ParamsSpec(BaseModel):
         return self
 
 
+class NttpParamSpec(ParamsSpec):
+    """Named C++20 non-type template parameter declared on a templated C++ node or value type."""
+
+    name: _NonEmptyStr
+    source: NttpSource | None = None
+
+    @model_validator(mode="after")
+    def _check_nttp_types(self) -> NttpParamSpec:
+        ctx = f"nttp_param {self.name!r} ({self.cpp_type!r})"
+        if self.type != "struct":
+            if self.type not in NTTP_SCALAR_TYPES:
+                raise ValueError(
+                    f"{ctx}: unsupported NTTP scalar type {self.type!r} "
+                    f"(allowed: {sorted(NTTP_SCALAR_TYPES)})"
+                )
+            return self
+        for f in self.fields:
+            if f.type not in NTTP_SCALAR_TYPES:
+                raise ValueError(
+                    f"{ctx} field {f.name!r}: unsupported NTTP scalar type {f.type!r} "
+                    f"(allowed: {sorted(NTTP_SCALAR_TYPES)})"
+                )
+            if f.cpp_type is None:
+                raise ValueError(
+                    f"{ctx} field {f.name!r}: NTTP struct field must declare 'cpp_type'"
+                )
+        return self
+
+
+class TypeSpec(BaseModel):
+    """Registered C++ value type declaration (concrete or parameterized family)."""
+
+    model_config = _SCHEMA_CFG
+    name: _NonEmptyStr
+    cpp_type: _NonEmptyStr
+    kind: TypeKind
+    fields: _OptSeq[TypeFieldSpec] = ()
+    nttp_params: _OptSeq[NttpParamSpec] = ()
+    doc: str | None = None
+    has_cleanup: bool = False
+    cpp_header: str | None = None
+    copy_assignable: bool = True
+
+    @property
+    def python_name(self) -> str:
+        return unqualified_cpp_name(self.name)
+
+    @property
+    def is_parameterized(self) -> bool:
+        return bool(self.nttp_params)
+
+    @model_validator(mode="after")
+    def _check_type(self) -> TypeSpec:
+        _validate_cpp_header(self.cpp_header, context=f"type {self.name!r}")
+        if self.nttp_params:
+            if self.kind == "struct" or self.fields:
+                raise ValueError(
+                    f"parameterized value type {self.name!r} cannot be a struct type with "
+                    f"projected fields"
+                )
+            seen_nttp: set[str] = set()
+            normalized_nttp: list[NttpParamSpec] = []
+            for np_spec in self.nttp_params:
+                if np_spec.name in seen_nttp:
+                    raise ValueError(
+                        f"type {self.name!r} declares duplicate nttp_param {np_spec.name!r}"
+                    )
+                if np_spec.source == "inferred":
+                    raise ValueError(
+                        f"value type {self.name!r} nttp_param {np_spec.name!r} cannot have "
+                        f"source='inferred'"
+                    )
+                seen_nttp.add(np_spec.name)
+                norm_bounds = _validate_param_bounds(
+                    np_spec.bounds,
+                    type_name=np_spec.type,
+                    context=f"type {self.name!r} 'nttp_params' {np_spec.name!r} 'bounds'",
+                )
+                norm_fields: list[ParamFieldSpec] = []
+                fields_changed = False
+                for pf in np_spec.fields:
+                    pf_bounds = _validate_param_bounds(
+                        pf.bounds,
+                        type_name=pf.type,
+                        context=(
+                            f"type {self.name!r} 'nttp_params' {np_spec.name!r} "
+                            f"field {pf.name!r} 'bounds'"
+                        ),
+                    )
+                    if pf_bounds is not pf.bounds:
+                        fields_changed = True
+                        norm_fields.append(pf.model_copy(update={"bounds": pf_bounds}))
+                    else:
+                        norm_fields.append(pf)
+                np_updates: dict[str, Any] = {}
+                if np_spec.source != "explicit":
+                    np_updates["source"] = "explicit"
+                if norm_bounds is not np_spec.bounds:
+                    np_updates["bounds"] = norm_bounds
+                if fields_changed:
+                    np_updates["fields"] = tuple(norm_fields)
+                normalized_nttp.append(
+                    np_spec.model_copy(update=np_updates) if np_updates else np_spec
+                )
+            object.__setattr__(self, "nttp_params", tuple(normalized_nttp))
+
+        if self.kind != "struct":
+            if self.fields:
+                raise ValueError(
+                    f"non-struct type {self.name!r} (kind={self.kind!r}) must not declare fields"
+                )
+            return self
+        if not self.fields:
+            raise ValueError(f"struct type {self.name!r} 'fields' must be a non-empty list")
+        seen: set[str] = set()
+        for f in self.fields:
+            if f.name in seen:
+                raise ValueError(f"duplicate field {f.name!r} in struct type {self.name!r}")
+            seen.add(f.name)
+        return self
+
+
 class PortSpec(BaseModel):
     """Single method port declaration."""
 
@@ -321,9 +547,11 @@ class PortSpec(BaseModel):
     access: PortAccess
     kind: PortKind
     type: _NonEmptyStr
+    type_args: _OptSeq[TypeArgSpec] = ()
     ndim: int | None = None
-    dims: _Seq[int | None] | None = None
+    dims: _Seq[int | str | None] | None = None
     ephemeral: bool = False
+    immutable: bool = False
 
     @property
     def is_tensor(self) -> bool:
@@ -352,14 +580,25 @@ class PortSpec(BaseModel):
             _validate_param_type_name(
                 self.type, context=f"param port {self.name!r}", allow_struct=True
             )
+            if self.type_args:
+                raise ValueError(f"param port {self.name!r} must not declare 'type_args'")
             if self.ephemeral:
                 raise ValueError(f"param port {self.name!r} cannot be ephemeral")
+            if self.immutable:
+                raise ValueError(f"param port {self.name!r} cannot be immutable")
         elif self.ephemeral and (self.access != "write" or self.is_event):
             raise ValueError(
                 f"port {self.name!r} cannot be ephemeral (only non-event write ports)"
             )
+        elif self.immutable:
+            if self.access != "write" or self.kind != "scalar":
+                raise ValueError(
+                    f"port {self.name!r} cannot be immutable (only scalar write ports)"
+                )
+            if self.ephemeral:
+                raise ValueError(f"port {self.name!r} cannot be both ephemeral and immutable")
 
-        # Tensor rank / dims constraints
+        # Tensor rank / dims constraints (dims may be int >= 1, symbolic str, or None)
         if self.ndim is not None:
             if not self.is_tensor:
                 raise ValueError(f"non-tensor port {self.name!r} must not declare 'ndim'")
@@ -373,7 +612,10 @@ class PortSpec(BaseModel):
             if len(self.dims) not in (1, 2):
                 raise ValueError(f"port {self.name!r} 'dims' must have rank 1 or 2")
             for idx, dim in enumerate(self.dims):
-                if dim is not None and dim < 1:
+                if isinstance(dim, str):
+                    if not dim:
+                        raise ValueError(f"port {self.name!r} dims[{idx}] symbolic name is empty")
+                elif dim is not None and dim < 1:
                     raise ValueError(f"port {self.name!r} dims[{idx}] must be >= 1, got {dim!r}")
             if self.ndim is not None and len(self.dims) != self.ndim:
                 raise ValueError(
@@ -456,12 +698,26 @@ class NodeSpec(BaseModel):
     cpp_type: _NonEmptyStr
     has_state: bool = False
     params: ParamsSpec | None = None
+    nttp_params: _OptSeq[NttpParamSpec] = ()
     methods: _Seq[MethodSpec]
     doc: str | None = None
     always_live: bool = False
     ephemeral: bool = False
     has_cleanup: bool = False
     cpp_header: str | None = None
+
+    @property
+    def has_immutable_outputs(self) -> bool:
+        return any(p.immutable for m in self.methods for p in m.ports)
+
+    def nttp_param_map(self) -> dict[str, NttpParamSpec]:
+        return {np.name: np for np in self.nttp_params}
+
+    def explicit_nttp_params(self) -> tuple[NttpParamSpec, ...]:
+        return tuple(np for np in self.nttp_params if np.source != "inferred")
+
+    def inferred_nttp_params(self) -> tuple[NttpParamSpec, ...]:
+        return tuple(np for np in self.nttp_params if np.source == "inferred")
 
     @model_validator(mode="before")
     @classmethod
@@ -493,6 +749,7 @@ class NodeSpec(BaseModel):
         seen_event_ports: set[str] = set()
         ports_by_name: dict[str, PortSpec] = {}
         init_param: PortSpec | None = None
+        has_immutable = False
 
         for m in self.methods:
             if not self.has_state and not m.is_static:
@@ -514,6 +771,15 @@ class NodeSpec(BaseModel):
                         f"node {self.name!r} declares multiple handlers for {m.event_port!r}"
                     )
                 seen_event_ports.add(m.event_port)
+
+            method_immutable = any(p.immutable for p in m.ports)
+            if method_immutable:
+                if m.kind != "init":
+                    raise ValueError(
+                        f"node {self.name!r} method {m.name!r}: "
+                        f"immutable outputs are only allowed in init"
+                    )
+                has_immutable = True
 
             for p in m.ports:
                 if p.is_param:
@@ -540,19 +806,55 @@ class NodeSpec(BaseModel):
                         )
                 ports_by_name[p.name] = p
 
-        # 2. Enforce params <-> init param port agreement and validate param bounds with node name.
+        # 2. Enforce immutable-output node invariants (stateless, init-only, no read ports).
+        if has_immutable:
+            if self.has_state:
+                raise ValueError(
+                    f"node {self.name!r} with immutable outputs must be stateless (has_state=False)"
+                )
+            if len(self.methods) != 1 or self.methods[0].kind != "init":
+                raise ValueError(
+                    f"node {self.name!r} with immutable outputs must declare only an init method"
+                )
+            for p in self.methods[0].ports:
+                if p.access == "read":
+                    raise ValueError(
+                        f"node {self.name!r} with immutable outputs cannot take "
+                        f"read port {p.name!r}"
+                    )
+                if p.access == "write" and not p.immutable:
+                    raise ValueError(
+                        f"node {self.name!r} with immutable outputs cannot mix "
+                        f"mutable output {p.name!r}"
+                    )
+
+        # 3. Enforce params <-> init param port agreement and validate param bounds with node name.
         if self.params is not None:
-            _validate_param_bounds(
+            norm_p_bounds = _validate_param_bounds(
                 self.params.bounds,
                 type_name=self.params.type,
                 context=f"node {self.name!r} 'params' 'bounds'",
             )
+            norm_p_fields: list[ParamFieldSpec] = []
+            p_fields_changed = False
             for pf in self.params.fields:
-                _validate_param_bounds(
+                pf_bounds = _validate_param_bounds(
                     pf.bounds,
                     type_name=pf.type,
                     context=f"node {self.name!r} 'params' field {pf.name!r} 'bounds'",
                 )
+                if pf_bounds is not pf.bounds:
+                    p_fields_changed = True
+                    norm_p_fields.append(pf.model_copy(update={"bounds": pf_bounds}))
+                else:
+                    norm_p_fields.append(pf)
+            p_updates: dict[str, Any] = {}
+            if norm_p_bounds is not self.params.bounds:
+                p_updates["bounds"] = norm_p_bounds
+            if p_fields_changed:
+                p_updates["fields"] = tuple(norm_p_fields)
+            if p_updates:
+                object.__setattr__(self, "params", self.params.model_copy(update=p_updates))
         if self.params is not None and init_param is None:
             raise ValueError(
                 f"node {self.name!r} declares params without a corresponding param port in methods"
@@ -570,13 +872,144 @@ class NodeSpec(BaseModel):
                 f"node {self.name!r} param port {init_param.name!r} type {init_param.type!r} "
                 f"does not match node.params.type {self.params.type!r}"
             )
+
+        # 4. Enforce nttp_params uniqueness, bounds, non-collision, and port bindings/sources.
+        declared_nttp: dict[str, NttpParamSpec] = {}
+        bounds_norm_nttp: list[NttpParamSpec] = []
+        for np_spec in self.nttp_params:
+            if np_spec.name in declared_nttp:
+                raise ValueError(
+                    f"node {self.name!r} declares duplicate nttp_param {np_spec.name!r}"
+                )
+            if np_spec.name in ports_by_name:
+                raise ValueError(
+                    f"node {self.name!r} nttp_param {np_spec.name!r} collides with a port name"
+                )
+            norm_np_bounds = _validate_param_bounds(
+                np_spec.bounds,
+                type_name=np_spec.type,
+                context=f"node {self.name!r} 'nttp_params' {np_spec.name!r} 'bounds'",
+            )
+            norm_np_fields: list[ParamFieldSpec] = []
+            np_fields_changed = False
+            for pf in np_spec.fields:
+                pf_bounds = _validate_param_bounds(
+                    pf.bounds,
+                    type_name=pf.type,
+                    context=(
+                        f"node {self.name!r} 'nttp_params' {np_spec.name!r} "
+                        f"field {pf.name!r} 'bounds'"
+                    ),
+                )
+                if pf_bounds is not pf.bounds:
+                    np_fields_changed = True
+                    norm_np_fields.append(pf.model_copy(update={"bounds": pf_bounds}))
+                else:
+                    norm_np_fields.append(pf)
+            np_updates: dict[str, Any] = {}
+            if norm_np_bounds is not np_spec.bounds:
+                np_updates["bounds"] = norm_np_bounds
+            if np_fields_changed:
+                np_updates["fields"] = tuple(norm_np_fields)
+            norm_np = np_spec.model_copy(update=np_updates) if np_updates else np_spec
+            declared_nttp[norm_np.name] = norm_np
+            bounds_norm_nttp.append(norm_np)
+
+        bound_by_inputs: set[str] = set()
+        for p in ports_by_name.values():
+            if p.is_param:
+                continue
+            for idx, arg in enumerate(p.type_args):
+                if isinstance(arg, TypeArgParam):
+                    if arg.value not in declared_nttp:
+                        raise ValueError(
+                            f"node {self.name!r} port {p.name!r} type_args[{idx}] references "
+                            f"unknown nttp_param {arg.value!r}"
+                        )
+                    if p.access == "read":
+                        bound_by_inputs.add(arg.value)
+            if p.dims is not None:
+                for idx, dim in enumerate(p.dims):
+                    if isinstance(dim, str):
+                        ref_np = declared_nttp.get(dim)
+                        if ref_np is None:
+                            raise ValueError(
+                                f"node {self.name!r} port {p.name!r} dims[{idx}] references "
+                                f"unknown nttp_param {dim!r}"
+                            )
+                        if ref_np.type not in ("u64", "i64"):
+                            raise ValueError(
+                                f"node {self.name!r} port {p.name!r} dims[{idx}] symbolic dim "
+                                f"{dim!r} requires integer nttp_param (u64/i64), got "
+                                f"{ref_np.type!r}"
+                            )
+                        if p.access == "read":
+                            bound_by_inputs.add(dim)
+
+        normalized_nttp: list[NttpParamSpec] = []
+        for np_spec in bounds_norm_nttp:
+            is_bound = np_spec.name in bound_by_inputs
+            if np_spec.source == "inferred" and not is_bound:
+                raise ValueError(
+                    f"node {self.name!r} inferred nttp_param {np_spec.name!r} is not bound by "
+                    f"any input port"
+                )
+            if np_spec.source == "explicit" and is_bound:
+                raise ValueError(
+                    f"node {self.name!r} nttp_param {np_spec.name!r} is bound by an input port "
+                    f"and must use source='inferred'"
+                )
+            resolved_source: NttpSource = "inferred" if is_bound else "explicit"
+            normalized_nttp.append(
+                np_spec
+                if np_spec.source == resolved_source
+                else np_spec.model_copy(update={"source": resolved_source})
+            )
+        if normalized_nttp:
+            object.__setattr__(self, "nttp_params", tuple(normalized_nttp))
         return self
+
+
+def _validate_literal_type_arg(
+    value: StructuralValue, expected: NttpParamSpec, *, context: str
+) -> None:
+    if not expected.is_struct:
+        if not isinstance(value, StructuralScalar):
+            raise ValueError(
+                f"{context}: expected scalar literal of kind {expected.type!r}, got struct"
+            )
+        if value.kind != expected.type:
+            raise ValueError(
+                f"{context}: literal kind mismatch: expected {expected.type!r}, got {value.kind!r}"
+            )
+        check_value_against_bounds(value.value, expected.bounds, context=context)
+        return
+    if not isinstance(value, StructuralStruct):
+        raise ValueError(
+            f"{context}: expected struct literal, got scalar of kind {value.kind!r}"
+        )
+    fmap = value.as_dict()
+    expected_fields = {f.name: f for f in expected.fields}
+    missing = [name for name in expected_fields if name not in fmap]
+    if missing:
+        raise ValueError(f"{context}: missing struct field(s) {missing}")
+    extra = sorted(set(fmap) - set(expected_fields))
+    if extra:
+        raise ValueError(f"{context}: unexpected struct field(s) {extra}")
+    for f in expected.fields:
+        fval = fmap[f.name]
+        fctx = f"{context}.{f.name}"
+        if fval.kind != f.type:
+            raise ValueError(
+                f"{fctx}: literal kind mismatch: expected {f.type!r}, got {fval.kind!r}"
+            )
+        check_value_against_bounds(fval.value, f.bounds, context=fctx)
 
 
 class RegistrySpec(BaseModel):
     """Canonical validated v2 registry model shared by codegen and prep."""
 
-    model_config = _SCHEMA_CFG
+    model_config = ConfigDict(frozen=True, strict=True, extra="ignore", populate_by_name=True)
     schema_version: Literal[2]
     types: _Seq[TypeSpec]
     nodes: _Seq[NodeSpec]
@@ -590,6 +1023,28 @@ class RegistrySpec(BaseModel):
         # 1. Verify unique type names and unique C++ types, plus acyclic struct references.
         types_by_name: dict[str, TypeSpec] = {}
         types_by_cpp: dict[str, str] = {}
+        params_by_cpp: dict[str, tuple[str, ParamsSpec]] = {}
+
+        def _check_param_cpp_agreement(owner: str, pspec: ParamsSpec) -> None:
+            sig = (pspec.type, tuple((f.name, f.type) for f in pspec.fields))
+            prev_entry = params_by_cpp.get(pspec.cpp_type)
+            if prev_entry is not None:
+                prev_owner, prev_spec = prev_entry
+                prev_sig = (prev_spec.type, tuple((f.name, f.type) for f in prev_spec.fields))
+                cpp_mismatch = any(
+                    pf.cpp_type is not None
+                    and nf.cpp_type is not None
+                    and pf.cpp_type != nf.cpp_type
+                    for pf, nf in zip(prev_spec.fields, pspec.fields, strict=False)
+                )
+                if prev_sig != sig or cpp_mismatch:
+                    raise ValueError(
+                        f"{prev_owner} and {owner} declare conflicting "
+                        f"parameter schemas for C++ type {pspec.cpp_type!r}"
+                    )
+            else:
+                params_by_cpp[pspec.cpp_type] = (owner, pspec)
+
         for spec in self.types:
             if spec.name in types_by_name:
                 raise ValueError(f"duplicate type name {spec.name!r} in registry")
@@ -599,15 +1054,17 @@ class RegistrySpec(BaseModel):
                 )
             types_by_name[spec.name] = spec
             types_by_cpp[spec.cpp_type] = spec.name
+            for np_spec in spec.nttp_params:
+                _check_param_cpp_agreement(f"type {spec.name!r}", np_spec)
         _validate_struct_types(types_by_name)
 
-        # 2. Verify unique node names, port type references, and cross-node param agreement.
+        # 2. Verify unique node names, port types, type_args, and cross-node param agreement.
         seen_nodes: set[str] = set()
-        params_by_cpp: dict[str, tuple[str, ParamsSpec]] = {}
         for node in self.nodes:
             if node.name in seen_nodes:
                 raise ValueError(f"duplicate node name {node.name!r} in registry")
             seen_nodes.add(node.name)
+            node_nttp_map = node.nttp_param_map()
             for method in node.methods:
                 for port in method.ports:
                     if port.is_param:
@@ -617,6 +1074,47 @@ class RegistrySpec(BaseModel):
                         raise ValueError(
                             f"node {node.name!r} port {port.name!r} references unknown type "
                             f"{port.type!r}"
+                        )
+                    if type_spec.nttp_params:
+                        if len(port.type_args) != len(type_spec.nttp_params):
+                            raise ValueError(
+                                f"node {node.name!r} port {port.name!r} uses parameterized type "
+                                f"{port.type!r} expecting {len(type_spec.nttp_params)} type_args, "
+                                f"got {len(port.type_args)}"
+                            )
+                        for idx, (arg, expected_param) in enumerate(
+                            zip(port.type_args, type_spec.nttp_params, strict=True)
+                        ):
+                            ctx = (
+                                f"node {node.name!r} port {port.name!r} "
+                                f"type_args[{idx}] ({expected_param.name})"
+                            )
+                            if isinstance(arg, TypeArgParam):
+                                ref_np = node_nttp_map[arg.value]
+                                ref_sig = (
+                                    ref_np.type,
+                                    tuple((f.name, f.type, f.cpp_type) for f in ref_np.fields),
+                                )
+                                exp_sig = (
+                                    expected_param.type,
+                                    tuple(
+                                        (f.name, f.type, f.cpp_type)
+                                        for f in expected_param.fields
+                                    ),
+                                )
+                                if ref_sig != exp_sig:
+                                    raise ValueError(
+                                        f"{ctx}: nttp_param {arg.value!r} has type "
+                                        f"{ref_np.type!r}, expected {expected_param.type!r}"
+                                    )
+                            else:
+                                _validate_literal_type_arg(
+                                    arg.value, expected_param, context=ctx
+                                )
+                    elif port.type_args:
+                        raise ValueError(
+                            f"node {node.name!r} port {port.name!r} supplies type_args for "
+                            f"non-parameterized type {port.type!r}"
                         )
                     if port.ephemeral and not type_spec.copy_assignable:
                         raise ValueError(
@@ -628,19 +1126,12 @@ class RegistrySpec(BaseModel):
                             f"node {node.name!r} write port {port.name!r} cannot be ephemeral "
                             f"because type {port.type!r} has has_cleanup=True"
                         )
-            if node.params is not None:
-                sig = (node.params.type, tuple((f.name, f.type) for f in node.params.fields))
-                prev_entry = params_by_cpp.get(node.params.cpp_type)
-                if prev_entry is not None:
-                    prev_node, prev_spec = prev_entry
-                    prev_sig = (prev_spec.type, tuple((f.name, f.type) for f in prev_spec.fields))
-                    if prev_sig != sig:
-                        raise ValueError(
-                            f"nodes {prev_node!r} and {node.name!r} declare conflicting "
-                            f"parameter schemas for C++ type {node.params.cpp_type!r}"
-                        )
-                else:
-                    params_by_cpp[node.params.cpp_type] = (node.name, node.params)
+            all_param_specs: list[ParamsSpec] = [
+                *([] if node.params is None else [node.params]),
+                *node.nttp_params,
+            ]
+            for pspec in all_param_specs:
+                _check_param_cpp_agreement(f"node {node.name!r}", pspec)
         return self
 
 
@@ -652,6 +1143,11 @@ def _validate_struct_types(types_by_name: Mapping[str, TypeSpec]) -> None:
                 raise ValueError(
                     f"struct type {spec.name!r} field {field.name!r} references "
                     f"unknown type {field.type!r}"
+                )
+            if types_by_name[field.type].is_parameterized:
+                raise ValueError(
+                    f"struct type {spec.name!r} field {field.name!r} cannot reference "
+                    f"parameterized value type {field.type!r}"
                 )
 
     # Iterative 3-color DFS (0=unvisited, 1=visiting, 2=done).

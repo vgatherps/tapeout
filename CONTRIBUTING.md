@@ -77,6 +77,63 @@ in a separate `.cpp` so a board can link those methods without pulling in the re
 the registration constructors. Link the whole node library into the dump program.
 See [custom values](cpp/tests/nodes/structs.hpp) and [Registry and Python bindings](src/tapeout/codegen/README.md).
 
+### Templated node families and compile-time outputs
+
+For nodes whose internal storage or port value types depend on C++20 non-type template parameters,
+declare the value type and node template with `TAPEOUT_TEMPLATE` and register the family once with
+`tapeout::RegisterFamily<Template>`:
+
+```cpp
+template <std::size_t N>
+struct Vec { std::array<double, N> data{}; };
+
+template <std::size_t N>
+struct tapeout::ValueSpec<Vec<N>> {
+    static constexpr Vec<N> invalid() noexcept {
+        Vec<N> v{};
+        v.data.fill(std::numeric_limits<double>::quiet_NaN());
+        return v;
+    }
+    static constexpr void invalidate(Vec<N>& v) noexcept {
+        v.data.fill(std::numeric_limits<double>::quiet_NaN());
+    }
+    static constexpr bool is_valid(const Vec<N>& v) noexcept { return v.data[0] == v.data[0]; }
+};
+
+TAPEOUT_TEMPLATE(Vec, "nodes/vec.hpp",
+                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>);
+
+template <std::size_t N, std::size_t Window>
+struct RollingVector {
+    std::array<double, N * Window> history{};
+    void compute(tapeout::In<Vec<N>, "x"> x, tapeout::Out<Vec<N>, "out"> out);
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, RollingVector, compute)>;
+};
+TAPEOUT_TEMPLATE(RollingVector, "nodes/rolling.hpp",
+                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>,
+                 tapeout::Nttp<std::size_t, "window", tapeout::min_inc<std::size_t>(1)>);
+
+static const tapeout::RegisterFamily<RollingVector> reg_rolling{};
+```
+
+For constrained templates whose valid domain is sparser than a numeric range (for example,
+`FFT<N>` requiring powers of two), attach two legal reflection probes via
+`tapeout::min_inc<std::size_t>(2).with_probes(8, 16)` (or `tapeout::probes<std::size_t>(8, 16)`).
+Probes are used only during registration reflection and do not restrict which specializations
+a graph may instantiate.
+
+Parameters bound by input ports (`n` above) are inferred automatically in Python, while unbound
+parameters (`window`) become explicit compile-time arguments:
+
+```python
+x = Vec.external("x", n=32)
+y = RollingVector(x=x, window=100)  # instantiates RollingVector<32, 100>, output is Vec<32>
+```
+
+For compile-time constants that should live in shared `inline constexpr` storage rather than
+per-board memory, use a stateless `init`-only node with `tapeout::ConstOut<T, Name>` (such as
+`tapeout::ConstantF32` / `tapeout::ConstantF64` in `<tapeout/constant.hpp>`).
+
 Node and value destructors must not throw, including when a later initializer fails.
 
 Use `EphemeralOut` only when one method owns the output and writes it exactly once on every normal
