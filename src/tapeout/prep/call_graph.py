@@ -10,9 +10,10 @@ from tapeout.ir.nodes import GraphNode, NodeCall, StructuralConstant, TensorGath
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link, OutputRef, data_of
 from tapeout.prep._ir_walk import (
     NodeCallPortMaps,
+    TensorView,
     iter_node_links,
     node_call_port_maps,
-    resolve_view_source,
+    tensor_view,
 )
 from tapeout.prep.access_table import AccessTable, CallId, CallKind, MethodAccess
 from tapeout.prep.errors import GraphValidationError
@@ -116,23 +117,30 @@ class _TransparentResolver:
     def __init__(self, nodes: Mapping[int, GraphNode]) -> None:
         self._nodes = nodes
         self._memo: dict[int, _ResolvedLinks] = {}
+        self._views: dict[int, tuple[TensorView, _DepNode | None]] = {}
         self.resolve_visits: int = 0
 
-    def _effective_links(self, ref: OutputRef) -> tuple[Link, ...]:
-        """Follow only the selected gather source, including any view triggers."""
-        node = self._nodes[ref.node_id]
-        if isinstance(node, TensorIndex):
-            source, slot, triggers = resolve_view_source(self._nodes, ref)
-            if slot is not None:
-                assert isinstance(source, OutputRef)
-                gather = self._nodes[source.node_id]
-                assert isinstance(gather, TensorGather)
-                selected = gather.sources[slot]
-                if not triggers:
-                    return (selected,)
-                data = data_of(selected)
-                return (selected, *(EventRef(trigger, data) for trigger in triggers))
-        return tuple(iter_node_links(node))
+    def _effective_links(self, node: GraphNode) -> tuple[tuple[Link, ...], _DepNode | None]:
+        """Select a single gather link without copying the view's triggers per element."""
+        if not isinstance(node, TensorIndex):
+            return tuple(iter_node_links(node)), None
+        link = node.source.ref
+        base = data_of(link)
+        if not isinstance(base, OutputRef):
+            return (link,), None
+        if base.node_id not in self._views:
+            view = tensor_view(self._nodes, base)
+            shared = _DepNode(items=view.triggers) if view.triggers else None
+            self._views[base.node_id] = (view, shared)
+        view, triggers = self._views[base.node_id]
+        source = view.source
+        if isinstance(source, OutputRef):
+            gather = self._nodes[source.node_id]
+            if isinstance(gather, TensorGather):
+                if isinstance(link, EventRef):
+                    triggers = _dep_prepend(link.trigger, triggers)
+                return (gather.sources[view.source_index(node)],), triggers
+        return (link,), None
 
     def _is_transparent(self, ep: OutputRef) -> bool:
         return not isinstance(self._nodes[ep.node_id], (NodeCall, StructuralConstant))
@@ -167,15 +175,16 @@ class _TransparentResolver:
         if start.node_id in self._memo:
             return self._memo[start.node_id]
 
-        stack: list[tuple[OutputRef, tuple[Link, ...] | None]] = [(start, None)]
+        stack: list[tuple[int, tuple[Link, ...] | None, _DepNode | None]] = [
+            (start.node_id, None, None)
+        ]
         while stack:
-            ref, links = stack.pop()
-            nid = ref.node_id
+            nid, links, triggers = stack.pop()
             if nid in self._memo:
                 continue
             if links is None:
-                links = self._effective_links(ref)
-                stack.append((ref, links))
+                links, triggers = self._effective_links(self._nodes[nid])
+                stack.append((nid, links, triggers))
                 for src_link in links:
                     ep = data_of(src_link)
                     if (
@@ -183,13 +192,15 @@ class _TransparentResolver:
                         and ep.node_id not in self._memo
                         and self._is_transparent(ep)
                     ):
-                        stack.append((ep, None))
+                        stack.append((ep.node_id, None, None))
             else:
                 self.resolve_visits += len(links)
-                if len(links) == 1:
+                if len(links) == 1 and triggers is None:
                     self._memo[nid] = self._resolve_link_from_memo(links[0])
                 else:
                     parts = [self._resolve_link_from_memo(src) for src in links]
+                    if triggers is not None:
+                        parts.append(_ResolvedLinks(reads=None, triggers=triggers))
                     self._memo[nid] = self._merge_parts(parts)
 
         return self._memo[start.node_id]

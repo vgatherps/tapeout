@@ -10,13 +10,24 @@ from types import MappingProxyType
 
 from tapeout.emit.bindings import Entry
 from tapeout.gather import GatherAllocationPlan, GatherCopy, plan_graph_gathers
-from tapeout.ir.nodes import GraphNode, NodeCall, StructuralConstant, TensorGather
+from tapeout.ir.nodes import (
+    FieldAccess,
+    GraphNode,
+    NodeCall,
+    StructuralConstant,
+    TensorGather,
+    TensorIndex,
+    TensorReshape,
+    TensorSlice,
+    TensorTranspose,
+)
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link, OutputRef, data_of
 from tapeout.prep._ir_walk import (
+    TensorView,
     iter_link_endpoints,
     iter_node_call_links,
     iter_node_links,
-    resolve_view_source,
+    tensor_view,
 )
 from tapeout.prep.access_table import CallId, CallKind, MethodAccess
 from tapeout.prep.call_graph import PreparedGraph
@@ -61,9 +72,10 @@ class ScheduledCopy:
 class LoweredSchedule:
     """Validated schedules, construction order, and call/event bindings for a pruned graph.
 
-    ``graph`` describes ``propagation``. Runtime plans may use a subset of its nodes:
-    even ``entries["all"]`` omits copies that cannot change after initialization.
-    To validate an entry, restrict the graph to the nodes in that entry's plan.
+    Validate ``propagation`` against ``graph``. ``entries["all"].plan`` reuses
+    ``propagation`` unless it omits copies that cannot change after initialization.
+    Validate that reduced plan and named trigger groups against
+    ``restrict_to(graph, set(plan.all_nodes()))``.
     """
 
     prepared: PreparedGraph
@@ -281,6 +293,40 @@ def lower_schedule(
         ev_handlers[ev_ref] = nid
         return nid
 
+    views: dict[Endpoint, TensorView] = {}
+
+    def read_storage(
+        ep: Endpoint, triggers: list[Endpoint] | None = None
+    ) -> tuple[Endpoint, int | None]:
+        while isinstance(ep, OutputRef):
+            node = snapshot.nodes[ep.node_id]
+            if isinstance(node, FieldAccess):
+                if triggers is not None and isinstance(node.source, EventRef):
+                    triggers.append(node.source.trigger)
+                ep = data_of(node.source)
+                continue
+            if isinstance(node, TensorIndex):
+                link = node.source.ref
+                if triggers is not None and isinstance(link, EventRef):
+                    triggers.append(link.trigger)
+                ep = data_of(link)
+            elif not isinstance(node, (TensorSlice, TensorReshape, TensorTranspose)):
+                break
+            if ep not in views:
+                views[ep] = tensor_view(snapshot.nodes, ep)
+            view = views[ep]
+            if triggers is not None:
+                triggers.extend(view.triggers)
+            source = view.source
+            if (
+                isinstance(node, TensorIndex)
+                and isinstance(source, OutputRef)
+                and isinstance(snapshot.nodes[source.node_id], TensorGather)
+            ):
+                return source, view.source_index(node)
+            return source, None
+        return ep, None
+
     # 1. Reserve all destinations before wiring reads: graph IDs need not be topological.
     runtime_writers: dict[OutputRef, list[NodeId]] = defaultdict(list)
     for call in prepared.access_table.runtime_calls():
@@ -297,7 +343,8 @@ def lower_schedule(
     # readiness in propagation order below, once the latter's producer is known.
     copy_sources: dict[NodeId, tuple[GatherCopy, Endpoint | NodeId]] = {}
     for group in gather_plan.copy_source_groups:
-        source, slot, triggers = resolve_view_source(snapshot.nodes, group.source)
+        triggers: list[Endpoint] = []
+        source, slot = read_storage(group.source, triggers)
         deps: set[NodeId] = set()
         upstream: Endpoint | NodeId = source
         if slot is not None:
@@ -376,7 +423,7 @@ def lower_schedule(
             assert isinstance(ir_node, NodeCall)
             method_reads = methods_by_node[call.graph_node_id].get(call.method_name, frozenset())
             for link in iter_node_call_links(ir_node, method_reads):
-                source, slot, _ = resolve_view_source(snapshot.nodes, data_of(link))
+                source, slot = read_storage(data_of(link))
                 if isinstance(source, OutputRef) and source.node_id in copies_by_buffer:
                     slots = copies_by_buffer[source.node_id]
                     if slot is None:

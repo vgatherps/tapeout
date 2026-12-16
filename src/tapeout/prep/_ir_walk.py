@@ -97,41 +97,46 @@ def column_major_index(indices: tuple[int, ...], shape: tuple[int, ...]) -> int:
     return indices[0] if len(indices) == 1 else indices[0] + indices[1] * shape[0]
 
 
-def resolve_view_source(
-    nodes: Mapping[int, GraphNode], ep: Endpoint
-) -> tuple[Endpoint, int | None, list[Endpoint]]:
-    """Trace a read to its source, selected gather slot (if any), and view triggers."""
+@dataclass(frozen=True, slots=True)
+class TensorView:
+    source: Endpoint
+    transforms: tuple[TensorSlice | TensorTranspose, ...]
+    triggers: tuple[Endpoint, ...]
+
+    def source_index(self, index: TensorIndex) -> int:
+        """Map a flat index back to storage. Reshaping preserves column-major offsets."""
+        flat = column_major_index(index.indices, index.source.shape)
+        for view in self.transforms:
+            rows = view.output_shape[0]
+            if isinstance(view, TensorTranspose):
+                flat = flat // rows + (flat % rows) * view.source.shape[0]
+            else:
+                selected = iter(
+                    (flat,) if len(view.output_shape) == 1 else (flat % rows, flat // rows)
+                )
+                indices = tuple(
+                    d.index if isinstance(d, DimIndex) else d.start + d.step * next(selected)
+                    for d in view.dims
+                )
+                flat = column_major_index(indices, view.source.shape)
+        return flat
+
+
+def tensor_view(nodes: Mapping[int, GraphNode], ep: Endpoint) -> TensorView:
+    """Collect the transforms and triggers shared by every index into this tensor."""
+    transforms: list[TensorSlice | TensorTranspose] = []
     triggers: list[Endpoint] = []
-    indices: tuple[int, ...] = ()
     while isinstance(ep, OutputRef):
         node = nodes[ep.node_id]
-        if isinstance(node, FieldAccess):
-            link = node.source
-        elif isinstance(node, (TensorIndex, TensorSlice, TensorReshape, TensorTranspose)):
-            link = node.source.ref
-            if isinstance(node, TensorIndex):
-                indices = node.indices
-            elif indices:
-                if isinstance(node, TensorSlice):
-                    selected = iter(indices)
-                    indices = tuple(
-                        d.index if isinstance(d, DimIndex) else d.start + d.step * next(selected)
-                        for d in node.dims
-                    )
-                elif isinstance(node, TensorTranspose):
-                    indices = indices[::-1]
-                else:
-                    flat = column_major_index(indices, node.shape)
-                    shape = node.source.shape
-                    indices = (flat,) if len(shape) == 1 else (flat % shape[0], flat // shape[0])
-        elif isinstance(node, TensorGather) and indices:
-            return ep, column_major_index(indices, node.shape), triggers
-        else:
+        if not isinstance(node, (TensorSlice, TensorReshape, TensorTranspose)):
             break
+        if not isinstance(node, TensorReshape):
+            transforms.append(node)
+        link = node.source.ref
         if isinstance(link, EventRef):
             triggers.append(link.trigger)
         ep = data_of(link)
-    return ep, None, triggers
+    return TensorView(ep, tuple(transforms), tuple(triggers))
 
 
 def iter_node_call_links(

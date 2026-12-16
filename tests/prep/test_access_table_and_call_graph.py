@@ -649,13 +649,14 @@ def test_fan_out_fan_in_reshape_dedup_is_linear() -> None:
             element_type="F64",
         )
     )
-    rs = g.add_node(
-        TensorReshape(
-            source=TensorSpec(OutputRef(g0, "value"), (n,)),
-            shape=(1, n),
-            element_type="F64",
-        )
-    )
+    rs = g0
+    shape: tuple[int, ...] = (n,)
+    ticks = [ExternalRef(f"tick{i}") for i in range(n)]
+    for tick in ticks:
+        g.declare_scalar_external(tick.name, "Unit")
+        source = TensorSpec(EventRef(tick, OutputRef(rs, "value")), shape)
+        rs = g.add_node(TensorReshape(source, (1, n), "F64"))
+        shape = (1, n)
     elems = [
         OutputRef(
             g.add_node(
@@ -693,8 +694,9 @@ def test_fan_out_fan_in_reshape_dedup_is_linear() -> None:
     res = _TransparentResolver(prepared.validated.snapshot.nodes)
     last_node = prepared.validated.snapshot.nodes[c]
     assert isinstance(last_node, NodeCall)
-    reads = res.flatten(res.resolve_link(dict(last_node.tensor_inputs)["v"].ref).reads)
-    assert len(reads) == n
+    resolved = res.resolve_link(dict(last_node.tensor_inputs)["v"].ref)
+    assert res.flatten(resolved.reads) == tuple(ExternalRef(ext.name) for ext in xs)
+    assert set(res.flatten(resolved.triggers)) == set(ticks)
     assert res.resolve_visits < 6 * n
 
 
