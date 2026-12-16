@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from tapeout import Graph, NodeCall
+from tapeout import Graph, NodeCall, order
 from tapeout.codegen import (
     MagicSpec,
     OpMethod,
@@ -321,7 +321,7 @@ from {pkg_import} import (
     Sub,
     Unit,
 )
-from tapeout import Event, Graph
+from tapeout import Event, Graph, order
 
 
 def _as_f64(val: F64 | float | int, graph: Graph) -> F64:
@@ -331,7 +331,8 @@ def _as_f64(val: F64 | float | int, graph: Graph) -> F64:
 
 
 def add_f64(lhs: F64, rhs: F64 | float | int) -> F64:
-    return Add(a=lhs, b=_as_f64(rhs, lhs.graph))
+    a, b = order(lhs, _as_f64(rhs, lhs.graph))
+    return Add(a=a, b=b)
 
 
 def sub_f64(lhs: F64 | float | int, rhs: F64 | float | int) -> F64:
@@ -353,7 +354,8 @@ def clamp_f64(x: F64, lo: F64 | float | int, hi: F64 | float | int) -> F64:
 
 
 def bool_and(lhs: FancyBool, rhs: FancyBool) -> FancyBool:
-    return BoolAnd(a=lhs, b=rhs)
+    a, b = order(lhs, rhs)
+    return BoolAnd(a=a, b=b)
 
 
 def bool_not(x: FancyBool) -> FancyBool:
@@ -580,6 +582,23 @@ def build() -> Graph:
         assert (px + 1.0).ref == (1.0 + px).ref
         assert (px + 1).ref == (px + 1.0).ref
 
+        other = g.add_external("other", magic_pkg.F64)
+        assert (px + other).ref == (other + px).ref
+        early, late = -px, -other
+        total = late + early
+        assert total.ref == (early + late).ref
+        add = g.nodes[total.ref.node_id]
+        assert isinstance(add, NodeCall)
+        assert dict(add.inputs) == {"a": early.ref, "b": late.ref}
+        assert (late + px).ref == (px + late).ref
+        assert (late - early).ref != (early - late).ref
+
+        # Tied data sources retain their own triggers when reordered.
+        x, y = early.trigger_like(other), early.trigger_like(px)
+        assert order(y, x)[0] is x
+        assert order(x, y)[0] is x
+        assert order(x, early)[0] is early
+
         # Non-commutative reflected `-` swaps operands `(lhs, self)`
         d1 = px - 2.0
         d2 = 2.0 - px
@@ -588,7 +607,9 @@ def build() -> Graph:
         assert dict(n1.inputs)["a"] == dict(n2.inputs)["b"]
 
         # Bitwise bool operators work; Python `bool`/`and`/`or`/`not`/`==`/`!=` all raise loudly!
-        assert isinstance(flag & (~flag), magic_pkg.FancyBool)
+        inverted = ~flag
+        assert (flag & inverted).ref == (inverted & flag).ref
+        assert isinstance(flag & inverted, magic_pkg.FancyBool)
         with pytest.raises(TypeError, match="truth value"):
             bool(px)
         with pytest.raises(TypeError, match="truth value"):

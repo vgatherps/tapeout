@@ -26,6 +26,7 @@ from tapeout.types.scalar import (
     ScalarFactory,
     StructValue,
     event_scalar,
+    order,
     output_scalar,
 )
 from tapeout.types.slice_utils import (
@@ -69,6 +70,7 @@ __all__ = [
     "is_contiguous_col_major",
     "make_linked_event_ref",
     "normalize_indices",
+    "order",
     "output_scalar",
     "validate_nested_lengths",
     "wire_to_float",
