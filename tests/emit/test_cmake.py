@@ -5,11 +5,35 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from tapeout.emit import BoardSpec, Entry, Instance, Method, Ref, emit_board, emit_catalog
 from tapeout.ir.refs import ExternalRef, OutputRef
 from tapeout.registry import load_registry_schema
 from tapeout.sort import ExecutionGraph, NodeId, NodeItem
 from tests.emit import _reflectcpp_include, plan
+
+
+@pytest.mark.parametrize("manifest", [
+    "set(_tapeout_board_sources create.cpp)",
+    "set(_tapeout_board_type STATIC)",
+    "set(_tapeout_board_type MODULE)\nset(_tapeout_board_sources create.cpp)",
+])
+def test_invalid_board_manifest(tmp_path: Path, manifest: str) -> None:
+    helper = Path(__file__).resolve().parents[2] / "cmake/TapeoutBoard.cmake"
+    (tmp_path / "board.cmake").write_text(manifest)
+    script = tmp_path / "consume.cmake"
+    script.write_text(f"""\
+include("{helper}")
+set(_tapeout_board_type SHARED)
+set(_tapeout_board_sources stale.cpp)
+tapeout_add_board(plugin DIRECTORY .)
+""")
+    result = subprocess.run(
+        ["cmake", "-P", script], cwd=tmp_path, capture_output=True, text=True
+    )
+    assert result.returncode != 0
+    assert "Invalid board manifest" in result.stderr and "board.cmake" in result.stderr
 
 
 def test_downstream_shared_and_static_boards(tmp_path: Path) -> None:
@@ -76,7 +100,7 @@ endif()
             if not path.exists() or path.read_text() != text:
                 path.write_text(text)
 
-    generate("live board", shared=True, chunks_per_tu=1)
+    generate("live, board", shared=True, chunks_per_tu=1)
     static = ["bid", "ask"]
     for name in static:
         generate(name, shared=False)
@@ -106,13 +130,13 @@ int main(int argc, char** argv) {
     auto library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     assert(library);
     auto d = static_cast<const tapeout_descriptor*>(dlsym(library, "tapeout_board_v1"));
-    assert(d && named(d->name, "live board"));
+    assert(d && named(d->name, "live, board"));
     check(*d);
     assert(dlclose(library) == 0);
 }
 """)
     (tmp_path / "boards.cmake").write_text("""\
-tapeout_add_board(plugin DIRECTORY "live board" NODES scale)
+tapeout_add_board(plugin DIRECTORY "live, board" NODES scale)
 target_compile_options(plugin PRIVATE -Werror)
 tapeout_add_board(bid DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/bid" NODES scale)
 tapeout_add_board(ask DIRECTORY ask NODES scale)
@@ -137,5 +161,5 @@ file(GENERATE OUTPUT plugin.path CONTENT "$<TARGET_FILE:plugin>")
 
     build_and_run()
     # Regroup both entries into one file. Compiling the stale second file would define repeat twice.
-    generate("live board", shared=True)
+    generate("live, board", shared=True)
     build_and_run()
