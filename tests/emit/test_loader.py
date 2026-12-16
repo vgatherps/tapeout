@@ -4,15 +4,49 @@ import subprocess
 import sys
 from pathlib import Path
 
-from tapeout.emit import BoardSpec, Entry, Instance, Method, Ref, StructuralConstant, emit_board
+from tapeout.emit import BoardSpec, Entry, Instance, Method, Ref, emit_board
 from tapeout.ir.refs import ExternalRef, OutputRef
-from tapeout.registry import load_registry_schema
+from tapeout.registry import StructuralScalar, load_registry_schema
 from tapeout.sort import ExecutionGraph, NodeId, NodeItem
 from tests.emit import REGISTRY_PATH, compile_cpp, dump_registry, plan
 
 
 def test_load_two_versions_and_reload_while_the_other_is_live(tmp_path: Path) -> None:
-    registry = load_registry_schema(REGISTRY_PATH)
+    base_registry = load_registry_schema(REGISTRY_PATH)
+    const_node = load_registry_schema(
+        {
+            "schema_version": 2,
+            "types": [{"name": "F64", "cpp_type": "double", "kind": "builtin"}],
+            "nodes": [
+                {
+                    "name": "ConstantF64",
+                    "cpp_type": "tapeout::ConstantF64",
+                    "cpp_header": "tapeout/constant.hpp",
+                    "has_state": False,
+                    "nttp_params": [
+                        {"name": "value", "cpp_type": "double", "type": "f64"},
+                    ],
+                    "methods": [
+                        {
+                            "kind": "init",
+                            "name": "init",
+                            "is_static": True,
+                            "ports": [
+                                {
+                                    "name": "output",
+                                    "access": "write",
+                                    "kind": "scalar",
+                                    "type": "F64",
+                                    "immutable": True,
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+    ).nodes[0]
+    registry = base_registry.model_copy(update={"nodes": (*base_registry.nodes, const_node)})
     add = NodeId(0)
     graph = ExecutionGraph()
     graph.add_node(add)
@@ -21,7 +55,7 @@ def test_load_two_versions_and_reload_while_the_other_is_live(tmp_path: Path) ->
     def version(bias: float) -> dict[str, str]:
         spec = BoardSpec(
             instances={
-                2: StructuralConstant("F64", bias),
+                2: Instance("ConstantF64", {}, {"value": StructuralScalar("f64", bias)}),
                 9: Instance("Add", {"a": Ref(ExternalRef("x")), "b": Ref(OutputRef(2, "output"))}),
             },
             externals={"x": "F64"}, buffers={}, calls={add: Method(9, "compute")}, events={},

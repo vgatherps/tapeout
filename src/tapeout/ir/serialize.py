@@ -21,7 +21,6 @@ from tapeout.ir.nodes import (
     FieldAccess,
     GraphNode,
     NodeCall,
-    StructuralConstant,
     TensorGather,
     TensorIndex,
     TensorReshape,
@@ -154,9 +153,6 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             payload["map_variant"] = node.map_variant
         payload.update(meta)
         return payload
-
-    if isinstance(node, StructuralConstant):
-        return {"kind": "StructuralConstant", "type": node.type, "value": node.value, **meta}
 
     if isinstance(node, FieldAccess):
         return {

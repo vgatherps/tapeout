@@ -12,7 +12,7 @@ A gather can repeat an output by copying it to another element of the same buffe
 
 A real producer must write the flag its frame tests. A synthetic join can stand in for a producer only if the plan schedules a writer before that frame. Native calls support scalar and event ports, not tensors, aggregate ports or cleanup methods.
 
-A runtime constant uses an ordinary parameterized initializer. A `StructuralConstant("F32", 0.5)` or `StructuralConstant("F64", 0.5)` has one immutable `output` and no parameter or scheduled method.
+A runtime constant uses an ordinary parameterized initializer. Templated nodes declared with `TAPEOUT_TEMPLATE` and `tapeout::Nttp<T, Name>` bind compile-time template arguments via `Instance.nttp_args`, and stateless `init`-only nodes with `ConstOut<T, Name>` outputs emit `inline constexpr` storage that cannot be placed `in_place`.
 
 `dead_params` records eliminated parameter owners. `unique_names` maps aliases to original IDs. Use unsigned 64-bit integers for `instances` keys, `dead_params` entries and `unique_names` values. `check_board` rejects booleans even though Python treats them as `0` and `1`.
 

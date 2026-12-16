@@ -14,7 +14,6 @@ from tapeout.ir.nodes import (
     FieldAccess,
     GraphNode,
     NodeCall,
-    StructuralConstant,
     TensorGather,
     TensorIndex,
     TensorReshape,
@@ -104,10 +103,10 @@ def immovable_for_emit(
 ) -> frozenset[Endpoint]:
     """Return endpoints that cannot be nested ``in_place`` inside a gather buffer for ``emit``.
 
-    ``tapeout.emit`` only allows registered non-event method outputs in ``BoardSpec.in_place``.
-    Externals, event write ports, and caller-supplied pins are marked immovable here.
-    Structural constants and scalar views are marked automatically by
-    ``tapeout.gather.extract_gather_inputs``.
+    ``tapeout.emit`` only allows mutable, non-event registered method outputs in
+    ``BoardSpec.in_place``. Externals, event write ports, immutable ``ConstOut`` outputs,
+    and caller-supplied pins are marked immovable here. Scalar views are marked
+    automatically by ``tapeout.gather.extract_gather_inputs``.
     """
     snapshot = validated.snapshot
     immovable: set[Endpoint] = {ExternalRef(ext.name) for ext in snapshot.externals}
@@ -137,7 +136,7 @@ def _trace_upstream_instances(
             if not isinstance(ep, OutputRef):
                 continue
             target = nodes[ep.node_id]
-            if isinstance(target, (NodeCall, StructuralConstant)):
+            if isinstance(target, NodeCall):
                 upstream.add(ep.node_id)
             elif ep.node_id not in visited_transparent:
                 visited_transparent.add(ep.node_id)
@@ -148,15 +147,11 @@ def _trace_upstream_instances(
 def _compute_instance_order(validated: ValidatedGraph) -> tuple[int, ...]:
     """Construct live instances in dependency order, breaking ties by ascending ID."""
     nodes = validated.snapshot.nodes
-    in_degree = {
-        nid: 0 for nid, node in nodes.items() if isinstance(node, (NodeCall, StructuralConstant))
-    }
+    in_degree = {nid: 0 for nid, node in nodes.items() if isinstance(node, NodeCall)}
     dependents: dict[int, list[int]] = {nid: [] for nid in in_degree}
 
     for nid in in_degree:
         node = nodes[nid]
-        if isinstance(node, StructuralConstant):
-            continue
         deps = _trace_upstream_instances(nodes, iter_node_links(node))
         deps.discard(nid)
         in_degree[nid] = len(deps)
@@ -181,8 +176,6 @@ def _compute_instance_order(validated: ValidatedGraph) -> tuple[int, ...]:
 
 def _is_init_written(validated: ValidatedGraph, ref: OutputRef) -> bool:
     node = validated.snapshot.nodes[ref.node_id]
-    if isinstance(node, StructuralConstant):
-        return True
     if not isinstance(node, NodeCall):
         return False
     node_def = validated.registry.nodes[node.definition]
