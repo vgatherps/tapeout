@@ -28,6 +28,7 @@ from tapeout.ir.nodes import (
     TensorSlice,
     TensorSpec,
     TensorTranspose,
+    _wire_dump,
 )
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link
 
@@ -37,7 +38,12 @@ def encode_wire_value(value: Any) -> Any:
     if isinstance(value, DecodedParamStruct):
         return {k: encode_wire_value(v) for k, v in value.fields}
     if isinstance(value, BaseModel):
-        return encode_wire_value(value.model_dump(mode="python"))
+        token = _wire_dump.set(True)
+        try:
+            dumped = value.model_dump(mode="python")
+        finally:
+            _wire_dump.reset(token)
+        return encode_wire_value(dumped)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {
             field.name: encode_wire_value(getattr(value, field.name))
