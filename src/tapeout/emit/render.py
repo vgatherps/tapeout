@@ -3,7 +3,14 @@
 import struct
 from collections.abc import Mapping
 
-from tapeout.emit._cpp import cpp_type, field_name, node_header, value_header
+from tapeout.emit._cpp import (
+    cpp_type,
+    field_name,
+    is_builtin_cpp_type,
+    node_header,
+    require_header,
+    value_header,
+)
 from tapeout.emit.bindings import (
     BoardSpec,
     Buffer,
@@ -17,7 +24,20 @@ from tapeout.emit.bindings import (
 from tapeout.emit.storage import Chunk, plan_storage
 from tapeout.ir.nodes import StructuralConstant
 from tapeout.ir.refs import ExternalRef, OutputRef
-from tapeout.registry import MethodSpec, RegistrySpec
+from tapeout.registry import (
+    MethodSpec,
+    NodeSpec,
+    NttpParamSpec,
+    PortSpec,
+    RegistrySpec,
+    StructuralScalar,
+    StructuralStruct,
+    StructuralValue,
+    TypeSpec,
+    ValueType,
+    coerce_structural_scalar,
+    format_abi_type,
+)
 from tapeout.sort.types import NodeId
 
 type Root = ExternalRef | OutputRef | BufferRef
@@ -29,6 +49,115 @@ def _constant(constant: StructuralConstant) -> str:
     bits = int.from_bytes(struct.pack(fmt, constant.value), "big")
     literal = f"std::uint{width}_t{{0x{bits:x}}}"
     return f"tapeout::detail::StructuralConstant<{scalar}, {literal}>::output"
+
+
+def _render_scalar_literal(val: StructuralScalar) -> str:
+    match val.kind:
+        case "f64":
+            assert isinstance(val.value, float)
+            return repr(val.value)
+        case "f32":
+            assert isinstance(val.value, float)
+            return f"{val.value!r}f"
+        case "i64":
+            assert isinstance(val.value, int) and not isinstance(val.value, bool)
+            if val.value == -(1 << 63):
+                return "(-9223372036854775807LL - 1)"
+            return f"{val.value}LL"
+        case "u64":
+            assert isinstance(val.value, int) and not isinstance(val.value, bool)
+            return f"{val.value}ULL"
+        case "bool":
+            assert isinstance(val.value, bool)
+            return "true" if val.value else "false"
+        case _:
+            raise ValueError(f"unsupported structural scalar kind {val.kind!r}")
+
+
+def _render_nttp_literal(spec: NttpParamSpec, val: StructuralValue) -> str:
+    if not spec.is_struct:
+        assert isinstance(val, StructuralScalar)
+        return _render_scalar_literal(val)
+    assert isinstance(val, StructuralStruct)
+    t = cpp_type(spec.cpp_type)
+    field_map = dict(val.fields)
+    inits: list[str] = []
+    for f in spec.fields:
+        fname = field_name(f.name, f"NTTP struct {spec.cpp_type!r}")
+        inits.append(f".{fname} = {_render_scalar_literal(field_map[f.name])}")
+    return f"{t}{{{', '.join(inits)}}}"
+
+
+_NTTP_BOUNDS_CPP_TYPE: dict[str, str] = {
+    "f64": "double",
+    "f32": "float",
+    "i64": "std::int64_t",
+    "u64": "std::uint64_t",
+    "bool": "bool",
+}
+
+
+def _render_nttp_bounds(spec: NttpParamSpec) -> str:
+    bound_t = _NTTP_BOUNDS_CPP_TYPE[spec.type]
+    bounds = spec.bounds
+    if bounds is None:
+        return f"tapeout::NttpBounds<{bound_t}>{{}}"
+    inits: list[str] = []
+    for attr in ("min_inc", "min_exc", "max_inc", "max_exc"):
+        val = getattr(bounds, attr)
+        if val is not None:
+            scalar = coerce_structural_scalar(
+                val, spec.type, context=f"NTTP parameter {spec.name!r} bound {attr}"
+            )
+            inits.append(f".has_{attr} = true")
+            inits.append(f".{attr} = {_render_scalar_literal(scalar)}")
+    return f"tapeout::NttpBounds<{bound_t}>{{{', '.join(inits)}}}"
+
+
+def _render_value_cpp_type(
+    vt: ValueType,
+    types_by_name: Mapping[str, TypeSpec],
+    headers: set[str],
+) -> str:
+    type_spec = types_by_name[vt.family]
+    headers.add(value_header(type_spec))
+    base = cpp_type(type_spec.cpp_type)
+    if not type_spec.nttp_params:
+        return base
+    arg_map = vt.arg_map()
+    rendered_args: list[str] = []
+    for np_spec in type_spec.nttp_params:
+        if np_spec.is_struct:
+            headers.add(
+                require_header(np_spec.cpp_header, f"NTTP struct {np_spec.cpp_type!r}")
+            )
+        arg_val = arg_map[np_spec.name]
+        assert isinstance(arg_val, (StructuralScalar, StructuralStruct))
+        rendered_args.append(_render_nttp_literal(np_spec, arg_val))
+    return f"{base}<{', '.join(rendered_args)}>"
+
+
+def _port_wrapper_type(
+    port: PortSpec,
+    node: NodeSpec,
+    port_cpp: str | None,
+) -> str:
+    if port.kind == "param":
+        assert node.params is not None
+        return f'tapeout::Param<{cpp_type(node.params.cpp_type)}, "{port.name}">'
+    assert port_cpp is not None
+    if port.access == "write":
+        if port.immutable:
+            wrapper = "ConstOut"
+        elif port.kind == "event":
+            wrapper = "EventOut"
+        elif port.ephemeral:
+            wrapper = "EphemeralOut"
+        else:
+            wrapper = "Out"
+    else:
+        wrapper = "EventIn" if port.kind == "event_payload" else "In"
+    return f'tapeout::{wrapper}<{port_cpp}, "{port.name}">'
 
 
 def _maximum(op: str, types: list[str]) -> str:
@@ -56,25 +185,60 @@ class Render:
     def __init__(self, registry: RegistrySpec, spec: BoardSpec, reuse: bool) -> None:
         self.spec = spec
         self.bound = bound = check_board(registry, spec)
+        self.types_by_name = types_by_name = registry.type_map()
         self.node_headers = {i: node_header(node) for i, node in bound.nodes.items()}
-        self.headers = {self.node_headers[i] for i, node in bound.nodes.items() if node.has_state}
+        self.headers = {
+            self.node_headers[i]
+            for i, node in bound.nodes.items()
+            if node.has_state or node.has_immutable_outputs
+        }
+        self.nttp_headers: dict[int, set[str]] = {}
+        self._node_cpp_types: dict[int, str] = {}
+        for i, node in bound.nodes.items():
+            hdrs: set[str] = set()
+            base_cpp = cpp_type(node.cpp_type)
+            if node.nttp_params:
+                resolved = bound.resolved_nttp_args[i]
+                rendered_args: list[str] = []
+                for np_spec in node.nttp_params:
+                    if np_spec.is_struct:
+                        hdrs.add(
+                            require_header(
+                                np_spec.cpp_header, f"NTTP struct {np_spec.cpp_type!r}"
+                            )
+                        )
+                    else:
+                        t = cpp_type(np_spec.cpp_type)
+                        if t not in (
+                            "::std::int64_t",
+                            "::std::uint64_t",
+                            "::std::size_t",
+                            "::int64_t",
+                            "::uint64_t",
+                            "::size_t",
+                        ) and not is_builtin_cpp_type(np_spec.cpp_type):
+                            hdrs.add(self.node_headers[i])
+                    rendered_args.append(_render_nttp_literal(np_spec, resolved[np_spec.name]))
+                self._node_cpp_types[i] = f"{base_cpp}<{', '.join(rendered_args)}>"
+            else:
+                self._node_cpp_types[i] = base_cpp
+            self.nttp_headers[i] = hdrs
+            if node.has_state or node.has_immutable_outputs:
+                self.headers.update(hdrs)
 
         # A field can reach a port without ever having its own storage root.
-        used = set(bound.types.values())
+        used: set[ValueType] = set(bound.types.values())
         used.update(bound.type_of(ref) for ref in spec.outputs.values() if ref.fields)
-        used.update(
-            port.type
-            for node in bound.nodes.values()
-            for method in node.methods
-            for port in method.ports
-            if not port.is_param
+        used.update(bound.port_types.values())
+        ordered_used = sorted(
+            used, key=lambda vt: format_abi_type(vt, types_by_name[vt.family])
         )
-        self.types: dict[str, str] = {}
-        for value in registry.types:
-            if value.name in used:
-                self.headers.add(value_header(value))
-                self.types[value.name] = cpp_type(value.cpp_type)
-        self.cpp = {root: self.types[t] for root, t in bound.types.items()}
+        self.types: dict[ValueType, str] = {
+            vt: _render_value_cpp_type(vt, types_by_name, self.headers)
+            for vt in ordered_used
+        }
+        self.cpp = {root: self.types[vt] for root, vt in bound.types.items()}
+        self.verification_checks: list[str] = self._build_verification_checks()
         self.layout = plan_storage(
             [e.plan for e in spec.entries.values()], bound.access, bound.candidates if reuse else {}
         )
@@ -87,8 +251,126 @@ class Render:
 
         self._values: dict[Root, str] = {}
         self._temps: dict[OutputRef, str] = {}
+        self.constants: list[str] = []
         self.init_members: list[str] = []
         self._init_storage_members()
+
+    def _emit_nttp_verification(
+        self,
+        checks: list[str],
+        verified_structs: set[str],
+        *,
+        cpp_inst: str,
+        family_label: str,
+        nttp_params: tuple[NttpParamSpec, ...],
+    ) -> None:
+        if not nttp_params:
+            return
+        checks.append(
+            f"static_assert(tapeout::detail::verify_nttp_arity<"
+            f"{cpp_inst}, {len(nttp_params)}>(), "
+            f'"{family_label}: NTTP arity mismatch");'
+        )
+        for p_idx, np_spec in enumerate(nttp_params):
+            if not np_spec.is_struct:
+                msg = f"{family_label}: parameter {p_idx} ({np_spec.name}: {np_spec.type}) mismatch"
+                checks.append(
+                    f"static_assert(tapeout::detail::verify_nttp_scalar_arg<"
+                    f'{cpp_inst}, {p_idx}, "{np_spec.name}", "{np_spec.type}">(), "{msg}");'
+                )
+                bounds_lit = _render_nttp_bounds(np_spec)
+                bmsg = f"{family_label}: parameter {p_idx} ({np_spec.name}) bounds mismatch"
+                checks.append(
+                    f"static_assert(tapeout::detail::verify_nttp_bounds<"
+                    f'{cpp_inst}, {p_idx}, {bounds_lit}>(), "{bmsg}");'
+                )
+            else:
+                struct_cpp = cpp_type(np_spec.cpp_type)
+                msg = f"{family_label}: parameter {p_idx} ({np_spec.name}: struct) mismatch"
+                checks.append(
+                    f"static_assert(tapeout::detail::verify_nttp_struct_arg<"
+                    f'{cpp_inst}, {p_idx}, "{np_spec.name}", {struct_cpp}>(), "{msg}");'
+                )
+                if struct_cpp not in verified_structs:
+                    verified_structs.add(struct_cpp)
+                    amsg = f"NTTP struct {np_spec.cpp_type} field arity mismatch"
+                    checks.append(
+                        f"static_assert(tapeout::detail::verify_nttp_struct_arity<"
+                        f'{struct_cpp}, {len(np_spec.fields)}>(), "{amsg}");'
+                    )
+                    for f in np_spec.fields:
+                        fname = field_name(f.name, f"NTTP struct {np_spec.cpp_type!r}")
+                        fmsg = f"NTTP struct {np_spec.cpp_type} field {fname} ({f.type}) mismatch"
+                        checks.append(
+                            f"static_assert(tapeout::detail::verify_nttp_field_type<"
+                            f'decltype({struct_cpp}::{fname}), "{f.type}">(), "{fmsg}");'
+                        )
+
+    def _build_verification_checks(self) -> list[str]:
+        """Build compile-time static_assert checks verifying live C++ headers vs registry."""
+        checks: list[str] = []
+        verified_structs: set[str] = set()
+
+        # 1. Verify every distinct emitted value specialization (externals, buffers, ports).
+        for vt, val_cpp in self.types.items():
+            ts = self.types_by_name[vt.family]
+            copy_assignable = "true" if ts.copy_assignable else "false"
+            checks.append(
+                f"static_assert(tapeout::detail::verify_value_contract<"
+                f'{val_cpp}, {copy_assignable}>(), "value family {vt.family} contract mismatch");'
+            )
+            self._emit_nttp_verification(
+                checks,
+                verified_structs,
+                cpp_inst=val_cpp,
+                family_label=f"value family {vt.family}",
+                nttp_params=ts.nttp_params,
+            )
+
+        # 2. Verify every distinct emitted node specialization.
+        verified_insts: set[str] = set()
+        for i, node in self.bound.nodes.items():
+            inst_cpp = self._node_cpp_types[i]
+            if inst_cpp in verified_insts:
+                continue
+            verified_insts.add(inst_cpp)
+            has_state = "true" if node.has_state else "false"
+            checks.append(
+                f"static_assert(tapeout::detail::verify_node_contract<"
+                f'{inst_cpp}, {has_state}, {len(node.methods)}>(), '
+                f'"node family {node.name} contract mismatch");'
+            )
+            for m_idx, method in enumerate(node.methods):
+                is_static = "true" if method.is_static else "false"
+                port_types = [
+                    _port_wrapper_type(
+                        port,
+                        node,
+                        None
+                        if port.is_param
+                        else self.types[self.bound.port_types[(i, port.name)]],
+                    )
+                    for port in method.ports
+                ]
+                ports_suffix = (", " + ", ".join(port_types)) if port_types else ""
+                checks.append(
+                    f"static_assert(tapeout::detail::verify_method_contract<"
+                    f'{inst_cpp}, {m_idx}, tapeout::MethodKind::{method.kind}, '
+                    f'"{method.name}", {is_static}{ports_suffix}>(), '
+                    f'"node family {node.name} method {method.name} mismatch");'
+                )
+            self._emit_nttp_verification(
+                checks,
+                verified_structs,
+                cpp_inst=inst_cpp,
+                family_label=f"node family {node.name}",
+                nttp_params=node.nttp_params,
+            )
+        return checks
+
+    def node_cpp_type(self, i: int) -> str:
+        """Return the fully qualified C++ type (including NTTP arguments) for instance ``i``."""
+        return self._node_cpp_types[i]
 
     def _init_flags(self) -> dict[ExternalRef | OutputRef, int]:
         """Assign contiguous flag indices to externals first, then internal event outputs."""
@@ -102,13 +384,43 @@ class Render:
                         flags.setdefault(OutputRef(i, port.name), len(flags))
         return flags
 
+    def _init_constexpr_constants(self) -> None:
+        """Emit in-place inline constexpr holders in board_layout.hpp for ConstOut nodes."""
+        for i, node in self.bound.nodes.items():
+            if not node.has_immutable_outputs:
+                continue
+            init_m = node.methods[0]
+            outs = [port for port in init_m.ports if port.access == "write"]
+            args: list[str] = []
+            inits: list[str] = []
+            self.constants.append(f"struct Const{i} {{")
+            for idx, port in enumerate(outs):
+                root = OutputRef(i, port.name)
+                out_t = self.cpp[root]
+                self.constants.append(f"    {out_t} o{idx};")
+                inits.append(f"o{idx}(tapeout::Value<{out_t}>::invalid())")
+                args.append(f'tapeout::ConstOut<{out_t}, "{port.name}">{{o{idx}}}')
+                self._values[root] = f"c{i}.o{idx}"
+            pointer = f"{self.node_cpp_type(i)}::tapeout_methods::pointer<0>"
+            call = f"(void){pointer}({', '.join(args)});"
+            out_names = ", ".join(port.name for port in outs)
+            self.constants.extend([
+                f"    constexpr Const{i}() : {', '.join(inits)} {{",
+                f"        {call}",
+                "    }",
+                "};",
+                f"inline constexpr Const{i} c{i}{{}};  "
+                f"// ConstOut node {node.name} (outputs: {out_names})",
+            ])
+
     def _init_storage_members(self) -> None:
         """Partition storage roots into constants, temps, scalars, and buffers."""
         spec = self.spec
+        self._init_constexpr_constants()
         scalars: list[str] = []
         buffers: list[str] = []
         for index, (root, t) in enumerate(self.cpp.items()):
-            if root in spec.in_place:
+            if root in spec.in_place or root in self._values:
                 continue
             name = f"v{index}"
             if isinstance(root, OutputRef):
@@ -241,11 +553,11 @@ class Render:
                     wrapper = "EphemeralOut" if port.ephemeral else "Out"
             else:
                 wrapper = "EventIn" if port.kind == "event_payload" else "In"
-                t = self.types[port.type]
+                t = self.types[self.bound.port_types[(i, port.name)]]
                 value = self.value(instance.reads[port.name], entry)
             args.append(f'tapeout::{wrapper}<{t}, "{port.name}">{{{value}}}')
         index = node.methods.index(method)
-        pointer = f"{cpp_type(node.cpp_type)}::tapeout_methods::pointer<{index}>"
+        pointer = f"{self.node_cpp_type(i)}::tapeout_methods::pointer<{index}>"
         target = pointer if method.is_static else f"(b->state{i}.*{pointer})"
         return f"{target}({', '.join(args)})"
 

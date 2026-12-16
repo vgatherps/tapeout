@@ -118,7 +118,7 @@ def immovable_for_emit(
         node_def = validated.registry.nodes[node.definition]
         for method in node_def.methods:
             for port in method.ports:
-                if port.access == "write" and port.is_event:
+                if port.access == "write" and (port.is_event or port.immutable):
                     immovable.add(OutputRef(nid, port.name))
     return frozenset(immovable)
 
@@ -398,7 +398,9 @@ def lower_schedule(
             node_def = validated.registry.nodes[node.definition]
             methods_by_node[nid] = {
                 m.name: frozenset(
-                    p.name for p in m.ports if p.access == "read" and not p.is_param
+                    p.name
+                    for p in m.ports
+                    if p.access == "read" and not p.is_param
                 )
                 for m in node_def.methods
             }
