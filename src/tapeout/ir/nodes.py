@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import struct
-from collections.abc import Hashable
+from collections.abc import Hashable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -13,6 +13,14 @@ from pydantic import SerializerFunctionWrapHandler, StrictStr, model_serializer
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from tapeout.ir.refs import EventRef, Link
+from tapeout.registry.structural import (
+    StructuralScalar,
+    StructuralStruct,
+    UnboundScalar,
+    UnboundStruct,
+    ValueType,
+    coerce_value_type_input,
+)
 
 
 def _validate_positive_shape(shape: tuple[int, ...], *, context: str) -> None:
@@ -66,33 +74,55 @@ class DimRange:
 type DimSpec = DimIndex | DimRange
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class ExternalDecl:
     """Graph external input declaration (scalar when ``shape is None``, tensor otherwise)."""
 
     name: str
-    type_name: str
+    value_type: ValueType
     shape: tuple[int, ...] | None = None
 
-    def __post_init__(self) -> None:
-        if not self.name:
+    def __init__(
+        self,
+        name: str,
+        type_name: ValueType | str,
+        shape: tuple[int, ...] | None = None,
+    ) -> None:
+        if not name:
             raise ValueError("external name must be non-empty")
-        if self.shape is not None:
-            _validate_positive_shape(self.shape, context=f"external {self.name!r}")
+        vt = coerce_value_type_input(type_name, context=f"external {name!r}")
+        if shape is not None:
+            _validate_positive_shape(shape, context=f"external {name!r}")
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "value_type", vt)
+        object.__setattr__(self, "shape", shape)
 
     @property
     def is_tensor(self) -> bool:
         return self.shape is not None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class OutputDecl:
     """Registered named graph output declaration."""
 
     name: str
     ref: Link
-    type_name: str
+    value_type: ValueType
     shape: tuple[int, ...] | None = None
+
+    def __init__(
+        self,
+        name: str,
+        ref: Link,
+        type_name: ValueType | str,
+        shape: tuple[int, ...] | None = None,
+    ) -> None:
+        vt = coerce_value_type_input(type_name, context=f"output {name!r}")
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "ref", ref)
+        object.__setattr__(self, "value_type", vt)
+        object.__setattr__(self, "shape", shape)
 
 
 # Leave Pydantic's own serialization context untouched for user-defined serializers.
@@ -126,12 +156,71 @@ class DecodedParamStruct:
         return any(k == key for k, _ in self.fields)
 
 
+def canonical_structural_value(value: Any) -> Hashable:
+    """Return a type- and signed-zero-preserving hashable key for IR params/NTTP values."""
+    import dataclasses
+
+    import numpy as np
+    from pydantic import BaseModel
+
+    if isinstance(value, (StructuralScalar, StructuralStruct, UnboundScalar, UnboundStruct)):
+        return ("structural", value)
+    if value is None:
+        return ("none", None)
+    if isinstance(value, (bool, np.bool_)):
+        return ("bool", bool(value))
+    if isinstance(value, (int, np.integer)):
+        return ("int", int(value))
+    if isinstance(value, (float, np.floating)):
+        return ("float", struct.pack(">d", float(value)))
+    if isinstance(value, str):
+        return ("str", value)
+    if isinstance(value, DecodedParamStruct):
+        return (
+            "decoded_struct",
+            tuple((k, canonical_structural_value(v)) for k, v in value.fields),
+        )
+    if isinstance(value, BaseModel):
+        return (
+            "model",
+            type(value),
+            tuple(
+                (name, canonical_structural_value(getattr(value, name)))
+                for name in sorted(type(value).model_fields)
+            ),
+        )
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return (
+            "dataclass",
+            type(value),
+            tuple(
+                (f.name, canonical_structural_value(getattr(value, f.name)))
+                for f in dataclasses.fields(value)
+            ),
+        )
+    if isinstance(value, Mapping):
+        return (
+            "mapping",
+            tuple(
+                sorted(
+                    (canonical_structural_value(k), canonical_structural_value(v))
+                    for k, v in value.items()
+                )
+            ),
+        )
+    if isinstance(value, tuple):
+        return ("tuple", tuple(canonical_structural_value(v) for v in value))
+    if isinstance(value, frozenset):
+        return ("frozenset", frozenset(canonical_structural_value(v) for v in value))
+    return (type(value), value)
+
+
 @dataclass(frozen=True)
 class NodeCall:
     """Immutable, hashable invocation of a registered C++ node definition.
 
-    Port tuples are canonicalized in sorted order on construction so structurally
-    identical calls hash and compare equal directly without custom dedup keys.
+    Port tuples are canonicalized in sorted order on construction, and structural
+    equality/hashing preserves exact types and float bit patterns (including signed zero).
     """
 
     definition: str
@@ -153,7 +242,11 @@ class NodeCall:
                 raise TypeError(
                     f"NodeCall params must be hashable, got unhashable {type(self.params).__name__}"
                 ) from exc
+        seen_nttp: set[str] = set()
         for k, v in self.nttp_args:
+            if k in seen_nttp:
+                raise ValueError(f"duplicate nttp_args key {k!r} on {self.definition!r}")
+            seen_nttp.add(k)
             try:
                 hash(v)
             except TypeError as exc:
@@ -169,6 +262,28 @@ class NodeCall:
         object.__setattr__(self, "events", tuple(sorted(self.events)))
         object.__setattr__(self, "tensor_events", tuple(sorted(self.tensor_events)))
         object.__setattr__(self, "nttp_args", tuple(sorted(self.nttp_args)))
+
+    def _identity_key(self) -> tuple[Any, ...]:
+        return (
+            self.definition,
+            self.inputs,
+            self.tensor_inputs,
+            self.aggregate_inputs,
+            self.aggregate_tensor_inputs,
+            self.events,
+            self.tensor_events,
+            tuple((k, canonical_structural_value(v)) for k, v in self.nttp_args),
+            canonical_structural_value(self.params) if self.params is not None else None,
+            self.map_variant,
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, NodeCall):
+            return NotImplemented
+        return self._identity_key() == other._identity_key()
+
+    def __hash__(self) -> int:
+        return hash(self._identity_key())
 
 
 _CONSTANT_CPP_TYPES = {"F32": "float", "F64": "double"}
@@ -222,93 +337,144 @@ class StructuralConstant:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class FieldAccess:
     """Struct field projection (output port is always 'field')."""
 
     source: Link
     field_name: str
-    field_type: str
+    field_type: ValueType
+
+    def __init__(self, source: Link, field_name: str, field_type: ValueType | str) -> None:
+        vt = coerce_value_type_input(field_type, context=f"FieldAccess.{field_name}")
+        object.__setattr__(self, "source", source)
+        object.__setattr__(self, "field_name", field_name)
+        object.__setattr__(self, "field_type", vt)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class TensorIndex:
     """Scalar element extraction from a tensor (output port is always 'element')."""
 
     source: TensorSpec
     indices: tuple[int, ...]
-    element_type: str
+    element_type: ValueType
 
-    def __post_init__(self) -> None:
-        if len(self.indices) != len(self.source.shape):
+    def __init__(
+        self, source: TensorSpec, indices: tuple[int, ...], element_type: ValueType | str
+    ) -> None:
+        if len(indices) != len(source.shape):
             raise ValueError(
-                f"TensorIndex expected {len(self.source.shape)} indices, got {len(self.indices)}"
+                f"TensorIndex expected {len(source.shape)} indices, got {len(indices)}"
             )
-        for axis, (idx, dim) in enumerate(zip(self.indices, self.source.shape, strict=True)):
+        for axis, (idx, dim) in enumerate(zip(indices, source.shape, strict=True)):
             if isinstance(idx, bool) or not (0 <= idx < dim):
                 raise IndexError(f"TensorIndex {idx} out of bounds for axis {axis} (size {dim})")
+        vt = coerce_value_type_input(element_type, context="TensorIndex.element_type")
+        object.__setattr__(self, "source", source)
+        object.__setattr__(self, "indices", indices)
+        object.__setattr__(self, "element_type", vt)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class TensorSlice:
     """Unified tensor slice node (planner classifies zero-copy view vs. materialized copy)."""
 
     source: TensorSpec
     dims: tuple[DimSpec, ...]
     output_shape: tuple[int, ...]
-    element_type: str
+    element_type: ValueType
+
+    def __init__(
+        self,
+        source: TensorSpec,
+        dims: tuple[DimSpec, ...],
+        output_shape: tuple[int, ...],
+        element_type: ValueType | str,
+    ) -> None:
+        vt = coerce_value_type_input(element_type, context="TensorSlice.element_type")
+        object.__setattr__(self, "source", source)
+        object.__setattr__(self, "dims", dims)
+        object.__setattr__(self, "output_shape", output_shape)
+        object.__setattr__(self, "element_type", vt)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class TensorGather:
     """Assemble scalars (column-major) into a dense tensor."""
 
     sources: tuple[Link, ...]
     shape: tuple[int, ...]
-    element_type: str
+    element_type: ValueType
 
-    def __post_init__(self) -> None:
-        _validate_positive_shape(self.shape, context="TensorGather")
-        expected = math.prod(self.shape)
-        if len(self.sources) != expected:
+    def __init__(
+        self,
+        sources: tuple[Link, ...],
+        shape: tuple[int, ...],
+        element_type: ValueType | str,
+    ) -> None:
+        _validate_positive_shape(shape, context="TensorGather")
+        expected = math.prod(shape)
+        if len(sources) != expected:
             raise ValueError(
-                f"TensorGather shape {self.shape} requires {expected} sources, "
-                f"got {len(self.sources)}"
+                f"TensorGather shape {shape} requires {expected} sources, got {len(sources)}"
             )
+        vt = coerce_value_type_input(element_type, context="TensorGather.element_type")
+        object.__setattr__(self, "sources", sources)
+        object.__setattr__(self, "shape", shape)
+        object.__setattr__(self, "element_type", vt)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class TensorReshape:
     """Zero-copy reshape of a tensor preserving element count."""
 
     source: TensorSpec
     shape: tuple[int, ...]
-    element_type: str
+    element_type: ValueType
 
-    def __post_init__(self) -> None:
-        _validate_positive_shape(self.shape, context="TensorReshape")
-        if math.prod(self.shape) != math.prod(self.source.shape):
-            raise ValueError(
-                f"TensorReshape cannot reshape {self.source.shape} to {self.shape}"
-            )
+    def __init__(
+        self,
+        source: TensorSpec,
+        shape: tuple[int, ...],
+        element_type: ValueType | str,
+    ) -> None:
+        _validate_positive_shape(shape, context="TensorReshape")
+        if math.prod(shape) != math.prod(source.shape):
+            raise ValueError(f"TensorReshape cannot reshape {source.shape} to {shape}")
+        vt = coerce_value_type_input(element_type, context="TensorReshape.element_type")
+        object.__setattr__(self, "source", source)
+        object.__setattr__(self, "shape", shape)
+        object.__setattr__(self, "element_type", vt)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class TensorTranspose:
     """Axis permutation view of a 2D tensor."""
 
     source: TensorSpec
     axes: tuple[int, int]
     output_shape: tuple[int, int]
-    element_type: str
+    element_type: ValueType
 
-    def __post_init__(self) -> None:
-        if len(self.source.shape) != 2:
+    def __init__(
+        self,
+        source: TensorSpec,
+        axes: tuple[int, int],
+        output_shape: tuple[int, int],
+        element_type: ValueType | str,
+    ) -> None:
+        if len(source.shape) != 2:
             raise ValueError(
-                f"TensorTranspose requires a 2D source tensor, got shape {self.source.shape}"
+                f"TensorTranspose requires a 2D source tensor, got shape {source.shape}"
             )
-        if self.axes != (1, 0):
-            raise ValueError(f"TensorTranspose axes must be (1, 0), got {self.axes}")
+        if axes != (1, 0):
+            raise ValueError(f"TensorTranspose axes must be (1, 0), got {axes}")
+        vt = coerce_value_type_input(element_type, context="TensorTranspose.element_type")
+        object.__setattr__(self, "source", source)
+        object.__setattr__(self, "axes", axes)
+        object.__setattr__(self, "output_shape", output_shape)
+        object.__setattr__(self, "element_type", vt)
 
 
 type GraphNode = (

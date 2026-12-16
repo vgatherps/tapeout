@@ -2,7 +2,16 @@ cmake_path(GET OUTPUT PARENT_PATH directory)
 file(MAKE_DIRECTORY "${directory}")
 if(DEFINED REGISTRY)
     set(ENV{PYTHONPATH} "${CMAKE_CURRENT_LIST_DIR}/../src")
-    execute_process(COMMAND "${PROGRAM}" -P -m tapeout.codegen "${REGISTRY}" -o "${OUTPUT}.tmp"
+    set(magic_args)
+    if(DEFINED MAGIC)
+        foreach(spec IN LISTS MAGIC)
+            if(NOT spec STREQUAL "")
+                list(APPEND magic_args --magic "${spec}")
+            endif()
+        endforeach()
+    endif()
+    execute_process(COMMAND "${PROGRAM}" -P -m tapeout.codegen "${REGISTRY}" ${magic_args}
+        -o "${OUTPUT}.tmp"
         RESULT_VARIABLE status)
 else()
     execute_process(COMMAND "${PROGRAM}" OUTPUT_FILE "${OUTPUT}.tmp" RESULT_VARIABLE status)

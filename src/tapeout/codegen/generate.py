@@ -9,7 +9,11 @@ from typing import Any
 
 from tapeout.codegen.magic_gen import render_type_methods, resolve_magic_spec
 from tapeout.codegen.magic_spec import MagicSpec, load_magic_spec
-from tapeout.codegen.nodes_gen import generate_nodes_code, render_node_block
+from tapeout.codegen.nodes_gen import (
+    generate_nodes_code,
+    render_family_types_block,
+    render_node_block,
+)
 from tapeout.codegen.params_gen import (
     collect_param_structs,
     generate_params_code,
@@ -20,8 +24,13 @@ from tapeout.codegen.registry import (
     load_registry,
     require_module_path,
     resolve_node_ports,
+    validate_python_bindings,
 )
-from tapeout.codegen.types_gen import generate_types_code, render_type_class
+from tapeout.codegen.types_gen import (
+    generate_types_code,
+    render_type_class,
+    render_type_contracts_block,
+)
 
 
 def generate_bundle(
@@ -30,15 +39,21 @@ def generate_bundle(
     magic: MagicSpec | None = None,
 ) -> str:
     """Generate a single self-contained Python module with types, param structs, and nodes."""
-    registry = source if isinstance(source, RegistrySpec) else load_registry(source)
+    if isinstance(source, RegistrySpec):
+        validate_python_bindings(source)
+        registry = source
+    else:
+        registry = load_registry(source)
     resolved_magic = resolve_magic_spec(registry, magic) if magic is not None else None
 
-    known_types = {t.name for t in registry.types}
+    types_by_name = registry.type_map()
+    known_types = set(types_by_name)
     type_py_names = {t.name: t.python_name for t in registry.types}
     param_structs = collect_param_structs(registry)
     resolved = [(node, resolve_node_ports(node, known_types)) for node in registry.nodes]
 
     has_types = bool(registry.types)
+    has_struct_type_nttp = any(np.is_struct for t in registry.types for np in t.nttp_params)
     has_nodes = bool(resolved)
     needs_data_of = any(bool(ports.scalar_inputs) for _, ports in resolved)
     needs_overload = resolved_magic is not None and resolved_magic.needs_overload
@@ -50,12 +65,22 @@ def generate_bundle(
     ]
 
     stdlib_imports: list[str] = []
-    if has_types or any(node.params for node in registry.nodes):
+    if (
+        has_types
+        or param_structs
+        or any(
+            node.params is not None
+            or any(not np_spec.is_struct for np_spec in ports.explicit_nttp_params)
+            or len(ports.outputs) > 1
+            for node, ports in resolved
+        )
+    ):
         stdlib_imports.append("import builtins as _to_b")
-    if param_structs:
+    if param_structs or has_struct_type_nttp:
         stdlib_imports.append("from typing import Any as _to_Any")
     if has_types:
         stdlib_imports.append("from typing import Generic as _to_Generic")
+        stdlib_imports.append("from typing import cast as _to_cast")
     if needs_overload:
         stdlib_imports.append("from typing import overload as _to_overload")
     if stdlib_imports:
@@ -74,12 +99,13 @@ def generate_bundle(
     local_imports: list[str] = []
     if has_types or has_nodes:
         local_imports.append("import tapeout as _to")
-    if has_nodes:
+    if has_types or has_nodes or param_structs:
         local_imports.append("import tapeout.codegen.runtime as _to_rt")
     if needs_data_of:
         local_imports.append("from tapeout.ir.refs import data_of as _to_data_of")
     if has_types:
         local_imports.append("from tapeout.ir.tags import Tags as _to_Tags")
+        local_imports.append("from tapeout.registry.structural import ValueType as _to_ValueType")
     if local_imports:
         header.append("")
         header.extend(local_imports)
@@ -100,12 +126,18 @@ def generate_bundle(
         body_blocks.append(render_type_class(spec, type_py_names, methods_code=methods_code))
         all_exports.append(spec.python_name)
 
+    if has_types:
+        body_blocks.append(render_type_contracts_block(registry))
+
     for pspec in param_structs:
         body_blocks.append(render_param_struct(pspec))
         all_exports.append(pspec.python_struct_name)
 
+    if has_nodes:
+        body_blocks.append(render_family_types_block(registry))
+
     for node, ports in resolved:
-        code, exports = render_node_block(node, ports, type_py_names)
+        code, exports = render_node_block(node, ports, type_py_names, types_by_name)
         body_blocks.append(code)
         all_exports.extend(exports)
 
@@ -117,6 +149,7 @@ def generate_bundle(
 
 def generate_split_init_code(registry: RegistrySpec) -> str:
     """Generate ``__init__.py`` re-exporting symbols from split types/params/nodes modules."""
+    validate_python_bindings(registry)
     known_types = {t.name for t in registry.types}
     type_names = sorted(t.python_name for t in registry.types)
     param_names = sorted(s.python_struct_name for s in collect_param_structs(registry))

@@ -211,7 +211,7 @@ def test_wire_round_trip_all_ir_node_kinds() -> None:
                     ),
                 ),
             ),
-            nttp_args=(("Mode", "Infinity"), ("Width", 4)),
+            nttp_args=(("Width", 4), ("Scale", -0.0)),
             params=float("inf"),
         )
     )
@@ -230,8 +230,10 @@ def test_wire_round_trip_all_ir_node_kinds() -> None:
     assert live_call.params == float("inf")
     # Quoted wire token "Infinity" preserved distinctly on wire until schema validation
     assert wire_call.params == "Infinity"
-    # Legitimate string "Infinity" in nttp_args round-trips cleanly
-    assert wire_call.nttp_args == (("Mode", "Infinity"), ("Width", 4))
+    # Structural NTTP args round-trip as exact UnboundScalar values (including -0.0).
+    from tapeout.registry.structural import UnboundScalar
+
+    assert wire_call.nttp_args == (("Scale", UnboundScalar(-0.0)), ("Width", UnboundScalar(4)))
 
 
 def test_omitted_params_vs_explicit_null_and_strict_wire_errors() -> None:
