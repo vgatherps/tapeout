@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import (
+    BaseModel,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
+    field_serializer,
+    model_serializer,
+)
 
 from tapeout.compile import export_params, export_params_json
 from tapeout.emit import BoardSpec, Entry, Instance, Method, Ref, emit_board
 from tapeout.emit.bindings import check_board
-from tapeout.ir.graph import Graph
-from tapeout.ir.nodes import NodeCall
+from tapeout.ir import DecodedParamStruct, Graph, NodeCall, encode_wire_value
 from tapeout.ir.refs import EventRef, ExternalRef, OutputRef
 from tapeout.prep import (
-    DecodedParamStruct,
     load_graph_json,
     load_registry,
     prepare_graph,
@@ -29,6 +38,70 @@ from tapeout.sort.types import (
 )
 from tests.emit import REGISTRY_PATH, compile_cpp
 from tests.prep.builders import import_generated_basic_module
+
+
+def test_live_decoded_constant_params_survive_graph_json_round_trip() -> None:
+    g = Graph()
+    node_id = g.add_node(
+        NodeCall(definition="Constant", params=DecodedParamStruct((("value", 5.0),)))
+    )
+    g.add_output_ref("out", OutputRef(node_id, "output"), type_name="F64")
+
+    graph_json = g.to_json()
+    assert json.loads(graph_json)["nodes"][node_id]["params"] == {"value": 5.0}
+    live_json = export_params_json(g)
+    assert json.loads(live_json) == [{"node_id": node_id, "value": {"value": 5.0}}]
+    assert export_params_json(load_graph_json(graph_json)) == live_json
+
+
+@dataclass(frozen=True)
+class _DataclassParams:
+    bounds: DecodedParamStruct
+
+
+class _ModelParams(BaseModel, frozen=True):
+    bounds: DecodedParamStruct
+
+
+class _OpaqueParams(BaseModel, frozen=True):
+    bounds: object
+
+
+@pytest.mark.parametrize("params_type", [_DataclassParams, _ModelParams, _OpaqueParams])
+def test_nested_decoded_params_survive_graph_json_round_trip(
+    params_type: type[_DataclassParams | _ModelParams | _OpaqueParams],
+) -> None:
+    limit = DecodedParamStruct((("max", float("inf")), ("min", None)))
+    params = params_type(bounds=DecodedParamStruct((("limits", (limit,)),)))
+    expected = {"bounds": {"limits": [{"max": "Infinity", "min": None}]}}
+    assert encode_wire_value(params) == expected
+
+    g = Graph()
+    node_id = g.add_node(NodeCall(definition="Nested", params=params))
+    graph_json = g.to_json()
+    assert json.loads(graph_json)["nodes"][node_id]["params"] == expected
+    live_json = export_params_json(g)
+    assert json.loads(live_json) == [{"node_id": node_id, "value": expected}]
+    assert export_params_json(load_graph_json(graph_json)) == live_json
+
+
+def test_wire_encoding_respects_pydantic_serializers_and_normal_dumps() -> None:
+    class Params(_ModelParams, frozen=True):
+        scale: int
+
+        @field_serializer("scale")
+        def serialize_scale(self, value: int, info: SerializationInfo) -> str:
+            return f"{value}x" if info.context is None else "custom"
+
+        @model_serializer(mode="wrap")
+        def serialize_params(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+            return {"settings": handler(self)}
+
+    params = Params(bounds=DecodedParamStruct((("min", 1),)), scale=2)
+    assert encode_wire_value(params) == {"settings": {"bounds": {"min": 1}, "scale": "2x"}}
+    assert params.model_dump() == {
+        "settings": {"bounds": {"fields": (("min", 1),)}, "scale": "2x"}
+    }
 
 
 def test_export_params_json_matches_live_wire_and_post_dce_snapshots(tmp_path: Path) -> None:

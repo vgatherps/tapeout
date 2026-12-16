@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -12,6 +13,7 @@ from pydantic import BaseModel
 
 from tapeout.ir.graph import Graph
 from tapeout.ir.nodes import (
+    DecodedParamStruct,
     DimIndex,
     DimRange,
     DimSpec,
@@ -26,16 +28,27 @@ from tapeout.ir.nodes import (
     TensorSlice,
     TensorSpec,
     TensorTranspose,
+    _wire_dump,
 )
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link
 
 
-def _encode_wire_value(value: Any) -> Any:
+def encode_wire_value(value: Any) -> Any:
     """Convert params/models/floats/NumPy values into strict JSON-safe values (no raw NaN/Inf)."""
+    if isinstance(value, DecodedParamStruct):
+        return {k: encode_wire_value(v) for k, v in value.fields}
     if isinstance(value, BaseModel):
-        return _encode_wire_value(value.model_dump(mode="python"))
+        token = _wire_dump.set(True)
+        try:
+            dumped = value.model_dump(mode="python")
+        finally:
+            _wire_dump.reset(token)
+        return encode_wire_value(dumped)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return _encode_wire_value(dataclasses.asdict(value))
+        return {
+            field.name: encode_wire_value(getattr(value, field.name))
+            for field in dataclasses.fields(value)
+        }
     if isinstance(value, (bool, np.bool_)):
         return bool(value)
     if isinstance(value, (int, np.integer)):
@@ -51,24 +64,24 @@ def _encode_wire_value(value: Any) -> Any:
         arr = np.asfortranarray(value)
         return {
             "shape": [int(d) for d in arr.shape],
-            "data": [_encode_wire_value(x) for x in arr.ravel(order="F")],
+            "data": [encode_wire_value(x) for x in arr.ravel(order="F")],
         }
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         out: dict[str, Any] = {}
         for k, v in value.items():
             if not isinstance(k, str):
                 raise TypeError(f"JSON object keys must be str, got {type(k).__name__}: {k!r}")
-            out[k] = _encode_wire_value(v)
+            out[k] = encode_wire_value(v)
         return out
     if isinstance(value, (list, tuple)):
-        return [_encode_wire_value(v) for v in value]
+        return [encode_wire_value(v) for v in value]
     return value
 
 
 def encode_wire_json(value: Any) -> str:
     """Encode a parameter structure into a canonical, strict RFC-8259 JSON string."""
     return json.dumps(
-        _encode_wire_value(value),
+        encode_wire_value(value),
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
@@ -129,9 +142,9 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             },
         }
         if node.nttp_args:
-            payload["nttp_args"] = {k: _encode_wire_value(v) for k, v in node.nttp_args}
+            payload["nttp_args"] = {k: encode_wire_value(v) for k, v in node.nttp_args}
         if node.params is not None:
-            payload["params"] = _encode_wire_value(node.params)
+            payload["params"] = encode_wire_value(node.params)
         if node.map_variant is not None:
             payload["map_variant"] = node.map_variant
         payload.update(meta)

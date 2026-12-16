@@ -12,6 +12,7 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from tapeout.ir.graph import Graph
+from tapeout.ir.nodes import DecodedParamStruct as DecodedParamStruct
 from tapeout.ir.nodes import (
     DimIndex,
     DimRange,
@@ -41,29 +42,6 @@ type _NonEmptyStr = Annotated[str, Field(min_length=1)]
 
 
 # ===== Public Immutable Snapshot Types =====
-
-
-@dataclass(frozen=True, slots=True)
-class DecodedParamStruct:
-    """Immutable, hashable wire-decoded parameter struct (sorted key-value pairs)."""
-
-    fields: tuple[tuple[str, Hashable], ...]
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "fields", tuple(sorted(self.fields)))
-
-    def as_dict(self) -> dict[str, Hashable]:
-        """Return a fresh dict copy of the decoded field values."""
-        return dict(self.fields)
-
-    def __getitem__(self, key: str) -> Hashable:
-        for k, v in self.fields:
-            if k == key:
-                return v
-        raise KeyError(key)
-
-    def __contains__(self, key: object) -> bool:
-        return any(k == key for k, _ in self.fields)
 
 
 @dataclass(frozen=True, slots=True)
