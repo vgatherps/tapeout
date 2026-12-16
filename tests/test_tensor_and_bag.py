@@ -9,7 +9,7 @@ import pytest
 
 from tapeout import Event, External, Graph, Tensor, Tensor1D, Tensor2D, Value
 from tapeout.ir.nodes import TensorGather, TensorTranspose
-from tapeout.ir.refs import OutputRef
+from tapeout.ir.refs import OutputRef, data_of
 from tests._sample_types import Price, Tick
 
 
@@ -96,7 +96,7 @@ def test_realized_tensor_views_reshape_unsqueeze_squeeze_and_stacking() -> None:
     assert isinstance(mt.ref, OutputRef)
     assert isinstance(g.nodes[mt.ref.node_id], TensorTranspose)
     mtt = mt.T
-    assert mtt.ref == m.ref
+    assert mtt.ref == data_of(m.ref)
     assert g.node_count == before + 1
 
     # Reshape accepts both variadic and tuple forms (and rejects bool/float dims)

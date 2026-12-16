@@ -35,6 +35,7 @@ from tapeout.prep import (
     load_registry,
     snapshot_from_graph,
 )
+from tapeout.registry import StructuralScalar
 from tests.prep.builders import BASIC_REGISTRY_PATH, import_generated_basic_module
 
 
@@ -211,7 +212,10 @@ def test_wire_round_trip_all_ir_node_kinds() -> None:
                     ),
                 ),
             ),
-            nttp_args=(("Mode", "Infinity"), ("Width", 4)),
+            nttp_args=(
+                ("Width", StructuralScalar("u64", 4)),
+                ("Scale", StructuralScalar("f64", -0.0)),
+            ),
             params=float("inf"),
         )
     )
@@ -230,8 +234,11 @@ def test_wire_round_trip_all_ir_node_kinds() -> None:
     assert live_call.params == float("inf")
     # Quoted wire token "Infinity" preserved distinctly on wire until schema validation
     assert wire_call.params == "Infinity"
-    # Legitimate string "Infinity" in nttp_args round-trips cleanly
-    assert wire_call.nttp_args == (("Mode", "Infinity"), ("Width", 4))
+    # Structural NTTP args round-trip as exact StructuralScalar values (including -0.0).
+    assert wire_call.nttp_args == (
+        ("Scale", StructuralScalar("f64", -0.0)),
+        ("Width", StructuralScalar("u64", 4)),
+    )
 
 
 def test_omitted_params_vs_explicit_null_and_strict_wire_errors() -> None:
@@ -283,12 +290,12 @@ def test_omitted_params_vs_explicit_null_and_strict_wire_errors() -> None:
 
 
 def test_non_finite_nttp_args_rejected_on_live_and_wire() -> None:
-    g = Graph()
-    g.add_node(NodeCall(definition="Add", nttp_args=(("Limit", float("inf")),)))
-    with pytest.raises(GraphLoadError, match="non-finite float"):
-        snapshot_from_graph(g)
+    with pytest.raises(ValueError, match="must be a finite float"):
+        StructuralScalar("f64", float("inf"))
+    with pytest.raises(TypeError, match="must be a StructuralValue"):
+        NodeCall(definition="Add", nttp_args=(("Limit", float("inf")),))  # type: ignore[arg-type]
 
-    with pytest.raises(GraphLoadError, match="non-finite float"):
+    with pytest.raises(GraphLoadError, match="must be a finite float"):
         load_graph_dict(
             {
                 "schema_version": 2,
@@ -297,7 +304,7 @@ def test_non_finite_nttp_args_rejected_on_live_and_wire() -> None:
                     {
                         "kind": "NodeCall",
                         "definition": "Add",
-                        "nttp_args": {"Limit": float("nan")},
+                        "nttp_args": {"Limit": {"kind": "f64", "value": float("nan")}},
                     }
                 ],
                 "outputs": [],
@@ -346,8 +353,8 @@ def test_snapshot_rejects_duplicate_externals_and_bad_registry_propagates_regist
             {
                 "schema_version": 2,
                 "externals": [
-                    {"name": "x", "kind": "scalar", "type": "F64"},
-                    {"name": "x", "kind": "scalar", "type": "F64"},
+                    {"name": "x", "kind": "scalar", "type": {"family": "F64", "args": {}}},
+                    {"name": "x", "kind": "scalar", "type": {"family": "F64", "args": {}}},
                 ],
                 "nodes": [],
                 "outputs": [],
