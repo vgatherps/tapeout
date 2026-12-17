@@ -1,0 +1,165 @@
+#pragma once
+
+#include <tapeout/board_abi.hpp>
+#include <tapeout/value.hpp>
+
+#include <concepts>
+#include <cstddef>
+#include <filesystem>
+#include <memory>
+#include <span>
+#include <string_view>
+#include <type_traits>
+#include <typeinfo>
+
+namespace tapeout {
+
+// Handles and spans borrow the instance. Use the same provider types and ABI as the board;
+// matching RTTI names cannot check the layout of a C++ value.
+class Board {
+public:
+    static Board load(const std::filesystem::path& path, std::string_view params = "[]");
+    static Board load(const char* path, std::string_view params = "[]") {
+        return load(std::filesystem::path(path ? path : ""), params);
+    }
+    static Board load(std::nullptr_t, std::string_view = "[]") = delete;
+
+    // Only a caller of linked() needs the generated catalog symbols.
+    static Board linked(std::string_view name, std::string_view params = "[]") {
+        return from_catalog(tapeout_boards, name, params);
+    }
+
+    std::string_view name() const noexcept { return api().name; }
+    std::span<const abi::Port> inputs() const noexcept { return api().inputs; }
+    std::span<const abi::Port> outputs() const noexcept { return api().outputs; }
+    std::span<const abi::Group> groups() const noexcept { return api().groups; }
+
+    template <ValueType T>
+    class Input {
+    public:
+        void set(const T& value) const noexcept(std::is_nothrow_copy_assignable_v<T>)
+            requires std::is_copy_assignable_v<T>
+        {
+            *static_cast<T*>(input_.data) = value;
+            input_.mark();
+        }
+        void mark() const noexcept requires std::same_as<T, Unit> { input_.mark(); }
+
+    private:
+        friend class Board;
+        explicit Input(abi::Input input) : input_(input) {}
+        abi::Input input_;
+    };
+
+    template <ValueType T>
+    class Output {
+    public:
+        const T* valid_ref() const noexcept { return Value<T>::is_valid(*value_) ? value_ : nullptr; }
+        const T& operator*() const noexcept requires Value<T>::always_loadable { return *value_; }
+
+    private:
+        friend class Board;
+        explicit Output(const void* data) : value_(static_cast<const T*>(data)) {}
+        const T* value_;
+    };
+
+    template <ValueType T>
+    class InputBuffer {
+    public:
+        std::span<T> values() const noexcept { return {static_cast<T*>(input_.data), count_}; }
+        void mark() const noexcept { input_.mark(); }
+
+    private:
+        friend class Board;
+        InputBuffer(abi::Input input, std::size_t count) : input_(input), count_(count) {}
+        abi::Input input_;
+        std::size_t count_;
+    };
+
+    template <ValueType T>
+    class OutputBuffer {
+    public:
+        std::span<const T> values() const noexcept { return values_; }
+
+    private:
+        friend class Board;
+        OutputBuffer(const void* data, std::size_t count) : values_(static_cast<const T*>(data), count) {}
+        std::span<const T> values_;
+    };
+
+    template <class View>
+    class EventView : public View {
+    public:
+        bool fired() const noexcept { return *fired_; }
+
+    private:
+        friend class Board;
+        EventView(View value, const bool* fired) : View(value), fired_(fired) {}
+        const bool* fired_;
+    };
+
+    template <ValueType T>
+    Input<T> input(std::string_view name) {
+        auto i = port_index(inputs(), name, typeid(T).name(), false);
+        return Input<T>(api().input(board_.get(), i));
+    }
+    template <ValueType T>
+    Output<T> output(std::string_view name) const {
+        auto i = port_index(outputs(), name, typeid(T).name(), false);
+        return Output<T>(bind_output(i, false).data);
+    }
+    template <ValueType T>
+    EventView<Output<T>> event(std::string_view name) const {
+        auto i = port_index(outputs(), name, typeid(T).name(), false);
+        auto view = bind_output(i, true);
+        return {Output<T>(view.data), view.fired};
+    }
+    template <ValueType T>
+    InputBuffer<T> input_buffer(std::string_view name) {
+        auto i = port_index(inputs(), name, typeid(T).name(), true);
+        return {api().input(board_.get(), i), inputs()[i].count};
+    }
+    template <ValueType T>
+    OutputBuffer<T> output_buffer(std::string_view name) const {
+        auto i = port_index(outputs(), name, typeid(T).name(), true);
+        return {bind_output(i, false).data, outputs()[i].count};
+    }
+    template <ValueType T>
+    EventView<OutputBuffer<T>> event_buffer(std::string_view name) const {
+        auto i = port_index(outputs(), name, typeid(T).name(), true);
+        auto view = bind_output(i, true);
+        return {OutputBuffer<T>(view.data, outputs()[i].count), view.fired};
+    }
+
+    class Group {
+    public:
+        void operator()() const { run_(board_); }
+
+    private:
+        friend class Board;
+        Group(void* board, const abi::Group& group) : board_(board), run_(group.run) {}
+        void* board_;
+        decltype(abi::Group::run) run_;
+    };
+
+    Group group(std::string_view name);
+    void cleanup() noexcept { api().cleanup(board_.get()); }
+
+private:
+    using Descriptor = std::shared_ptr<const abi::Descriptor>;
+    struct Destroy {
+        Descriptor api;
+        void operator()(void* board) const noexcept { api->destroy(board); }
+    };
+    std::unique_ptr<void, Destroy> board_;
+
+    const abi::Descriptor& api() const noexcept { return *board_.get_deleter().api; }
+    abi::View bind_output(std::size_t index, bool event) const;
+    Board(Descriptor descriptor, std::string_view params);
+    static Board from_catalog(std::span<const abi::Descriptor* const> catalog,
+                              std::string_view name, std::string_view params);
+    static std::size_t port_index(std::span<const abi::Port> ports, std::string_view name,
+                                  std::string_view type, bool buffer);
+};
+
+}  // namespace tapeout

@@ -8,4 +8,5 @@ Tapeout generates C++20 for signal-processing graphs. Node libraries describe th
 - [Python graph IR](src/tapeout/ir) and [execution plans](src/tapeout/sort/types.py)
 - [End-to-end compilation](src/tapeout/compile/README.md) and [C++20 board emission](src/tapeout/emit/README.md)
 - [Export runtime parameters](src/tapeout/prep/README.md#runtime-parameter-identity)
+- [Run a shared or statically linked board from C++](cpp/README.md)
 - [Build and test](CONTRIBUTING.md)

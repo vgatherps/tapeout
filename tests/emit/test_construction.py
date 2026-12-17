@@ -61,7 +61,7 @@ struct Tick {
 #include <host.hpp>
 #include <tick.hpp>
 int main() {
-    assert(tapeout_board_count == 2);
+    assert(tapeout_boards.size() == 2);
     assert(lookup("single").board_bytes == lookup("many").board_bytes);
     Host many(lookup("many"));
     assert(Tick::count == 100);
@@ -107,13 +107,16 @@ template<> struct tapeout::ValueSpec<Price> {
     compile_cpp(tmp_path, r"""
 #include <host.hpp>
 #include <board_layout.hpp>
+#include <cstdint>
+#include <typeinfo>
 int main() {
     Host host(lookup("board"));
     auto input = host.input("prices\n#error not a directive");
     auto prices = static_cast<const Price*>(host.output("prices").data);
     assert(host.api.inputs[0].count == 10000 && host.api.outputs[0].count == 10000);
-    assert(named(host.api.outputs[0].type, "Price"));
-    assert(reinterpret_cast<uintptr_t>(prices) % alignof(Price) == 0);
+    assert(host.api.outputs[0].type == "Price");
+    assert(host.api.outputs[0].cpp_type == typeid(Price).name());
+    assert(reinterpret_cast<std::uintptr_t>(prices) % alignof(Price) == 0);
     assert(input.data == prices);
     for (int i = 0; i < 10000; ++i) assert(prices[i].value == -1);
     static_cast<Price*>(input.data)[9999].value = 42;

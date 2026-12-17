@@ -21,7 +21,7 @@ from tapeout.emit.bindings import check_board
 from tapeout.ir.nodes import DecodedParamStruct, NodeCall, TensorGather, TensorIndex, TensorSpec
 from tapeout.ir.refs import ExternalRef, OutputRef
 from tapeout.prep import load_graph_json
-from tapeout.registry import load_registry_schema
+from tapeout.registry import RegistrySpec, load_registry_schema
 from tapeout.sort.types import ExecutionPlan
 from tests.emit import compile_cpp, dump_registry
 
@@ -577,7 +577,7 @@ def test_end_to_end_templated_nttp_nodes_compile_and_run(
                 for (int step = 0; step < 6; ++step) {{
                     auto inp = h.input("x");
                     *static_cast<double*>(inp.data) = inputs[step];
-                    tapeout_mark(inp);
+                    inp.mark();
                     h.run();
                     assert(value(h.output("w3")) == exp_w3[step]);
                     assert(value(h.output("w5")) == exp_w5[step]);
@@ -597,7 +597,7 @@ def test_end_to_end_templated_nttp_nodes_compile_and_run(
                 Host h(d, {json.dumps(params_override)});
                 auto inp = h.input("x");
                 *static_cast<double*>(inp.data) = 4.0;
-                tapeout_mark(inp);
+                inp.mark();
                 h.run();
                 assert(value(h.output("sb")) == 4.0 * 3.0 - 2.0);
             }}
@@ -626,8 +626,8 @@ def test_shared_board_hides_inline_constexpr_symbols(
             assert(argc == 2);
             void* lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
             assert(lib);
-            const auto* d = static_cast<const tapeout_descriptor*>(
-                dlsym(lib, "tapeout_board_v1"));
+            const auto* d = static_cast<const tapeout::abi::Descriptor*>(
+                dlsym(lib, "tapeout_board_v2"));
             assert(d);
             {
                 Host h(*d);
@@ -643,7 +643,7 @@ def test_shared_board_hides_inline_constexpr_symbols(
     flags = ["-gUj"] if darwin else ["-D", "--defined-only", "-j"]
     library = tmp_path / "const_shared" / "board.so"
     symbols = subprocess.check_output(["nm", *flags, library], text=True)
-    assert symbols.split() == ["_tapeout_board_v1" if darwin else "tapeout_board_v1"]
+    assert symbols.split() == ["_tapeout_board_v2" if darwin else "tapeout_board_v2"]
 
 
 def test_check_board_validates_nttp_args_and_immutable_in_place(
@@ -814,14 +814,14 @@ def test_templated_family_rolling_vector_end_to_end(
 
             auto ext = h.input("ext_v3");
             *static_cast<struct_test::Vec<3>*>(ext.data) = struct_test::Vec<3>{{1.0, 2.0, 3.0}};
-            tapeout_mark(ext);
+            ext.mark();
 
             // Step 1: x = 1.0 -> v3 = [1, 2, 3], roll3 = [1, 2, 3], dot3 = 1+4+9 = 14
             //                    v5 = [1, 2, 3, 4, 5], roll5 = [1, 2, 3, 4, 5], dot5 = 55
             {
                 auto inp = h.input("x");
                 *static_cast<double*>(inp.data) = 1.0;
-                tapeout_mark(inp);
+                inp.mark();
                 h.run();
                 const auto& r3 = *static_cast<const struct_test::Vec<3>*>(h.output("roll3").data);
                 assert(r3.data[0] == 1.0 && r3.data[1] == 2.0 && r3.data[2] == 3.0);
@@ -833,7 +833,7 @@ def test_templated_family_rolling_vector_end_to_end(
             {
                 auto inp = h.input("x");
                 *static_cast<double*>(inp.data) = 2.0;
-                tapeout_mark(inp);
+                inp.mark();
                 h.run();
                 const auto& r3 = *static_cast<const struct_test::Vec<3>*>(h.output("roll3").data);
                 assert(r3.data[0] == 3.0 && r3.data[1] == 6.0 && r3.data[2] == 9.0);
@@ -846,7 +846,7 @@ def test_templated_family_rolling_vector_end_to_end(
             {
                 auto inp = h.input("x");
                 *static_cast<double*>(inp.data) = 4.0;
-                tapeout_mark(inp);
+                inp.mark();
                 h.run();
                 const auto& r3 = *static_cast<const struct_test::Vec<3>*>(h.output("roll3").data);
                 assert(r3.data[0] == 6.0 && r3.data[1] == 12.0 && r3.data[2] == 18.0);
@@ -1391,16 +1391,10 @@ TAPEOUT_TEMPLATE(mat_test::MatSum, "mat.hpp",
 """
 
 
-def test_swapped_value_template_params_fail_compilation_for_external_buffer_and_port(
-    tmp_path: Path,
-) -> None:
-    """Boundary 2: Matrix<Rows, Cols> -> <Cols, Rows> header swap fails for externals,
-    buffers, and node ports, with original header passing as positive control."""
-    orig_dir = tmp_path / "orig"
-    orig_dir.mkdir()
-    (orig_dir / "mat.hpp").write_text(_matrix_header(swapped=False), encoding="utf-8")
+def _matrix_registry(directory: Path, *, swapped: bool) -> RegistrySpec:
+    (directory / "mat.hpp").write_text(_matrix_header(swapped=swapped), encoding="utf-8")
     reg_path = dump_registry(
-        orig_dir,
+        directory,
         """\
 #include "mat.hpp"
 #include <tapeout/registry.hpp>
@@ -1409,8 +1403,82 @@ static const tapeout::RegisterFamily<mat_test::MatSum> r_sum{};
 int main() { return tapeout::dump_registry(std::cout, std::cerr); }
 """,
     )
-    registry = load_registry_schema(reg_path)
-    mod = _import_generated(tmp_path, "mat_orig_mod", generate_bundle(registry))
+    return load_registry_schema(reg_path)
+
+
+@pytest.fixture(scope="module")
+def matrix_fixture(tmp_path_factory: pytest.TempPathFactory) -> tuple[RegistrySpec, Any]:
+    root = tmp_path_factory.mktemp("matrix")
+    registry = _matrix_registry(root, swapped=False)
+    return registry, _import_generated(root, "mat_orig_mod", generate_bundle(registry))
+
+
+def test_shared_board_binds_concrete_value_types(
+    tmp_path: Path, matrix_fixture: tuple[RegistrySpec, Any]
+) -> None:
+    registry, mod = matrix_fixture
+    (tmp_path / "mat.hpp").write_text(_matrix_header(swapped=False), encoding="utf-8")
+    with Graph() as g:
+        g.add_output("one", mod.Matrix.external("m", rows=3, cols=5))
+        g.add_output("many", mod.Matrix.external_tensor("batch", (2,), rows=3, cols=5))
+
+    compile_cpp(
+        tmp_path,
+        """
+        #include <tapeout/board.hpp>
+        #include "mat.hpp"
+        #include <cassert>
+        #include <stdexcept>
+
+        int main(int argc, char** argv) {
+            using M = mat_test::Matrix<3, 5>;
+            using Transposed = mat_test::Matrix<5, 3>;
+            assert(argc == 2);
+            auto board = tapeout::Board::load(argv[1]);
+            for (const auto& port : board.inputs()) {
+                assert(port.type == "Matrix<3,5>");
+                assert(port.count == (port.name == "batch" ? 2 : 0));
+                assert(!port.is_event);
+            }
+            for (const auto& port : board.outputs()) {
+                assert(port.type == "Matrix<3,5>");
+                assert(port.count == (port.name == "many" ? 2 : 0));
+                assert(port.is_event);
+            }
+            auto one = board.event<M>("one");
+            auto many = board.event_buffer<M>("many");
+            board.input<M>("m").set(M{{7}});
+            assert(one.fired() && (*one).data[0] == 7 && !many.fired());
+            auto batch = board.input_buffer<M>("batch");
+            batch.values()[1] = M{{9}};
+            batch.mark();
+            assert(many.fired() && many.values()[1].data[0] == 9);
+
+            try {
+                board.input<Transposed>("m");
+                assert(false);
+            } catch (const std::invalid_argument&) {}
+            try {
+                board.input_buffer<Transposed>("batch");
+                assert(false);
+            } catch (const std::invalid_argument&) {}
+        }
+        """,
+        shared=True,
+        link_host=True,
+        matrix=compile_board(g, registry, shared=True),
+    )
+
+
+def test_swapped_value_template_params_fail_compilation_for_external_buffer_and_port(
+    tmp_path: Path, matrix_fixture: tuple[RegistrySpec, Any]
+) -> None:
+    """Boundary 2: Matrix<Rows, Cols> -> <Cols, Rows> header swap fails for externals,
+    buffers, and node ports, with original header passing as positive control."""
+    registry, mod = matrix_fixture
+    orig_dir = tmp_path / "orig"
+    orig_dir.mkdir()
+    (orig_dir / "mat.hpp").write_text(_matrix_header(swapped=False), encoding="utf-8")
 
     # Case A: external + buffer element + node port using Matrix<3, 5>.
     with Graph() as g_full:
@@ -1451,28 +1519,13 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
 
 
 def test_stale_bindings_against_matching_reordered_registry_and_headers_caught_in_prep(
-    tmp_path: Path,
+    tmp_path: Path, matrix_fixture: tuple[RegistrySpec, Any]
 ) -> None:
     """Boundary 1 end-to-end: old Matrix<Rows, Cols> bindings vs NEW matching registry+headers
     for Matrix<Cols, Rows> fail in compile_board/prepare_graph before any C++ is emitted."""
     from tapeout.prep import GraphValidationError
 
-    old_dir = tmp_path / "old"
-    old_dir.mkdir()
-    (old_dir / "mat.hpp").write_text(_matrix_header(swapped=False), encoding="utf-8")
-    old_reg = load_registry_schema(
-        dump_registry(
-            old_dir,
-            """\
-#include "mat.hpp"
-#include <tapeout/registry.hpp>
-#include <iostream>
-static const tapeout::RegisterFamily<mat_test::MatSum> r_sum{};
-int main() { return tapeout::dump_registry(std::cout, std::cerr); }
-""",
-        )
-    )
-    old_mod = _import_generated(tmp_path, "old_mat_bindings", generate_bundle(old_reg))
+    _, old_mod = matrix_fixture
 
     with Graph() as g:
         m = old_mod.Matrix.external("m", rows=3, cols=5)
@@ -1482,21 +1535,7 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
     wire_snap = load_graph_json(g.to_json())
 
     # New C++ header AND freshly dumped new registry both have Matrix<Cols, Rows>.
-    new_dir = tmp_path / "new"
-    new_dir.mkdir()
-    (new_dir / "mat.hpp").write_text(_matrix_header(swapped=True), encoding="utf-8")
-    new_reg = load_registry_schema(
-        dump_registry(
-            new_dir,
-            """\
-#include "mat.hpp"
-#include <tapeout/registry.hpp>
-#include <iostream>
-static const tapeout::RegisterFamily<mat_test::MatSum> r_sum{};
-int main() { return tapeout::dump_registry(std::cout, std::cerr); }
-""",
-        )
-    )
+    new_reg = _matrix_registry(tmp_path, swapped=True)
 
     for target in (g, wire_snap):
         with pytest.raises(GraphValidationError) as exc_info:

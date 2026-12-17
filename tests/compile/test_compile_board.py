@@ -134,14 +134,14 @@ def test_end_to_end_generated_dsl_to_compiled_board_live_and_wire(tmp_path: Path
                 assert(!*host.output("alert_val").fired);
 
                 // Tick only: counter = 9.0, px still NaN -> no alert.
-                tapeout_mark(host.input("tick"));
+                host.input("tick").mark();
                 host.run("ticks_only");
                 assert(value(host.output("count")) == 9.0);
                 assert(!*host.output("alert_val").fired);
 
                 // Set px = 2.0 and fire px_only: total = 9 + 2 = 11 > 10 -> alert fires & logs 11!
                 *static_cast<double*>(host.input("px").data) = 2.0;
-                tapeout_mark(host.input("px"));
+                host.input("px").mark();
                 host.run("px_only");
                 assert(value(host.output("total")) == 11.0);
                 assert(*host.output("alert_val").fired);
@@ -150,7 +150,7 @@ def test_end_to_end_generated_dsl_to_compiled_board_live_and_wire(tmp_path: Path
                 // Reset counter to 1.0 via "all": total = 1 + 2 = 3 <= 10 -> alert does not fire,
                 // logged retains 11.0.
                 *static_cast<double*>(host.input("reset").data) = 1.0;
-                tapeout_mark(host.input("reset"));
+                host.input("reset").mark();
                 host.run("all");
                 assert(value(host.output("count")) == 1.0);
                 assert(value(host.output("total")) == 3.0);
@@ -226,9 +226,9 @@ def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) 
             auto* books = static_cast<tapeout_test::BBO*>(host.input("books").data);
             books[1].bid.price = 100.25;
             books[1].bid.size = 5.0;
-            tapeout_mark(host.input("books"));
+            host.input("books").mark();
             *static_cast<double*>(host.input("bias").data) = 0.75;
-            tapeout_mark(host.input("bias"));
+            host.input("bias").mark();
             host.run("all");
 
             assert(vec[0] == 101.0);
@@ -239,7 +239,7 @@ def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) 
             assert(vec[4] == 101.0);
 
             *static_cast<double*>(host.input("bias").data) = 1.75;
-            tapeout_mark(host.input("bias"));
+            host.input("bias").mark();
             host.run("all");
             assert(vec[0] == 102.0);
             assert(vec[4] == 102.0);
@@ -306,12 +306,13 @@ def test_end_to_end_out_of_order_wire_snapshot_and_shared_dso(tmp_path: Path) ->
             assert(argc == 2);
             void* handle = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
             assert(handle != nullptr);
-            auto* desc = static_cast<const tapeout_descriptor*>(dlsym(handle, "tapeout_board_v1"));
+            auto* desc = static_cast<const tapeout::abi::Descriptor*>(
+                dlsym(handle, "tapeout_board_v2"));
             assert(desc != nullptr);
             {{
                 Host host(*desc, {json.dumps(params_json)});
                 *static_cast<double*>(host.input("x").data) = 4.5;
-                tapeout_mark(host.input("x"));
+                host.input("x").mark();
                 host.run("all");
                 assert(value(host.output("y")) == 10.0);
                 assert(value(host.output("nested")) == 4.5);
@@ -319,11 +320,11 @@ def test_end_to_end_out_of_order_wire_snapshot_and_shared_dso(tmp_path: Path) ->
                 assert(!*host.output("clocked").fired);
 
                 *static_cast<double*>(host.input("other").data) = 7.0;
-                tapeout_mark(host.input("other"));
+                host.input("other").mark();
                 host.run("other_only");
                 assert(!*host.output("positive").fired);
 
-                tapeout_mark(host.input("clk"));
+                host.input("clk").mark();
                 host.run("all");
                 assert(*host.output("clocked").fired);
             }}

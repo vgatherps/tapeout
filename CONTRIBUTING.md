@@ -3,7 +3,7 @@
 ## Build and test
 
 Needs CMake 3.24 or newer, Ninja, a C++20 Clang (Apple clang 17 and LLVM 21 are the tested ones),
-nlohmann_json and doctest. With Homebrew: `brew install nlohmann-json doctest`.
+Boost 1.88+ headers for the host, nlohmann_json and doctest. With Homebrew: `brew install boost nlohmann-json doctest`.
 
 ```
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
@@ -17,7 +17,7 @@ CMake fetches [reflect-cpp](https://github.com/munich-data-engineering/reflect-c
 registration. For offline builds set `-DFETCHCONTENT_SOURCE_DIR_REFLECTCPP=/path/to/reflect-cpp`.
 
 After configuring CMake, `pytest tests/emit` compiles generated boards with `CXX` (default `clang++`)
-and `CXXFLAGS`. Add include paths to `CXXFLAGS` for `nlohmann/json.hpp` if needed; set
+and `CXXFLAGS`. Add include paths to `CXXFLAGS` for `nlohmann/json.hpp` and `boost/dll/import.hpp` if needed; set
 `TAPEOUT_REFLECTCPP_INCLUDE`, `FETCHCONTENT_SOURCE_DIR_REFLECTCPP`, or `TAPEOUT_BUILD_DIR` if
 reflect-cpp headers are not under `build/_deps/reflectcpp-src/include`.
 Tests use the checked-in example registry by default. To use a fresh dump, run

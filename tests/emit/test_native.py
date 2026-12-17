@@ -93,7 +93,7 @@ void* run(void*) {
     for (auto group : {"deep", "wide"}) {
         const int before = last->step;
         Step::fail_at = before + 2502;
-        assert(!b.group(group).run(b.board, nullptr));
+        expect_runtime_error([&] { b.run(group); }, "unknown C++ exception");
         assert(Step::calls == Step::fail_at && last->step == before);
         b.run(group);
         assert(last->step == Step::fail_at + 5001);
@@ -202,7 +202,7 @@ int main() {
     auto gathered = static_cast<const Block*>(b.output("gathered").data);
     for (double v : {1., -4.}) {
         *static_cast<double*>(x.data) = v;
-        tapeout_mark(x);
+        x.mark();
         b.run();
         assert(blocks[0].data[0] == v + 1 && blocks[1].data[0] == v + 3);
         assert(gathered[0].data[0] == v + 1 && gathered[2].data[0] == v + 3);
@@ -255,7 +255,7 @@ template<> struct tapeout::ValueSpec<Element> {
 #include <host.hpp>
 #include <tracked.hpp>
 int main() {
-    assert(lookup("board").create("[]", 2, nullptr) == nullptr);
+    expect_runtime_error([] { lookup("board").create("[]"); }, "unknown C++ exception");
     assert(Tracked::attempts == 3 && Tracked::live == 0);
 }
 """, board=emit_board(registry, spec, shared=False))

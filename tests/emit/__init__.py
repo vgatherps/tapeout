@@ -76,7 +76,8 @@ def dump_registry(tmp_path: Path, source: str) -> Path:
 
 
 def compile_cpp(
-    tmp_path: Path, source: str, *, shared: bool = False, **boards: dict[str, str]
+    tmp_path: Path, source: str, *, shared: bool = False, link_host: bool = False,
+    **boards: dict[str, str],
 ) -> None:
     """Compile the host and named bundles. Pass shared library paths to main in order."""
     compiler = _compiler()
@@ -93,7 +94,7 @@ def compile_cpp(
                 compiler.append(option)
 
     def compile_unit(unit: Path) -> Path:
-        obj = unit.with_suffix(".o")
+        obj = (tmp_path / unit.name if unit.parent == _CPP / "src" else unit).with_suffix(".o")
         subprocess.run([
             *compiler, "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-UNDEBUG",
             "-fPIC", "-fvisibility=hidden", "-fvisibility-inlines-hidden",
@@ -110,6 +111,8 @@ def compile_cpp(
         return path
 
     units = [write_unit(tmp_path, "main.cpp", source)]
+    if link_host:
+        units.append(_CPP / "src/board.cpp")
     if not shared:
         units.append(write_unit(tmp_path, "catalog.cpp", emit_catalog(list(boards))))
     for name, files in boards.items():
@@ -138,6 +141,6 @@ def compile_cpp(
         objects = [obj for obj in objects if obj.parent == tmp_path]
 
     exe = tmp_path / "main"
-    libs = ["-ldl"] if shared else []
+    libs = ["-ldl"] if shared or link_host else []
     subprocess.run([*compiler, *objects, *libs, "-o", exe], check=True)
     subprocess.run([exe, *libraries], check=True)
