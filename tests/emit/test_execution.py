@@ -127,8 +127,10 @@ def test_alert_logs_price_and_samples_counter(tmp_path: Path) -> None:
             auto price = a.output("price"), sample = a.output("sample");
             auto plain = a.output("plain count");
             assert(plain.data == count.data && !plain.fired);
-            assert(d.input(a.board, d.input_count).data == nullptr);
-            assert(d.output(a.board, d.output_count).data == nullptr);
+            assert(d.outputs[find_name(d.outputs, "count")].is_event);
+            assert(!d.outputs[find_name(d.outputs, "plain count")].is_event);
+            assert(d.input(a.board, d.inputs.size()).data == nullptr);
+            assert(d.output(a.board, d.outputs.size()).data == nullptr);
             auto missing = d.input(nullptr, 0);
             assert(!missing.data && !missing.flag && !missing.pending);
             assert(!missing.board && !missing.cleanup);
@@ -140,8 +142,8 @@ def test_alert_logs_price_and_samples_counter(tmp_path: Path) -> None:
             assert(std::isnan(value(price)) && !*last.fired && !*total.fired);
             *static_cast<double*>(px.data) = 12;
             assert(!*price.fired);
-            tapeout_mark(tick);
-            tapeout_mark(px);
+            tick.mark();
+            px.mark();
             assert(*price.fired && std::isnan(value(price)) && value(count) == 4);
 
             a.run("ticks only");
@@ -152,18 +154,18 @@ def test_alert_logs_price_and_samples_counter(tmp_path: Path) -> None:
             assert(value(last) == 12 && value(total) == 22 && value(sample) == 5);
 
             *static_cast<double*>(reset.data) = 9;
-            tapeout_mark(reset);
+            reset.mark();
             b.run();
             assert(value(b.output("count")) == 9 && value(b.output("last")) == 0);
             assert(!*b.output("last").fired && value(count) == 5 && *last.fired);
 
             *static_cast<double*>(px.data) = 8; // only a mark causes cleanup
             assert(*last.fired && *total.fired && *price.fired && value(price) == 12);
-            tapeout_mark(tick);
+            tick.mark();
             assert(!*last.fired && !*total.fired && !*price.fired);
             a.run();
             assert(value(count) == 6 && !*last.fired && value(sample) == 5);
-            tapeout_mark(px);
+            px.mark();
             a.run();
             assert(value(price) == 8 && *price.fired && !*last.fired);
             assert(value(last) == 12 && value(total) == 22 && value(sample) == 5);
@@ -171,7 +173,7 @@ def test_alert_logs_price_and_samples_counter(tmp_path: Path) -> None:
             assert(!*price.fired);
 
             *static_cast<double*>(px.data) = 15;
-            tapeout_mark(px);
+            px.mark();
             a.run();
             assert(value(last) == 15 && value(sample) == 6 && *last.fired);
             d.cleanup(a.board);
@@ -256,12 +258,11 @@ def test_throwing_producer_does_not_replay_its_trigger(tmp_path: Path) -> None:
             auto cells = static_cast<const Cell*>(host.output("cells").data);
             assert(cells[0].value == 5 && cells[1].value == -1);
             *static_cast<double*>(x.data) = 9;
-            tapeout_mark(x);
-            tapeout_error error{};
-            assert(!host.group("all").run(host.board, &error));
-            assert(error.message[0] && *last.fired);
+            x.mark();
+            expect_runtime_error([&] { host.run(); }, "unknown C++ exception");
+            assert(*last.fired);
             *static_cast<double*>(x.data) = -1;
-            tapeout_mark(x);
+            x.mark();
             assert(!*last.fired);
             host.run();
             assert(value(last) == 0);
@@ -318,13 +319,13 @@ def test_strided_books_nested_prices_and_in_place_sum(tmp_path: Path) -> None:
             auto books = static_cast<const tapeout_test::BBO*>(host.output("books").data);
             assert(host.output("view").data == books && host.api.outputs[1].count == 5);
             auto sums = static_cast<const double*>(host.output("sums").data);
-            assert(named(host.api.inputs[0].type, "BBO") && host.api.inputs[0].count == 3);
+            assert(host.api.inputs[0].type == "BBO" && host.api.inputs[0].count == 3);
             assert(std::isnan(value(bid)) && std::isnan(value(sum)));
             auto feed = static_cast<tapeout_test::BBO*>(input.data);
             feed[0] = {{7, 1}, {9, 2}};
             feed[1] = {{99, 3}, {101, 4}};
             feed[2] = {{20, 5}, {24, 6}};
-            tapeout_mark(input);
+            input.mark();
             host.run();
             assert(value(bid) == 7 && books[4].ask.size == 6);
             assert(std::isnan(books[2].bid.price) && std::isnan(sums[0]));

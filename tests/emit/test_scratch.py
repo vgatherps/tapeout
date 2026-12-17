@@ -116,12 +116,12 @@ def test_cross_type_cuts_local_group_and_held_input(tmp_path: Path) -> None:
         #include <cmath>
         #include <limits>
 
-        static void write(tapeout_input input, double x) {
+        static void write(tapeout::abi::Input input, double x) {
             *static_cast<double*>(input.data) = x;
-            tapeout_mark(input);
+            input.mark();
         }
 
-        static void exercise(const tapeout_descriptor& d) {
+        static void exercise(const tapeout::abi::Descriptor& d) {
             Host host(d);
             auto x = host.input("x"), y = host.input("y");
             auto total = host.output("total");

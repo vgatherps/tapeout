@@ -31,6 +31,13 @@ option(TAPEOUT_BUILD_TESTS "Build Tapeout's C++ tests" ${PROJECT_IS_TOP_LEVEL})
 
 find_package(nlohmann_json 3.9 CONFIG REQUIRED GLOBAL)
 
+find_package(Boost 1.88 CONFIG REQUIRED)
+add_library(tapeout_host STATIC cpp/src/board.cpp)
+set_target_properties(tapeout_host PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(tapeout_host PUBLIC tapeout_headers PRIVATE Boost::headers ${CMAKE_DL_LIBS})
+target_compile_options(tapeout_host PRIVATE ${TAPEOUT_WARNINGS} ${TAPEOUT_SANITIZE_COMPILE})
+target_link_options(tapeout_host INTERFACE ${TAPEOUT_SANITIZE_LINK})
+
 add_library(tapeout_registry STATIC cpp/src/registry.cpp)
 set_target_properties(tapeout_registry PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(tapeout_registry
