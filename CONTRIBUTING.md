@@ -146,6 +146,37 @@ value. Never retain it after the call. Use `Out` if several methods write the sa
 Compile the board and node library with matching `NDEBUG` settings. Debug builds check for double
 writes and for missed writes outside exception unwinding. Release ports are trivially destructible.
 
+## Testing a generated board
+
+Build `cmake --build build --target tapeout_server`. Run `build/tapeout_server /path/to/board.so [params.json]` with a trusted [shared board](src/tapeout/emit/README.md#compile-and-link). The optional file holds the raw parameter array. The server loads one board, replies to each line of JSON on stdout and exits on EOF. Send node diagnostics to stderr.
+
+```jsonl
+{"cmd":"set_external","name":"px","value":101.5}
+{"cmd":"call_group_main_only","name":"prices"}
+{"cmd":"get_event","name":"alert"}
+{"cmd":"call_cleanup"}
+```
+
+`get_event` returns e.g. `{"status":"ok","data":101.5,"fired":true}`. Use `get_output` for plain values, which have no `fired` field. Both commands reject the wrong kind. `call_main_only` runs the `all` group. `call` and `call_group` also clean up, so use the `_main_only` forms to inspect events before cleanup. A failed command replies with `{"status":"error","message":"..."}` and leaves the process running.
+
+The built-in server supports `F32`, `F64` and `Unit`. Send `null` for a pulse or an invalid value, `"inf"` and `"-inf"` for infinities, and flat arrays for buffers. For other types, link a test executable to `tapeout_testing`, include `<tapeout/testing/server.hpp>` and the board's value headers, and list the extra port types once:
+
+```cpp
+int main(int argc, char** argv) {
+    return tapeout::testing::server<my_nodes::BBO>(argc, argv);
+}
+```
+
+Commands reject extra fields before changing the board. The stdio protocol uses Breadboard's float spelling. The parameter file goes directly to the board and uses `"NaN"`, `"Infinity"` and `"-Infinity"`.
+
+List each concrete type you use, for example `server<Vec<3>, Vec<5>>`. The server reads all members of an aggregate recursively, even for nonassignable outputs. No field list or JSON functions are needed. Use the same executable for every graph with those types.
+
+Send `std::array` members as JSON arrays of the declared length. For example, `Vec<3>` with one member `data` takes `{"data":[1,2,3]}`. `set_external` rejects a wrong length or a nonassignable input without changing the value. The [C++ application API](cpp/README.md) has no JSON dependency.
+
+Use `std::string` for writable text. A `std::string_view` can be read from a board, but cannot borrow a request's temporary JSON. Integer fields require in-range JSON integers. Invalid values appear as `null` even inside other values.
+
+As with runtime parameters, a JSON integer must be exactly representable in the destination float type. `F32` accepts `16777218` but rejects `16777217`. If any field or buffer element fails to decode, `set_external` leaves the previous value and trigger unchanged.
+
 ## Pull requests are small and stacked
 
 One pull request does one thing and builds and passes its tests on its own. Work that needs several steps is a
