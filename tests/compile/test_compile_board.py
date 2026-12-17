@@ -1,15 +1,10 @@
-"""End-to-end vertical-slice smoke tests: codegen -> Python Graph -> compile_board -> run.
-
-NOTE / TODO: Invoking ``compile_cpp`` (``clang++``) directly from Python tests here is a
-temporary smoke-test hack. Do not duplicate inline C++ compilation across Python unit tests —
-once the proper compile-to-server-``dlopen`` workflow lands, replace these ad-hoc C++ test
-compilations with that path and keep Python tests focused on IR/lowering/``BoardSpec`` checks.
-"""
+"""Generate graphs in Python, build them with CMake and exercise the C++ server over stdio."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 from tapeout.compile import compile_board, export_params_json, lower_board
 from tapeout.ir.graph import Graph
@@ -25,7 +20,8 @@ from tapeout.ir.nodes import (
 from tapeout.ir.refs import EventRef, ExternalRef, OutputRef
 from tapeout.prep import DecodedParamStruct, GraphSnapshot, load_graph_json
 from tapeout.registry import RegistrySpec, load_registry_schema
-from tests.emit import REGISTRY_PATH, compile_cpp
+from tests.emit import REGISTRY_PATH
+from tests.emit.server import Server, build_server
 from tests.prep.builders import import_generated_basic_module
 
 
@@ -67,8 +63,21 @@ def _registry_with_constant_f64() -> RegistrySpec:
     return base_registry.model_copy(update={"nodes": (*base_registry.nodes, const_node)})
 
 
+def check_transcript(
+    run: Server,
+    *steps: tuple[dict[str, Any], dict[str, Any]],
+    params: str | None = None,
+) -> None:
+    replies = run([cmd for cmd, _ in steps], params)
+    for (cmd, expected), reply in zip(steps, replies, strict=True):
+        if expected == {"status": "error"}:
+            assert reply["status"] == "error" and reply["message"], (cmd, reply)
+        else:
+            assert reply == {"status": "ok", **expected}, cmd
+
+
 def test_end_to_end_generated_dsl_to_compiled_board_live_and_wire(tmp_path: Path) -> None:
-    """Full vertical slice: basic_registry -> codegen -> Graph DSL -> compile_board -> clang++."""
+    """Named groups, event flags and retained payloads with both forms of runtime parameters."""
     m = import_generated_basic_module(tmp_path, "_tapeout_e2e_basic")
     registry = load_registry_schema(REGISTRY_PATH)
 
@@ -105,7 +114,7 @@ def test_end_to_end_generated_dsl_to_compiled_board_live_and_wire(tmp_path: Path
     }
     assert live_spec.dead_params == frozenset({_dead_const.ref.node_id})
 
-    bundle = compile_board(g, registry, name="signal_board", shared=False, chunks_per_tu=2)
+    bundle = compile_board(g, registry, name="signal_board", chunks_per_tu=2)
     params_json = export_params_json(g)
 
     # Also test overriding via unique_name (including eliminated "dead_limit")!
@@ -117,50 +126,43 @@ def test_end_to_end_generated_dsl_to_compiled_board_live_and_wire(tmp_path: Path
         ]
     )
 
-    compile_cpp(
-        tmp_path,
-        f"""
-        #include <host.hpp>
-        #include <cmath>
-        int main() {{
-            const auto& d = lookup("signal_board");
-            for (std::string_view cfg : {{std::string_view({json.dumps(params_json)}),
-                                         std::string_view({json.dumps(named_params)})}}) {{
-                Host host(d, cfg);
-                // Init: counter = 8.0, px = NaN -> total = NaN, alert not fired.
-                assert(value(host.output("count")) == 8.0);
-                assert(std::isnan(value(host.output("total"))));
-                assert(host.output("alert_val").fired != nullptr);
-                assert(!*host.output("alert_val").fired);
-
-                // Tick only: counter = 9.0, px still NaN -> no alert.
-                host.input("tick").mark();
-                host.run("ticks_only");
-                assert(value(host.output("count")) == 9.0);
-                assert(!*host.output("alert_val").fired);
-
-                // Set px = 2.0 and fire px_only: total = 9 + 2 = 11 > 10 -> alert fires & logs 11!
-                *static_cast<double*>(host.input("px").data) = 2.0;
-                host.input("px").mark();
-                host.run("px_only");
-                assert(value(host.output("total")) == 11.0);
-                assert(*host.output("alert_val").fired);
-                assert(value(host.output("logged")) == 11.0);
-
-                // Reset counter to 1.0 via "all": total = 1 + 2 = 3 <= 10 -> alert does not fire,
-                // logged retains 11.0.
-                *static_cast<double*>(host.input("reset").data) = 1.0;
-                host.input("reset").mark();
-                host.run("all");
-                assert(value(host.output("count")) == 1.0);
-                assert(value(host.output("total")) == 3.0);
-                assert(!*host.output("alert_val").fired);
-                assert(value(host.output("logged")) == 11.0);
-            }}
-        }}
-        """,
-        signal_board=bundle,
-    )
+    run = build_server(tmp_path, bundle)
+    count = {"cmd": "get_output", "name": "count"}
+    total_out = {"cmd": "get_output", "name": "total"}
+    alert_out = {"cmd": "get_event", "name": "alert_val"}
+    logged_out = {"cmd": "get_output", "name": "logged"}
+    fired = {"data": 11, "fired": True}
+    cleared = {"data": 11, "fired": False}
+    for params in (params_json, named_params):
+        check_transcript(
+            run,
+            (count, {"data": 8}),
+            (total_out, {"data": None}),
+            (alert_out, {"data": None, "fired": False}),
+            ({"cmd": "set_external", "name": "tick", "value": None}, {}),
+            ({"cmd": "call_group", "name": "ticks_only"}, {}),
+            (count, {"data": 9}),
+            (alert_out, {"data": None, "fired": False}),
+            ({"cmd": "set_external", "name": "px", "value": 2.0}, {}),
+            ({"cmd": "call_group_main_only", "name": "px_only"}, {}),
+            (total_out, {"data": 11}),
+            ({"cmd": "get_event", "name": "total"}, {"status": "error"}),
+            ({"cmd": "get_output", "name": "alert_val"}, {"status": "error"}),
+            (alert_out, fired),
+            (logged_out, {"data": 11}),
+            # A rejected write must not clean up the previous call.
+            ({"cmd": "set_external", "name": "px", "value": "bad"}, {"status": "error"}),
+            (alert_out, fired),
+            ({"cmd": "call_cleanup"}, {}),
+            (alert_out, cleared),
+            ({"cmd": "set_external", "name": "reset", "value": 1.0}, {}),
+            ({"cmd": "call_main_only"}, {}),
+            (count, {"data": 1}),
+            (total_out, {"data": 3}),
+            (alert_out, cleared),
+            (logged_out, {"data": 11}),
+            params=params,
+        )
 
 
 def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) -> None:
@@ -205,6 +207,7 @@ def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) 
     )
     g.add_output_ref("vec", OutputRef(gathered, "value"), type_name="F64", shape=(5,))
     g.add_output_ref("bid_px", OutputRef(bid_px, "field"), type_name="F64")
+    g.add_output_ref("snapshot", ExternalRef("books"), type_name="BBO", shape=(2,))
 
     spec = lower_board(g, registry)
     assert OutputRef(summed, "output") in spec.in_place
@@ -212,40 +215,29 @@ def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) 
     assert not spec.unique_names
     assert spec == lower_board(load_graph_json(g.to_json()), registry)
 
-    bundle = compile_board(g, registry, name="gather_board", shared=False)
-    compile_cpp(
-        tmp_path,
-        """
-        #include <host.hpp>
-        #include <nodes/structs.hpp>
-        int main() {
-            Host host(lookup("gather_board"));
-            assert(value(host.output("fixed")) == 2.5);
-            const auto* vec = static_cast<const double*>(host.output("vec").data);
-            assert(vec[3] == 2.5);
-            auto* books = static_cast<tapeout_test::BBO*>(host.input("books").data);
-            books[1].bid.price = 100.25;
-            books[1].bid.size = 5.0;
-            host.input("books").mark();
-            *static_cast<double*>(host.input("bias").data) = 0.75;
-            host.input("bias").mark();
-            host.run("all");
-
-            assert(vec[0] == 101.0);
-            assert(vec[1] == 0.75);
-            assert(vec[2] == 100.25);
-            assert(vec[3] == 2.5);
-            assert(value(host.output("bid_px")) == 100.25);
-            assert(vec[4] == 101.0);
-
-            *static_cast<double*>(host.input("bias").data) = 1.75;
-            host.input("bias").mark();
-            host.run("all");
-            assert(vec[0] == 102.0);
-            assert(vec[4] == 102.0);
-        }
-        """,
-        gather_board=bundle,
+    bundle = compile_board(g, registry, name="gather_board")
+    run = build_server(tmp_path, bundle, main=Path(__file__).with_name("book_server.cpp"))
+    book = {"bid": {"price": 100.25, "size": 5}, "ask": {"price": "inf", "size": 7}}
+    books = [None, book]
+    snapshot = {"cmd": "get_output", "name": "snapshot"}
+    vec = {"cmd": "get_output", "name": "vec"}
+    check_transcript(
+        run,
+        ({"cmd": "get_output", "name": "fixed"}, {"data": 2.5}),
+        (vec, {"data": [None, None, None, 2.5, None]}),
+        ({"cmd": "set_external", "name": "books", "value": books}, {}),
+        ({"cmd": "set_external", "name": "bias", "value": 0.75}, {}),
+        ({"cmd": "call"}, {}),
+        (vec, {"data": [101, 0.75, 100.25, 2.5, 101]}),
+        ({"cmd": "get_output", "name": "bid_px"}, {"data": 100.25}),
+        (snapshot, {"data": books}),
+        ({"cmd": "set_external", "name": "bias", "value": 1.75}, {}),
+        ({"cmd": "call"}, {}),
+        (vec, {"data": [102, 1.75, 100.25, 2.5, 102]}),
+        ({"cmd": "get_event", "name": "snapshot"}, {"status": "error"}),
+        ({"cmd": "set_external", "name": "books", "value": [book]}, {"status": "error"}),
+        ({"cmd": "set_external", "name": "books", "value": [book, {}]}, {"status": "error"}),
+        (snapshot, {"data": books}),  # No partial write if the second BBO fails to decode.
     )
 
 
@@ -297,40 +289,22 @@ def test_end_to_end_out_of_order_wire_snapshot_and_shared_dso(tmp_path: Path) ->
     bundle = compile_board(snap, registry, name="dso_board", shared=True)
     params_json = export_params_json(snap)
 
-    compile_cpp(
-        tmp_path,
-        f"""
-        #include <host.hpp>
-        #include <dlfcn.h>
-        int main(int argc, char** argv) {{
-            assert(argc == 2);
-            void* handle = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-            assert(handle != nullptr);
-            auto* desc = static_cast<const tapeout::abi::Descriptor*>(
-                dlsym(handle, "tapeout_board_v2"));
-            assert(desc != nullptr);
-            {{
-                Host host(*desc, {json.dumps(params_json)});
-                *static_cast<double*>(host.input("x").data) = 4.5;
-                host.input("x").mark();
-                host.run("all");
-                assert(value(host.output("y")) == 10.0);
-                assert(value(host.output("nested")) == 4.5);
-                assert(*host.output("positive").fired);
-                assert(!*host.output("clocked").fired);
-
-                *static_cast<double*>(host.input("other").data) = 7.0;
-                host.input("other").mark();
-                host.run("other_only");
-                assert(!*host.output("positive").fired);
-
-                host.input("clk").mark();
-                host.run("all");
-                assert(*host.output("clocked").fired);
-            }}
-            assert(dlclose(handle) == 0);
-        }}
-        """,
-        shared=True,
-        dso_board=bundle,
+    run = build_server(tmp_path, bundle)
+    positive = {"cmd": "get_event", "name": "positive"}
+    clocked_out = {"cmd": "get_event", "name": "clocked"}
+    check_transcript(
+        run,
+        ({"cmd": "set_external", "name": "x", "value": 4.5}, {}),
+        ({"cmd": "call_main_only"}, {}),
+        ({"cmd": "get_output", "name": "y"}, {"data": 10}),
+        ({"cmd": "get_output", "name": "nested"}, {"data": [4.5]}),
+        (positive, {"data": None, "fired": True}),
+        (clocked_out, {"data": None, "fired": False}),
+        ({"cmd": "set_external", "name": "other", "value": 7.0}, {}),
+        ({"cmd": "call_group_main_only", "name": "other_only"}, {}),
+        (positive, {"data": None, "fired": False}),
+        ({"cmd": "set_external", "name": "clk", "value": None}, {}),
+        ({"cmd": "call_main_only"}, {}),
+        (clocked_out, {"data": None, "fired": True}),
+        params=params_json,
     )
