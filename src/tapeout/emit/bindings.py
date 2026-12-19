@@ -5,11 +5,24 @@ from collections.abc import Mapping
 from dataclasses import KW_ONLY, dataclass, field
 from itertools import chain
 from types import MappingProxyType
+from typing import Any
 
 from tapeout.emit.storage import Access
-from tapeout.ir.nodes import StructuralConstant
+from tapeout.ir.nodes import DecodedParamStruct, StructuralConstant, canonical_structural_value
 from tapeout.ir.refs import Endpoint, ExternalRef, OutputRef, invalid_node_id_message
-from tapeout.registry import U64_MAX, MethodSpec, NodeSpec, RegistrySpec, TypeSpec
+from tapeout.registry import (
+    U64_MAX,
+    MethodSpec,
+    NodeSpec,
+    RegistrySpec,
+    StructuralValue,
+    TypeSpec,
+    ValueType,
+    coerce_structural_value,
+    coerce_value_type_input,
+    resolve_port_type,
+    validate_value_type,
+)
 from tapeout.sort import EventHandler, EventId, ExecutionFrame, ExecutionPlan, NodeId, NodeItem
 
 
@@ -30,16 +43,39 @@ class Ref:
     fields: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class Buffer:
-    type: str
+    type: ValueType
     size: int
+
+    def __init__(self, type: ValueType | str, size: int) -> None:
+        vt = coerce_value_type_input(type, context="Buffer.type")
+        object.__setattr__(self, "type", vt)
+        object.__setattr__(self, "size", size)
 
 
 @dataclass(frozen=True)
 class Instance:
     definition: str
     reads: Mapping[str, Ref]
+    nttp_args: Mapping[str, Any] = field(default_factory=dict)
+
+    def _canonical_nttp(self) -> tuple[tuple[str, object], ...]:
+        return tuple(
+            sorted((k, canonical_structural_value(v)) for k, v in self.nttp_args.items())
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Instance):
+            return NotImplemented
+        return (
+            self.definition == other.definition
+            and self.reads == other.reads
+            and self._canonical_nttp() == other._canonical_nttp()
+        )
+
+    def __hash__(self) -> int:
+        return hash((self.definition, tuple(sorted(self.reads.items())), self._canonical_nttp()))
 
 
 @dataclass(frozen=True)
@@ -69,7 +105,7 @@ class BoardSpec:
     """Instances in construction order. Calls use schedule IDs; None is a synthetic call."""
 
     instances: Mapping[int, Instance | StructuralConstant]
-    externals: Mapping[str, str | Buffer]
+    externals: Mapping[str, ValueType | str | Buffer]
     buffers: Mapping[BufferRef, Buffer]
     calls: Mapping[NodeId, Method | Copy | None]
     events: Mapping[EventId, Endpoint]
@@ -88,11 +124,13 @@ class BoundBoard:
     nodes: Mapping[int, NodeSpec]
     methods: Mapping[NodeId, MethodSpec]
     access: Mapping[NodeId, Access | None]
-    candidates: Mapping[OutputRef, str]
-    types: Mapping[_Root, str]
+    candidates: Mapping[OutputRef, ValueType]
+    types: Mapping[_Root, ValueType]
     _in_place: Mapping[OutputRef, Ref]
     _sizes: Mapping[_Root, int]
-    _fields: Mapping[tuple[str, str], str]
+    _fields: Mapping[tuple[str, str], ValueType]
+    port_types: Mapping[tuple[int, str], ValueType] = field(default_factory=dict)
+    resolved_nttp_args: Mapping[int, Mapping[str, StructuralValue]] = field(default_factory=dict)
 
     def resolve(self, ref: Ref) -> Ref:
         if not isinstance(ref.base, OutputRef) or ref.base not in self._in_place:
@@ -102,21 +140,21 @@ class BoundBoard:
         dest = self._in_place[ref.base]
         return Ref(dest.base, dest.index, ref.fields) if ref.fields else dest
 
-    def type_of(self, ref: Ref, *, scalar: bool = False) -> str:
+    def type_of(self, ref: Ref, *, scalar: bool = False) -> ValueType:
         size = self._sizes.get(ref.base)
         if ref.index is not None:
             if size is None or type(ref.index) is not int or not 0 <= ref.index < size:
                 raise ValueError(f"invalid element index for {ref}")
         elif size is not None and (scalar or ref.fields):
             raise ValueError(f"expected element index for {ref}")
-        name = self.types.get(ref.base)
-        if name is None:
+        vt = self.types.get(ref.base)
+        if vt is None:
             raise ValueError(f"unknown reference {ref}")
         for part in ref.fields:
-            if (name, part) not in self._fields:
-                raise ValueError(f"unknown field {name}.{part} in {ref}")
-            name = self._fields[name, part]
-        return name
+            if vt.args or (vt.family, part) not in self._fields:
+                raise ValueError(f"unknown field {vt.format_display()}.{part} in {ref}")
+            vt = self._fields[vt.family, part]
+        return vt
 
 
 def _check_schedule(spec: BoardSpec, board: BoundBoard) -> None:
@@ -191,11 +229,11 @@ def _claim_storage(
         if isinstance(root, OutputRef) and root not in spec.in_place
     }
 
-    def claim(dest: Ref, expected: str, count: int = 1, stride: int = 1) -> None:
+    def claim(dest: Ref, expected: ValueType, count: int = 1, stride: int = 1) -> None:
         if not isinstance(dest.base, BufferRef) or dest.index is None or dest.fields:
             raise ValueError(f"expected a whole owned buffer element: {dest}")
         if board.type_of(dest) != expected:
-            raise ValueError(f"type mismatch: expected {expected} at {dest}")
+            raise ValueError(f"type mismatch: expected {expected.format_display()} at {dest}")
         if dest.index + (count - 1) * stride >= board._sizes[dest.base]:
             raise ValueError(f"copy out of bounds at {dest}")
         for j in range(count):
@@ -215,9 +253,10 @@ def _claim_storage(
             if type(n) is not int or not 0 < n <= sys.maxsize:
                 raise ValueError(f"copy count and strides must be positive integers: {call}")
         src, dst = call.source, call.target
-        name = board.type_of(src, scalar=True)
-        if not types[name].copy_assignable:
-            raise ValueError(f"{name} is not copy assignable: {dst}")
+        vt = board.type_of(src, scalar=True)
+        base_type = types[vt.family]
+        if not base_type.copy_assignable:
+            raise ValueError(f"{vt.format_display()} is not copy assignable: {dst}")
         resolved = board.resolve(src)
         if resolved.base == dst.base:
             if call.count > 1:
@@ -229,7 +268,7 @@ def _claim_storage(
                 raise ValueError(f"strided copy requires explicit element indices: {call}")
             if src.index + (call.count - 1) * call.source_stride >= board._sizes[src.base]:
                 raise ValueError(f"copy out of bounds at {src}")
-        claim(dst, name, call.count, call.target_stride)
+        claim(dst, vt, call.count, call.target_stride)
     return ready
 
 
@@ -277,8 +316,12 @@ def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, 
                     if port.name not in instance.reads:
                         raise ValueError(f"missing input {i}:{port.name}")
                     ref = instance.reads[port.name]
-                    if board.type_of(ref, scalar=True) != port.type:
-                        raise ValueError(f"input {i}:{port.name} expects {port.type}, got {ref}")
+                    expected_type = board.port_types[(i, port.name)]
+                    if board.type_of(ref, scalar=True) != expected_type:
+                        raise ValueError(
+                            f"input {i}:{port.name} expects {expected_type.format_display()}, "
+                            f"got {ref}"
+                        )
                     if method.kind == "init":
                         context = f"init of instance {i}"
                         if not initialized(_cell(board.resolve(ref)), context):
@@ -292,6 +335,36 @@ def _check_constant(i: int, constant: StructuralConstant, types: Mapping[str, Ty
     registered = types.get(constant.type)
     if registered is None or registered.cpp_type != constant.cpp_type:
         raise ValueError(f"invalid structural constant type {constant.type!r} at instance {i}")
+
+
+def _check_instance_nttp_args(
+    i: int, instance: Instance, node: NodeSpec
+) -> dict[str, StructuralValue]:
+    expected = node.nttp_param_map()
+    provided = instance.nttp_args
+    if not expected and not provided:
+        return {}
+    missing = [name for name in expected if name not in provided]
+    if missing:
+        raise ValueError(
+            f"instance {i} ({node.name}) missing required NTTP argument(s): {missing}"
+        )
+    extra = sorted(set(provided) - set(expected))
+    if extra:
+        raise ValueError(
+            f"instance {i} ({node.name}) received unexpected NTTP argument(s): {extra}"
+        )
+    normalized: dict[str, StructuralValue] = {}
+    for np_spec in node.nttp_params:
+        raw_val = provided[np_spec.name]
+        if isinstance(raw_val, DecodedParamStruct):
+            raw_val = dict(raw_val.fields)
+        normalized[np_spec.name] = coerce_structural_value(
+            np_spec,
+            raw_val,
+            context=f"instance {i} ({node.name}) NTTP parameter {np_spec.name!r}",
+        )
+    return normalized
 
 
 def _bind_calls(
@@ -323,7 +396,7 @@ def _bind_calls(
                 output = OutputRef(call.instance, port.name)
                 if output not in spec.in_place:
                     writes.append(output)
-            else:
+            elif not port.is_param:
                 source = board.resolve(instance.reads[port.name]).base
                 if isinstance(source, OutputRef):
                     reads.append(source)
@@ -347,54 +420,72 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
             raise ValueError(f"unknown node {i} for unique name {name!r}")
 
     types = registry.type_map()
-    names: dict[_Root, str] = {}
+    names: dict[_Root, ValueType] = {}
     sizes: dict[_Root, int] = {}
     triggers: set[Endpoint] = set()
     externals = ((ExternalRef(name), value) for name, value in spec.externals.items())
-    for root, value in chain[tuple[_Root, str | Buffer]](externals, spec.buffers.items()):
+    for root, value in chain[tuple[_Root, ValueType | str | Buffer]](
+        externals, spec.buffers.items()
+    ):
         if isinstance(root, ExternalRef):
             triggers.add(root)
         if isinstance(value, Buffer):
             if type(value.size) is not int or not 0 < value.size <= sys.maxsize:
                 raise ValueError(f"invalid buffer size for {root}")
             sizes[root] = value.size
-            value = value.type
-        if value not in types:
-            raise ValueError(f"unknown type {value!r} for {root}")
-        names[root] = value
+            raw_vt = value.type
+        else:
+            raw_vt = coerce_value_type_input(value, context=f"type for {root}")
+        try:
+            validated_vt = validate_value_type(raw_vt, types, context=f"type for {root}")
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"unknown or invalid type {raw_vt!r} for {root}: {exc}") from exc
+        names[root] = validated_vt
 
     definitions = {node.name: node for node in registry.nodes}
     nodes: dict[int, NodeSpec] = {}
     methods: dict[NodeId, MethodSpec] = {}
     access: dict[NodeId, Access | None] = {}
-    candidates: dict[OutputRef, str] = {}
+    candidates: dict[OutputRef, ValueType] = {}
+    port_types: dict[tuple[int, str], ValueType] = {}
+    resolved_nttp_by_inst: dict[int, Mapping[str, StructuralValue]] = {}
     events = {trigger: event for event, trigger in spec.events.items()}
     if len(events) != len(spec.events):
         raise ValueError("multiple events share a trigger")
     for i, instance in spec.instances.items():
         if isinstance(instance, StructuralConstant):
             _check_constant(i, instance, types)
-            names[OutputRef(i, "output")] = instance.type
+            names[OutputRef(i, "output")] = ValueType.plain(instance.type)
             continue
         if instance.definition not in definitions:
             raise ValueError(f"unknown node definition {instance.definition!r} at instance {i}")
         nodes[i] = definitions[instance.definition]
+        resolved_nttp = _check_instance_nttp_args(i, instance, nodes[i])
+        resolved_nttp_by_inst[i] = MappingProxyType(resolved_nttp)
         for method in nodes[i].methods:
             if method.kind == "cleanup":
                 raise ValueError(f"native boards do not support cleanup methods on {nodes[i].name}")
             for port in method.ports:
                 if port.is_aggregate or port.is_tensor:
                     raise ValueError(f"unsupported native port {port.name!r}: {port.kind}")
+                if port.is_param:
+                    continue
+                concrete = resolve_port_type(port, resolved_nttp, types)
+                port_types[(i, port.name)] = concrete
                 if port.access != "write":
                     continue
                 output = OutputRef(i, port.name)
-                names[output] = port.type
+                names[output] = concrete
+                if port.immutable:
+                    if output in spec.in_place:
+                        raise ValueError(f"cannot place immutable output {output} in a buffer")
+                    continue
                 if port.kind == "event":
                     if output in spec.in_place:
                         raise ValueError(f"cannot place event output {output} in a buffer")
                     triggers.add(output)
                 if port.ephemeral and output not in spec.in_place:
-                    candidates[output] = port.type
+                    candidates[output] = concrete
     for trigger in events:
         if trigger not in triggers:
             raise ValueError(f"invalid trigger {trigger}")
@@ -406,7 +497,11 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
         MappingProxyType(nodes), MappingProxyType(methods), MappingProxyType(access),
         MappingProxyType(candidates), MappingProxyType(names),
         MappingProxyType(dict(spec.in_place)), MappingProxyType(sizes),
-        MappingProxyType({(t.name, f.name): f.type for t in registry.types for f in t.fields}),
+        MappingProxyType(
+            {(t.name, f.name): ValueType.plain(f.type) for t in registry.types for f in t.fields}
+        ),
+        MappingProxyType(port_types),
+        MappingProxyType(resolved_nttp_by_inst),
     )
     for exported in spec.outputs.values():
         board.type_of(exported)
