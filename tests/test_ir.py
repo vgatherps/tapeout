@@ -182,10 +182,16 @@ def test_trigger_group_outputs_and_strict_json() -> None:
 
     parsed = json.loads(g.to_json())
     assert parsed["schema_version"] == 2
-    assert parsed["externals"] == [{"name": "x", "kind": "scalar", "type": "F64"}]
+    assert parsed["externals"] == [
+        {"name": "x", "kind": "scalar", "type": {"family": "F64", "args": {}}}
+    ]
     assert parsed["nodes"][0]["params"] == {"bias": "NaN", "scale": "Infinity"}
     assert parsed["outputs"] == [
-        {"name": "out", "ref": {"node": 0, "port": "out"}, "type": "F64"}
+        {
+            "name": "out",
+            "ref": {"node": 0, "port": "out"},
+            "type": {"family": "F64", "args": {}},
+        }
     ]
     assert json.loads(encode_wire_json({"w": np.array([[1.0, 2.0]])})) == {
         "w": {"shape": [1, 2], "data": [1.0, 2.0]}

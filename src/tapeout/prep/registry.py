@@ -13,6 +13,7 @@ from tapeout.registry import (
     MethodKind,
     MethodSpec,
     NodeSpec,
+    NttpParamSpec,
     ParamBounds,
     ParamFieldSpec,
     ParamsSpec,
@@ -134,6 +135,13 @@ class NodeDef:
     @property
     def has_params(self) -> bool:
         return self.spec.params is not None
+
+    @property
+    def nttp_params(self) -> tuple[NttpParamSpec, ...]:
+        return self.spec.nttp_params
+
+    def nttp_param_map(self) -> dict[str, NttpParamSpec]:
+        return self.spec.nttp_param_map()
 
     @property
     def methods(self) -> tuple[MethodSpec, ...]:

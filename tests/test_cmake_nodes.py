@@ -181,3 +181,61 @@ target_include_directories(my_nodes PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
     assert failure.returncode != 0
     assert "tapeout_test::Add" in failure.stdout + failure.stderr
     assert (registry.read_bytes(), module.read_bytes()) == good
+
+
+def test_cmake_nodes_magic(tmp_path: Path, configure: list[str]) -> None:
+    nodes = tmp_path / "nodes"
+    ops_file = nodes / "ops.py"
+    ops_file.write_text(
+        """\
+from tapeout.codegen import MagicSpec, binary_op
+
+MAGIC = MagicSpec(
+    types={
+        "F64": (binary_op("__add__", "ops:add_f64", rhs="F64"),),
+    }
+)
+
+
+def add_f64(lhs, rhs):
+    return lhs, rhs
+"""
+    )
+    (nodes / "CMakeLists.txt").write_text(
+        """\
+tapeout_add_node_library(TARGET my_nodes SOURCES add.cpp
+    REGISTRY nodes.json
+    PYTHON_MODULE "${CMAKE_BINARY_DIR}/python/magic_nodes.py"
+    MAGIC ops.py:MAGIC)
+target_include_directories(my_nodes PRIVATE include)
+"""
+    )
+    build = tmp_path / "build space"
+    module = build / "python/magic_nodes.py"
+    subprocess.run([*configure, f"-DPython3_EXECUTABLE={sys.executable}"], check=True)
+    subprocess.run(["cmake", "--build", str(build)], check=True)
+    assert "def __add__(" in module.read_text()
+
+    # Touching the magic spec triggers regeneration of the Python module.
+    before = module.stat().st_mtime_ns
+    ops_file.write_text(ops_file.read_text() + "\n# touched\n")
+    subprocess.run(["cmake", "--build", str(build)], check=True)
+    assert module.stat().st_mtime_ns > before
+
+    # MAGIC without PYTHON_MODULE is rejected at configure time.
+    bad_build = tmp_path / "build_bad_magic"
+    (nodes / "CMakeLists.txt").write_text(
+        """\
+tapeout_add_node_library(TARGET my_nodes SOURCES add.cpp
+    REGISTRY nodes.json
+    MAGIC ops.py:MAGIC)
+target_include_directories(my_nodes PRIVATE include)
+"""
+    )
+    bad_cfg = [
+        arg if arg != str(build) else str(bad_build) for arg in configure
+    ]
+    res = subprocess.run(bad_cfg, capture_output=True, text=True)
+    assert res.returncode != 0
+    assert "MAGIC requires PYTHON_MODULE" in res.stderr
+

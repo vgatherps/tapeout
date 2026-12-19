@@ -95,6 +95,7 @@ def eliminate_dead_nodes(
         outputs=snapshot.outputs,
         trigger_groups=snapshot.trigger_groups,
         dead_params=dead_params,
+        contracts=snapshot.contracts,
     )
     return ValidatedGraph(
         snapshot=live_snapshot,
@@ -105,4 +106,11 @@ def eliminate_dead_nodes(
         node_output_types={
             key: info for key, info in validated.node_output_types.items() if key[0] in live
         },
+        resolved_nttp_args={
+            nid: args for nid, args in validated.resolved_nttp_args.items() if nid in live
+        },
+        resolved_port_types={
+            key: vt for key, vt in validated.resolved_port_types.items() if key[0] in live
+        },
+        external_types=validated.external_types,
     )

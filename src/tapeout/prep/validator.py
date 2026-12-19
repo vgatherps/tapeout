@@ -1,13 +1,15 @@
-"""Concrete graph validator and chained FieldAccess resolver."""
+"""Concrete graph validator, structural contract checker, and chained FieldAccess resolver."""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
+from typing import Any
 
 from tapeout.ir.nodes import (
+    DecodedParamStruct,
     DimIndex,
     DimRange,
     EventTensorSpec,
@@ -31,6 +33,17 @@ from tapeout.prep._ir_walk import (
 from tapeout.prep.errors import GraphValidationError
 from tapeout.prep.registry import NodeDef, NodeRegistry, PortSpec
 from tapeout.prep.snapshot import GraphSnapshot
+from tapeout.registry import (
+    ContractMismatchError,
+    ResolvedFamilyCall,
+    StructuralScalar,
+    StructuralValue,
+    ValueType,
+    coerce_value_type_input,
+    resolve_node_family,
+    validate_value_type,
+    verify_family_contracts,
+)
 
 PTRDIFF_MAX = (1 << 63) - 1
 MAX_TENSOR_ELEMENTS = 1 << 62
@@ -64,21 +77,43 @@ _KNOWN_CPP_PRIMITIVE_BYTE_SIZES: dict[str, int] = {
 }
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class FieldResolution:
     """Flattened root endpoint and field access chain for a ``FieldAccess`` node."""
 
     base: Endpoint
     field_path: tuple[str, ...]
-    resolved_type: str
+    resolved_type: ValueType
+
+    def __init__(
+        self,
+        base: Endpoint,
+        field_path: tuple[str, ...],
+        resolved_type: ValueType | str,
+    ) -> None:
+        object.__setattr__(self, "base", base)
+        object.__setattr__(self, "field_path", field_path)
+        object.__setattr__(
+            self,
+            "resolved_type",
+            coerce_value_type_input(resolved_type, context="FieldResolution.resolved_type"),
+        )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class ValueTypeInfo:
     """Resolved value type of a graph endpoint (``shape is None`` means scalar)."""
 
-    type_name: str
+    value_type: ValueType
     shape: tuple[int, ...] | None
+
+    def __init__(self, value_type: ValueType | str, shape: tuple[int, ...] | None) -> None:
+        object.__setattr__(
+            self,
+            "value_type",
+            coerce_value_type_input(value_type, context="ValueTypeInfo.value_type"),
+        )
+        object.__setattr__(self, "shape", shape)
 
     @property
     def is_tensor(self) -> bool:
@@ -93,6 +128,9 @@ class ValidatedGraph:
     registry: NodeRegistry
     field_resolutions: Mapping[int, FieldResolution]
     node_output_types: Mapping[tuple[int, str], ValueTypeInfo]
+    resolved_nttp_args: Mapping[int, Mapping[str, StructuralValue]] = field(default_factory=dict)
+    resolved_port_types: Mapping[tuple[int, str], ValueType] = field(default_factory=dict)
+    external_types: Mapping[str, ValueType] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -101,6 +139,17 @@ class ValidatedGraph:
         object.__setattr__(
             self, "node_output_types", MappingProxyType(dict(self.node_output_types))
         )
+        object.__setattr__(
+            self,
+            "resolved_nttp_args",
+            MappingProxyType(
+                {nid: MappingProxyType(dict(args)) for nid, args in self.resolved_nttp_args.items()}
+            ),
+        )
+        object.__setattr__(
+            self, "resolved_port_types", MappingProxyType(dict(self.resolved_port_types))
+        )
+        object.__setattr__(self, "external_types", MappingProxyType(dict(self.external_types)))
 
 
 def _compute_known_min_byte_sizes(registry: NodeRegistry) -> dict[str, int | None]:
@@ -143,17 +192,31 @@ def _compute_known_min_byte_sizes(registry: NodeRegistry) -> dict[str, int | Non
 
 
 class _GraphValidator:
-    """Flat stateful validator executing structural, typing, and wiring checks."""
+    """Flat stateful validator executing contract, structural, typing, and wiring checks."""
 
-    def __init__(self, snapshot: GraphSnapshot, registry: NodeRegistry) -> None:
+    def __init__(
+        self,
+        snapshot: GraphSnapshot,
+        registry: NodeRegistry,
+        *,
+        require_contracts: bool = False,
+    ) -> None:
         self.snapshot = snapshot
         self.registry = registry
+        self.require_contracts = require_contracts
+        self.types_by_name = registry.spec.type_map()
         self.known_min_byte_sizes = _compute_known_min_byte_sizes(registry)
+        self.external_types: dict[str, ValueType] = {}
         self.node_output_types: dict[tuple[int, str], ValueTypeInfo] = {}
         self.node_event_outputs: set[tuple[int, str]] = set()
         self.field_resolutions: dict[int, FieldResolution] = {}
+        self.resolved_nttp_args: dict[int, Mapping[str, StructuralValue]] = {}
+        self.resolved_port_types: dict[tuple[int, str], ValueType] = {}
 
     def run(self) -> ValidatedGraph:
+        # Boundary 1: verify originating contracts against the independent C++ registry BEFORE
+        # interpreting any template arguments or resolving any ports.
+        self._verify_contracts()
         self._validate_externals()
         self._validate_metadata_and_trigger_groups()
         topo_order = self._validate_refs_and_toposort()
@@ -168,7 +231,9 @@ class _GraphValidator:
                     raise GraphValidationError(
                         f"invalid structural constant type {node.type!r}", node_id=nid
                     )
-                self.node_output_types[(nid, "output")] = ValueTypeInfo(node.type, None)
+                self.node_output_types[(nid, "output")] = ValueTypeInfo(
+                    ValueType.plain(node.type), None
+                )
             elif isinstance(node, FieldAccess):
                 self._validate_field_access(nid, node)
             elif isinstance(node, TensorIndex):
@@ -188,7 +253,69 @@ class _GraphValidator:
             registry=self.registry,
             field_resolutions=self.field_resolutions,
             node_output_types=self.node_output_types,
+            resolved_nttp_args=self.resolved_nttp_args,
+            resolved_port_types=self.resolved_port_types,
+            external_types=self.external_types,
         )
+
+    # ------------------------------------------------------------------
+    # Boundary 1: Structural contract verification
+    # ------------------------------------------------------------------
+
+    def _verify_contracts(self) -> None:
+        if self.snapshot.contracts.is_empty and not self.require_contracts:
+            return
+        used_types: set[str] = set()
+        used_nodes: set[str] = set()
+        for ext in self.snapshot.externals:
+            used_types.add(ext.value_type.family)
+        for out_decl in self.snapshot.outputs:
+            used_types.add(out_decl.value_type.family)
+        for node in self.snapshot.nodes.values():
+            if isinstance(node, NodeCall):
+                used_nodes.add(node.definition)
+                if (nc := self.snapshot.contracts.nodes.get(node.definition)) is not None:
+                    for m in nc.methods:
+                        for p in m.ports:
+                            if p.kind != "param":
+                                used_types.add(p.type)
+                if (nd := self.registry.nodes.get(node.definition)) is not None:
+                    for m_spec in nd.methods:
+                        for p_spec in m_spec.ports:
+                            if not p_spec.is_param:
+                                used_types.add(p_spec.type)
+            elif isinstance(node, FieldAccess):
+                used_types.add(node.field_type.family)
+            elif isinstance(
+                node, (TensorIndex, TensorSlice, TensorGather, TensorReshape, TensorTranspose)
+            ):
+                used_types.add(node.element_type.family)
+
+        # Transitive closure over struct field types.
+        worklist = list(used_types)
+        while worklist:
+            tname = worklist.pop()
+            if (tc := self.snapshot.contracts.types.get(tname)) is not None:
+                for f in tc.fields:
+                    if f.type not in used_types:
+                        used_types.add(f.type)
+                        worklist.append(f.type)
+            if (td := self.registry.types.get(tname)) is not None:
+                for f in td.fields:
+                    if f.type not in used_types:
+                        used_types.add(f.type)
+                        worklist.append(f.type)
+
+        try:
+            verify_family_contracts(
+                self.snapshot.contracts,
+                self.registry.spec,
+                used_types=used_types,
+                used_nodes=used_nodes,
+                require_all=self.require_contracts,
+            )
+        except ContractMismatchError as exc:
+            raise GraphValidationError(str(exc)) from exc
 
     # ------------------------------------------------------------------
     # Shape & storage helpers
@@ -199,7 +326,7 @@ class _GraphValidator:
         elem_count: int,
         *,
         shape_desc: object,
-        type_name: str,
+        value_type: ValueType,
         context: str,
         node_id: int | None = None,
         port: str | None = None,
@@ -211,10 +338,10 @@ class _GraphValidator:
                 node_id=node_id,
                 port=port,
             )
-        byte_size = self.known_min_byte_sizes.get(type_name)
+        byte_size = self.known_min_byte_sizes.get(value_type.family)
         if byte_size is not None and elem_count * byte_size > PTRDIFF_MAX:
             raise GraphValidationError(
-                f"{context} tensor shape {shape_desc!r} of type {type_name!r} "
+                f"{context} tensor shape {shape_desc!r} of type {value_type.format_display()!r} "
                 f"({elem_count} elements * {byte_size} bytes = {elem_count * byte_size} bytes) "
                 f"exceeds PTRDIFF_MAX ({PTRDIFF_MAX})",
                 node_id=node_id,
@@ -225,7 +352,7 @@ class _GraphValidator:
         self,
         shape: tuple[int, ...],
         *,
-        type_name: str,
+        value_type: ValueType,
         context: str,
         node_id: int | None = None,
         port: str | None = None,
@@ -247,7 +374,7 @@ class _GraphValidator:
         self._check_elem_and_byte_bounds(
             elem_count,
             shape_desc=shape,
-            type_name=type_name,
+            value_type=value_type,
             context=context,
             node_id=node_id,
             port=port,
@@ -258,6 +385,8 @@ class _GraphValidator:
         self,
         port_spec: PortSpec,
         *,
+        resolved_shape: tuple[int, ...] | None,
+        value_type: ValueType,
         context: str,
         node_id: int,
         port: str,
@@ -273,62 +402,36 @@ class _GraphValidator:
                 node_id=node_id,
                 port=port,
             )
-        if port_spec.dims is not None:
-            if len(port_spec.dims) not in (1, 2):
-                raise GraphValidationError(
-                    f"{context} tensor port dims must have rank 1 or 2, got {port_spec.dims!r}",
-                    node_id=node_id,
-                    port=port,
-                )
-            if port_spec.ndim is not None and len(port_spec.dims) != port_spec.ndim:
-                raise GraphValidationError(
-                    f"{context} tensor port declares ndim={port_spec.ndim} but dims has length "
-                    f"{len(port_spec.dims)}",
-                    node_id=node_id,
-                    port=port,
-                )
-            known_prod = 1
-            for d in port_spec.dims:
-                if d is None:
-                    continue
-                if isinstance(d, bool) or not isinstance(d, int) or d < 1:
-                    raise GraphValidationError(
-                        f"{context} tensor port static dimensions must be ints >= 1, "
-                        f"got {port_spec.dims!r}",
-                        node_id=node_id,
-                        port=port,
-                    )
-                known_prod *= d
-            self._check_elem_and_byte_bounds(
-                known_prod,
-                shape_desc=port_spec.dims,
-                type_name=port_spec.type,
-                context=context,
-                node_id=node_id,
-                port=port,
-            )
-        if port_spec.dims is None or any(not isinstance(d, int) for d in port_spec.dims):
+        if resolved_shape is None:
             raise GraphValidationError(
                 f"active tensor {context} is missing a complete concrete static shape "
                 f"(got dims={port_spec.dims!r})",
                 node_id=node_id,
                 port=port,
             )
-        concrete = tuple(d for d in port_spec.dims if isinstance(d, int))
+        if port_spec.ndim is not None and len(resolved_shape) != port_spec.ndim:
+            raise GraphValidationError(
+                f"{context} tensor port declares ndim={port_spec.ndim} but resolved shape has "
+                f"rank {len(resolved_shape)}",
+                node_id=node_id,
+                port=port,
+            )
         self._validate_tensor_shape(
-            concrete,
-            type_name=port_spec.type,
+            resolved_shape,
+            value_type=value_type,
             context=context,
             node_id=node_id,
             port=port,
         )
-        return concrete
+        return resolved_shape
 
     def _check_port_shape_constraints(
         self,
         shape: tuple[int, ...],
         port_spec: PortSpec,
         *,
+        resolved_shape: tuple[int, ...] | None,
+        resolved_nttp: Mapping[str, StructuralValue] = MappingProxyType({}),
         context: str,
         node_id: int,
         port: str,
@@ -348,13 +451,33 @@ class _GraphValidator:
                     port=port,
                 )
             for axis, (actual, expected) in enumerate(zip(shape, port_spec.dims, strict=True)):
-                if expected is not None and actual != expected:
+                if isinstance(expected, int) and actual != expected:
                     raise GraphValidationError(
                         f"{context} expects dim[{axis}] == {expected} "
                         f"(dims={port_spec.dims!r}), got shape {shape!r}",
                         node_id=node_id,
                         port=port,
                     )
+                if isinstance(expected, str):
+                    bound_sv = resolved_nttp.get(expected)
+                    if (
+                        isinstance(bound_sv, StructuralScalar)
+                        and isinstance(bound_sv.value, int)
+                        and not isinstance(bound_sv.value, bool)
+                        and actual != bound_sv.value
+                    ):
+                        raise GraphValidationError(
+                            f"{context} expects dim[{axis}] == {bound_sv.value} "
+                            f"(from {expected!r} in dims={port_spec.dims!r}), got shape {shape!r}",
+                            node_id=node_id,
+                            port=port,
+                        )
+        if resolved_shape is not None and shape != resolved_shape:
+            raise GraphValidationError(
+                f"{context} expects resolved shape {resolved_shape!r}, got shape {shape!r}",
+                node_id=node_id,
+                port=port,
+            )
 
     # ------------------------------------------------------------------
     # Link resolution & shared link checks
@@ -369,7 +492,7 @@ class _GraphValidator:
     ) -> ValueTypeInfo:
         if isinstance(ep, ExternalRef):
             ext = self.snapshot.externals_by_name[ep.name]
-            return ValueTypeInfo(type_name=ext.type_name, shape=ext.shape)
+            return ValueTypeInfo(value_type=self.external_types[ep.name], shape=ext.shape)
         info = self.node_output_types.get((ep.node_id, ep.port))
         if info is None:
             raise GraphValidationError(
@@ -403,7 +526,7 @@ class _GraphValidator:
     def _check_scalar_link(
         self,
         link: Link,
-        expected_type: str,
+        expected_type: ValueType,
         *,
         label: str,
         node_id: int | None,
@@ -416,9 +539,10 @@ class _GraphValidator:
                 node_id=node_id,
                 port=port,
             )
-        if info.type_name != expected_type:
+        if info.value_type != expected_type:
             raise GraphValidationError(
-                f"{label} expects type {expected_type!r}, got {info.type_name!r}",
+                f"{label} expects type {expected_type.format_display()!r}, "
+                f"got {info.value_type.format_display()!r}",
                 node_id=node_id,
                 port=port,
             )
@@ -435,7 +559,8 @@ class _GraphValidator:
     ) -> None:
         if src_info.shape is None:
             raise GraphValidationError(
-                f"{context} requires a tensor source, got scalar of type {src_info.type_name!r}",
+                f"{context} requires a tensor source, got scalar of type "
+                f"{src_info.value_type.format_display()!r}",
                 node_id=node_id,
                 port=port,
             )
@@ -454,12 +579,15 @@ class _GraphValidator:
         link: Link,
         wired_shape: tuple[int, ...],
         *,
+        expected_type: ValueType,
+        resolved_shape: tuple[int, ...] | None,
+        resolved_nttp: Mapping[str, StructuralValue] = MappingProxyType({}),
         label: str,
         node_id: int,
     ) -> None:
         self._validate_tensor_shape(
             wired_shape,
-            type_name=port_spec.type,
+            value_type=expected_type,
             context=label,
             node_id=node_id,
             port=pname,
@@ -468,27 +596,43 @@ class _GraphValidator:
         self._check_tensor_source_shape(
             src_info, wired_shape, context=label, node_id=node_id, port=pname
         )
-        if src_info.type_name != port_spec.type:
+        if src_info.value_type != expected_type:
             raise GraphValidationError(
-                f"{label} expects element type {port_spec.type!r}, got {src_info.type_name!r}",
+                f"{label} expects element type {expected_type.format_display()!r}, "
+                f"got {src_info.value_type.format_display()!r}",
                 node_id=node_id,
                 port=pname,
             )
         self._check_port_shape_constraints(
-            wired_shape, port_spec, context=label, node_id=node_id, port=pname
+            wired_shape,
+            port_spec,
+            resolved_shape=resolved_shape,
+            resolved_nttp=resolved_nttp,
+            context=label,
+            node_id=node_id,
+            port=pname,
         )
+
+    def _validate_concrete_type(
+        self, value_type: ValueType, *, context: str, node_id: int | None = None
+    ) -> ValueType:
+        try:
+            return validate_value_type(value_type, self.types_by_name, context=context)
+        except (TypeError, ValueError) as exc:
+            raise GraphValidationError(f"{context}: {exc}", node_id=node_id) from exc
 
     def _validate_unary_tensor_source(
         self,
         source: TensorSpec,
-        element_type: str,
+        element_type: ValueType,
         *,
         label: str,
         node_id: int,
-    ) -> int:
+    ) -> tuple[int, ValueType]:
+        bound_elem = self._validate_concrete_type(element_type, context=label, node_id=node_id)
         elem_count = self._validate_tensor_shape(
             source.shape,
-            type_name=element_type,
+            value_type=bound_elem,
             context=f"{label} source",
             node_id=node_id,
         )
@@ -496,13 +640,13 @@ class _GraphValidator:
         self._check_tensor_source_shape(
             src_info, source.shape, context=label, node_id=node_id, port=None
         )
-        if element_type not in self.registry.types or src_info.type_name != element_type:
+        if src_info.value_type != bound_elem:
             raise GraphValidationError(
-                f"{label} element_type {element_type!r} does not match source type "
-                f"{src_info.type_name!r}",
+                f"{label} element_type {bound_elem.format_display()!r} does not match source type "
+                f"{src_info.value_type.format_display()!r}",
                 node_id=node_id,
             )
-        return elem_count
+        return elem_count, bound_elem
 
     # ------------------------------------------------------------------
     # Graph-level checks
@@ -510,14 +654,14 @@ class _GraphValidator:
 
     def _validate_externals(self) -> None:
         for ext in self.snapshot.externals:
-            if ext.type_name not in self.registry.types:
-                raise GraphValidationError(
-                    f"external {ext.name!r} references unknown type {ext.type_name!r}"
-                )
+            bound_vt = self._validate_concrete_type(
+                ext.value_type, context=f"external {ext.name!r}"
+            )
+            self.external_types[ext.name] = bound_vt
             if ext.shape is not None:
                 self._validate_tensor_shape(
                     ext.shape,
-                    type_name=ext.type_name,
+                    value_type=bound_vt,
                     context=f"external {ext.name!r}",
                 )
 
@@ -692,12 +836,13 @@ class _GraphValidator:
         node: NodeCall,
         expected_reads: Mapping[str, PortSpec],
         ports: NodeCallPortMaps,
+        resolved: ResolvedFamilyCall,
     ) -> None:
         """Type- and shape-check every scalar, event, tensor, and aggregate input link."""
         for pname, link in ports.inputs.items():
             self._check_scalar_link(
                 link,
-                expected_reads[pname].type,
+                resolved.port_types[pname],
                 label=f"scalar port {pname!r} on {node.definition!r}",
                 node_id=nid,
                 port=pname,
@@ -713,7 +858,7 @@ class _GraphValidator:
                 )
             self._check_scalar_link(
                 ev,
-                expected_reads[pname].type,
+                resolved.port_types[pname],
                 label=f"scalar event port {pname!r} on {node.definition!r}",
                 node_id=nid,
                 port=pname,
@@ -725,6 +870,9 @@ class _GraphValidator:
                 expected_reads[pname],
                 tspec.ref,
                 tspec.shape,
+                expected_type=resolved.port_types[pname],
+                resolved_shape=resolved.port_shapes[pname],
+                resolved_nttp=resolved.nttp_args,
                 label=f"tensor port {pname!r} on {node.definition!r}",
                 node_id=nid,
             )
@@ -742,6 +890,9 @@ class _GraphValidator:
                 expected_reads[pname],
                 tev_spec.ref,
                 tev_spec.shape,
+                expected_type=resolved.port_types[pname],
+                resolved_shape=resolved.port_shapes[pname],
+                resolved_nttp=resolved.nttp_args,
                 label=f"tensor event port {pname!r} on {node.definition!r}",
                 node_id=nid,
             )
@@ -756,7 +907,7 @@ class _GraphValidator:
             for idx, link in enumerate(links):
                 self._check_scalar_link(
                     link,
-                    expected_reads[pname].type,
+                    resolved.port_types[pname],
                     label=f"aggregate port {pname!r}[{idx}] on {node.definition!r}",
                     node_id=nid,
                     port=pname,
@@ -775,6 +926,9 @@ class _GraphValidator:
                     expected_reads[pname],
                     tspec.ref,
                     tspec.shape,
+                    expected_type=resolved.port_types[pname],
+                    resolved_shape=resolved.port_shapes[pname],
+                    resolved_nttp=resolved.nttp_args,
                     label=f"aggregate_tensor port {pname!r}[{idx}] on {node.definition!r}",
                     node_id=nid,
                 )
@@ -784,8 +938,12 @@ class _GraphValidator:
         nid: int,
         node: NodeCall,
         node_def: NodeDef,
+        resolved: ResolvedFamilyCall,
     ) -> None:
         """Validate concrete write shapes and record readable outputs and runtime event ports."""
+        for pname, vt in resolved.port_types.items():
+            self.resolved_port_types[(nid, pname)] = vt
+
         write_shapes: dict[str, tuple[int, ...] | None] = {}
         for method in node_def.methods:
             for pspec in method.ports:
@@ -794,6 +952,8 @@ class _GraphValidator:
                 if pspec.is_tensor:
                     write_shapes[pspec.name] = self._validate_tensor_port_decl(
                         pspec,
+                        resolved_shape=resolved.port_shapes[pspec.name],
+                        value_type=resolved.port_types[pspec.name],
                         context=f"write port {pspec.name!r} on {node.definition!r}",
                         node_id=nid,
                         port=pspec.name,
@@ -807,7 +967,7 @@ class _GraphValidator:
             for pspec in method.ports:
                 if pspec.access == "write":
                     self.node_output_types[(nid, pspec.name)] = ValueTypeInfo(
-                        type_name=pspec.type,
+                        value_type=resolved.port_types[pspec.name],
                         shape=write_shapes[pspec.name],
                     )
 
@@ -818,8 +978,84 @@ class _GraphValidator:
                 if pspec.access == "write" and pspec.is_event:
                     self.node_event_outputs.add((nid, pspec.name))
 
+    def _resolve_node_call_family(
+        self,
+        nid: int,
+        node: NodeCall,
+        node_def: NodeDef,
+        ports: NodeCallPortMaps,
+    ) -> ResolvedFamilyCall:
+        """Resolve explicit + inferred NTTP arguments and concrete port ``ValueType``s/shapes."""
+        provided: dict[str, Any] = {}
+        for key, value in node.nttp_args:
+            if key in provided:
+                raise GraphValidationError(
+                    f"duplicate NTTP argument {key!r} on {node.definition!r}",
+                    node_id=nid,
+                    port=key,
+                )
+            provided[key] = dict(value.fields) if isinstance(value, DecodedParamStruct) else value
+
+        input_types: dict[str, ValueType] = {}
+        input_shapes: dict[str, tuple[int, ...] | None] = {}
+        agg_types: dict[str, list[ValueType]] = {}
+        agg_shapes: dict[str, list[tuple[int, ...]]] = {}
+
+        for pname, link in ports.inputs.items():
+            info = self._resolve_link(link, node_id=nid, port=pname)
+            if info.shape is None:
+                input_types[pname] = info.value_type
+        for pname, ev in ports.events.items():
+            if isinstance(ev, EventRef):
+                info = self._resolve_link(ev, node_id=nid, port=pname)
+                if info.shape is None:
+                    input_types[pname] = info.value_type
+        for pname, tspec in ports.tensor_inputs.items():
+            info = self._resolve_link(tspec.ref, node_id=nid, port=pname)
+            input_types[pname] = info.value_type
+            input_shapes[pname] = tspec.shape
+        for pname, tev_spec in ports.tensor_events.items():
+            if isinstance(tev_spec, EventTensorSpec) and isinstance(tev_spec.ref, EventRef):
+                info = self._resolve_link(tev_spec.ref, node_id=nid, port=pname)
+                input_types[pname] = info.value_type
+                input_shapes[pname] = tev_spec.shape
+        for pname, links in ports.aggregate_inputs.items():
+            member_vts: list[ValueType] = []
+            for link in links:
+                info = self._resolve_link(link, node_id=nid, port=pname)
+                if info.shape is None:
+                    member_vts.append(info.value_type)
+            if member_vts:
+                agg_types[pname] = member_vts
+        for pname, tspecs in ports.aggregate_tensor_inputs.items():
+            member_vts_t: list[ValueType] = []
+            member_shps_t: list[tuple[int, ...]] = []
+            for tspec in tspecs:
+                info = self._resolve_link(tspec.ref, node_id=nid, port=pname)
+                member_vts_t.append(info.value_type)
+                member_shps_t.append(tspec.shape)
+            if member_vts_t:
+                agg_types[pname] = member_vts_t
+                agg_shapes[pname] = member_shps_t
+
+        try:
+            resolved = resolve_node_family(
+                node_def.spec,
+                provided,
+                input_types,
+                input_shapes,
+                self.types_by_name,
+                aggregate_input_types=agg_types,
+                aggregate_input_shapes=agg_shapes,
+            )
+        except (TypeError, ValueError) as exc:
+            raise GraphValidationError(str(exc), node_id=nid) from exc
+        if resolved.nttp_args:
+            self.resolved_nttp_args[nid] = MappingProxyType(dict(resolved.nttp_args))
+        return resolved
+
     def _validate_node_call(self, nid: int, node: NodeCall) -> None:
-        # 1. Resolve definition and validate params.
+        # 1. Resolve definition and check params/map_variant.
         node_def: NodeDef | None = self.registry.nodes.get(node.definition)
         if node_def is None:
             raise GraphValidationError(
@@ -840,7 +1076,7 @@ class _GraphValidator:
                 f"node {node.definition!r} requires params", node_id=nid
             )
 
-        # 2. Validate port bucket wiring, all required reads, and input link types/shapes.
+        # 2. Validate port bucket wiring, resolve template family, and check all input links.
         expected_reads = {
             pname: pspec
             for pname, pspec in node_def.all_read_ports().items()
@@ -848,10 +1084,11 @@ class _GraphValidator:
         }
         ports = node_call_port_maps(node, node_id=nid)
         self._check_node_call_buckets(nid, node, expected_reads, ports)
-        self._check_node_call_input_links(nid, node, expected_reads, ports)
+        resolved = self._resolve_node_call_family(nid, node, node_def, ports)
+        self._check_node_call_input_links(nid, node, expected_reads, ports, resolved)
 
         # 3. Validate write shapes and register outputs for downstream consumers.
-        self._register_node_call_outputs(nid, node, node_def)
+        self._register_node_call_outputs(nid, node, node_def, resolved)
 
     def _validate_field_access(self, nid: int, node: FieldAccess) -> None:
         src_info = self._resolve_link(node.source, node_id=nid, port=None)
@@ -861,10 +1098,15 @@ class _GraphValidator:
                 f"{src_info.shape!r}",
                 node_id=nid,
             )
-        src_type = self.registry.types.get(src_info.type_name)
+        src_type = (
+            self.registry.types.get(src_info.value_type.family)
+            if not src_info.value_type.is_parameterized
+            else None
+        )
         if src_type is None or src_type.kind != "struct":
             raise GraphValidationError(
-                f"FieldAccess source type {src_info.type_name!r} is not a registered struct",
+                f"FieldAccess source type {src_info.value_type.format_display()!r} "
+                f"is not a registered struct",
                 node_id=nid,
             )
         field_spec = src_type.get_field(node.field_name)
@@ -873,10 +1115,16 @@ class _GraphValidator:
                 f"struct type {src_type.name!r} has no field {node.field_name!r}",
                 node_id=nid,
             )
-        if node.field_type != field_spec.type:
+        expected_field_vt = ValueType.plain(field_spec.type)
+        bound_field_vt = self._validate_concrete_type(
+            node.field_type,
+            context=f"FieldAccess on {src_type.name}.{node.field_name}",
+            node_id=nid,
+        )
+        if bound_field_vt != expected_field_vt:
             raise GraphValidationError(
                 f"FieldAccess on {src_type.name}.{node.field_name} declares field_type "
-                f"{node.field_type!r}, expected {field_spec.type!r}",
+                f"{bound_field_vt.format_display()!r}, expected {field_spec.type!r}",
                 node_id=nid,
             )
 
@@ -890,21 +1138,21 @@ class _GraphValidator:
             resolution = FieldResolution(
                 base=parent.base,
                 field_path=(*parent.field_path, node.field_name),
-                resolved_type=field_spec.type,
+                resolved_type=expected_field_vt,
             )
         else:
             resolution = FieldResolution(
                 base=src_data,
                 field_path=(node.field_name,),
-                resolved_type=field_spec.type,
+                resolved_type=expected_field_vt,
             )
         self.field_resolutions[nid] = resolution
         self.node_output_types[(nid, "field")] = ValueTypeInfo(
-            type_name=field_spec.type, shape=None
+            value_type=expected_field_vt, shape=None
         )
 
     def _validate_tensor_index(self, nid: int, node: TensorIndex) -> None:
-        self._validate_unary_tensor_source(
+        _, bound_elem = self._validate_unary_tensor_source(
             node.source, node.element_type, label="TensorIndex", node_id=nid
         )
         if len(node.indices) != len(node.source.shape):
@@ -919,11 +1167,11 @@ class _GraphValidator:
                     node_id=nid,
                 )
         self.node_output_types[(nid, "element")] = ValueTypeInfo(
-            type_name=node.element_type, shape=None
+            value_type=bound_elem, shape=None
         )
 
     def _validate_tensor_slice(self, nid: int, node: TensorSlice) -> None:
-        self._validate_unary_tensor_source(
+        _, bound_elem = self._validate_unary_tensor_source(
             node.source, node.element_type, label="TensorSlice", node_id=nid
         )
         if len(node.dims) != len(node.source.shape):
@@ -967,13 +1215,13 @@ class _GraphValidator:
         computed_shape = tuple(computed_dims)
         self._validate_tensor_shape(
             computed_shape,
-            type_name=node.element_type,
+            value_type=bound_elem,
             context="TensorSlice output",
             node_id=nid,
         )
         self._validate_tensor_shape(
             node.output_shape,
-            type_name=node.element_type,
+            value_type=bound_elem,
             context="TensorSlice output_shape",
             node_id=nid,
         )
@@ -984,18 +1232,16 @@ class _GraphValidator:
                 node_id=nid,
             )
         self.node_output_types[(nid, "value")] = ValueTypeInfo(
-            type_name=node.element_type, shape=node.output_shape
+            value_type=bound_elem, shape=node.output_shape
         )
 
     def _validate_tensor_gather(self, nid: int, node: TensorGather) -> None:
-        if node.element_type not in self.registry.types:
-            raise GraphValidationError(
-                f"TensorGather references unknown element_type {node.element_type!r}",
-                node_id=nid,
-            )
+        bound_elem = self._validate_concrete_type(
+            node.element_type, context="TensorGather element_type", node_id=nid
+        )
         expected_count = self._validate_tensor_shape(
             node.shape,
-            type_name=node.element_type,
+            value_type=bound_elem,
             context="TensorGather",
             node_id=nid,
         )
@@ -1008,22 +1254,22 @@ class _GraphValidator:
         for idx, src in enumerate(node.sources):
             self._check_scalar_link(
                 src,
-                node.element_type,
+                bound_elem,
                 label=f"TensorGather source[{idx}]",
                 node_id=nid,
                 port=None,
             )
         self.node_output_types[(nid, "value")] = ValueTypeInfo(
-            type_name=node.element_type, shape=node.shape
+            value_type=bound_elem, shape=node.shape
         )
 
     def _validate_tensor_reshape(self, nid: int, node: TensorReshape) -> None:
-        src_count = self._validate_unary_tensor_source(
+        src_count, bound_elem = self._validate_unary_tensor_source(
             node.source, node.element_type, label="TensorReshape", node_id=nid
         )
         out_count = self._validate_tensor_shape(
             node.shape,
-            type_name=node.element_type,
+            value_type=bound_elem,
             context="TensorReshape target",
             node_id=nid,
         )
@@ -1034,16 +1280,16 @@ class _GraphValidator:
                 node_id=nid,
             )
         self.node_output_types[(nid, "value")] = ValueTypeInfo(
-            type_name=node.element_type, shape=node.shape
+            value_type=bound_elem, shape=node.shape
         )
 
     def _validate_tensor_transpose(self, nid: int, node: TensorTranspose) -> None:
-        self._validate_unary_tensor_source(
+        _, bound_elem = self._validate_unary_tensor_source(
             node.source, node.element_type, label="TensorTranspose", node_id=nid
         )
         self._validate_tensor_shape(
             node.output_shape,
-            type_name=node.element_type,
+            value_type=bound_elem,
             context="TensorTranspose output_shape",
             node_id=nid,
         )
@@ -1065,7 +1311,7 @@ class _GraphValidator:
                 node_id=nid,
             )
         self.node_output_types[(nid, "value")] = ValueTypeInfo(
-            type_name=node.element_type, shape=node.output_shape
+            value_type=bound_elem, shape=node.output_shape
         )
 
     def _validate_outputs(self) -> None:
@@ -1076,14 +1322,13 @@ class _GraphValidator:
             if out_decl.name in seen_names:
                 raise GraphValidationError(f"duplicate output declaration {out_decl.name!r}")
             seen_names.add(out_decl.name)
-            if out_decl.type_name not in self.registry.types:
-                raise GraphValidationError(
-                    f"output {out_decl.name!r} references unknown type {out_decl.type_name!r}"
-                )
+            bound_vt = self._validate_concrete_type(
+                out_decl.value_type, context=f"output {out_decl.name!r}"
+            )
             if out_decl.shape is None:
                 self._check_scalar_link(
                     out_decl.ref,
-                    out_decl.type_name,
+                    bound_vt,
                     label=f"scalar output {out_decl.name!r}",
                     node_id=None,
                     port=out_decl.name,
@@ -1091,15 +1336,15 @@ class _GraphValidator:
             else:
                 self._validate_tensor_shape(
                     out_decl.shape,
-                    type_name=out_decl.type_name,
+                    value_type=bound_vt,
                     context=f"output {out_decl.name!r}",
                     port=out_decl.name,
                 )
                 src_info = self._resolve_link(out_decl.ref, node_id=None, port=out_decl.name)
-                if src_info.type_name != out_decl.type_name:
+                if src_info.value_type != bound_vt:
                     raise GraphValidationError(
-                        f"output {out_decl.name!r} expects type {out_decl.type_name!r}, "
-                        f"got {src_info.type_name!r}",
+                        f"output {out_decl.name!r} expects type {bound_vt.format_display()!r}, "
+                        f"got {src_info.value_type.format_display()!r}",
                         port=out_decl.name,
                     )
                 self._check_tensor_source_shape(
@@ -1111,6 +1356,11 @@ class _GraphValidator:
                 )
 
 
-def validate_graph(snapshot: GraphSnapshot, registry: NodeRegistry) -> ValidatedGraph:
-    """Validate every node, external, output, and trigger group in ``snapshot`` before DCE."""
-    return _GraphValidator(snapshot, registry).run()
+def validate_graph(
+    snapshot: GraphSnapshot,
+    registry: NodeRegistry,
+    *,
+    require_contracts: bool = False,
+) -> ValidatedGraph:
+    """Validate contracts, nodes, externals, outputs, and trigger groups before DCE."""
+    return _GraphValidator(snapshot, registry, require_contracts=require_contracts).run()

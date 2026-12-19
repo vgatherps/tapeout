@@ -2,25 +2,105 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from pprint import pformat
+from textwrap import fill
+from typing import Any
+
 from tapeout.codegen.params_gen import PARAM_PYTHON_TYPE
 from tapeout.codegen.registry import (
     NodeSpec,
+    ParamBounds,
     RegistrySpec,
     ResolvedNodePorts,
+    TypeSpec,
     docstring_literal,
     require_module_path,
     resolve_node_ports,
+    validate_python_bindings,
 )
+
+
+def _format_literal(obj: Any, *, indent: int = 0) -> str:
+    """Format a Python literal across lines so generated code stays <= 100 chars."""
+    width = max(40, 88 - indent)
+    raw = pformat(obj, width=width, sort_dicts=False)
+    if indent == 0 or "\n" not in raw:
+        return raw
+    pad = " " * indent
+    first, *rest = raw.splitlines()
+    return "\n".join([first, *(pad + line for line in rest)])
 
 
 def _outputs_class_name(node_name: str) -> str:
     return f"{node_name}Outputs"
 
 
+def _bounds_dict(bounds: ParamBounds | None) -> dict[str, Any] | None:
+    if bounds is None:
+        return None
+    return bounds.model_dump(mode="python", exclude_none=True)
+
+
+def node_needs_family_resolution(node: NodeSpec, ports: ResolvedNodePorts) -> bool:
+    """Return True if a node factory requires runtime family/shape resolution."""
+    if node.nttp_params:
+        return True
+    for p in (*ports.scalar_inputs, *ports.tensor_inputs, *ports.event_inputs, *ports.outputs):
+        if p.type_args or p.is_tensor:
+            return True
+    return False
+
+
+def render_family_types_block(registry: RegistrySpec) -> str:
+    """Render module-level ``_to_TYPE_SPECS`` table for family resolution and contract recording."""
+    lines = ["_to_TYPE_SPECS = {"]
+    for t in registry.types:
+        payload = _format_literal(t.model_dump(mode="python", exclude_none=True), indent=8)
+        lines.append(f"    {t.name!r}: _to_rt.load_type_spec(")
+        lines.append(f"        {payload}")
+        lines.append("    ),")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def _escape_doc_line(text: str) -> str:
+    escaped = text.replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
+    return escaped.replace("\r", "\\r").replace("\n", "\\n")
+
+
+def _node_docstring_block(node: NodeSpec, ports: ResolvedNodePorts) -> str:
+    base = node.doc or f"Create a `{node.name}` node (`{node.cpp_type}`)."
+    notes: list[str] = []
+    if ports.explicit_nttp_params:
+        names = ", ".join(f"`{p.name}`" for p in ports.explicit_nttp_params)
+        notes.append(
+            f"Compile-time template parameter(s) (changing requires recompilation): {names}."
+        )
+    if ports.inferred_nttp_params:
+        names = ", ".join(f"`{p.name}`" for p in ports.inferred_nttp_params)
+        notes.append(f"Inferred compile-time template parameter(s): {names}.")
+    if node.params is not None and ports.param_port_name is not None and node.nttp_params:
+        notes.append(
+            f"Runtime parameter (can change at board creation without recompilation): "
+            f"`{ports.param_port_name}`."
+        )
+    if not notes:
+        return f"    {docstring_literal(base)}"
+    lines: list[str] = [f'    """{_escape_doc_line(base)}']
+    for note in notes:
+        lines.append("")
+        for wrapped in fill(_escape_doc_line(note), width=88).splitlines():
+            lines.append(f"    {wrapped}")
+    lines.append('    """')
+    return "\n".join(lines)
+
+
 def render_node_block(
     node: NodeSpec,
     ports: ResolvedNodePorts,
     type_py_names: dict[str, str],
+    types_by_name: Mapping[str, TypeSpec],
 ) -> tuple[str, list[str]]:
     """Render a node's factory function (and ``Outputs`` class if multi-output).
 
@@ -28,6 +108,16 @@ def render_node_block(
     """
     blocks: list[str] = []
     exports: list[str] = []
+    use_family = node_needs_family_resolution(node, ports)
+
+    node_payload = node.model_dump(mode="python", exclude_none=True)
+    payload = _format_literal(node_payload, indent=4)
+    blocks.append(
+        f"_to_NODE_SPEC_{node.name} = _to_rt.load_node_spec(\n    {payload}\n)\n"
+        f"_to_NODE_CONTRACTS_{node.name} = _to_rt.precompute_node_contracts(\n"
+        f"    _to_NODE_SPEC_{node.name}, _to_TYPE_CONTRACTS\n"
+        f")"
+    )
 
     is_multi = len(ports.outputs) > 1
     if is_multi:
@@ -49,6 +139,15 @@ def render_node_block(
                         f"        return self._cached_event_scalar({out.name!r}, {py_t})",
                     ]
                 )
+            elif out.kind == "tensor":
+                cls_lines.extend(
+                    [
+                        "",
+                        "    @_to_b.property",
+                        f"    def {out.name}(self) -> _to.Tensor[{py_t}]:",
+                        f"        return self._cached_tensor({out.name!r}, {py_t})",
+                    ]
+                )
             else:
                 cls_lines.extend(
                     [
@@ -63,8 +162,15 @@ def render_node_block(
     arg_params: list[str] = []
     for p in ports.scalar_inputs:
         arg_params.append(f"{p.name}: {type_py_names[p.type]}")
+    for p in ports.tensor_inputs:
+        arg_params.append(f"{p.name}: _to.Tensor[{type_py_names[p.type]}]")
     for p in ports.event_inputs:
         arg_params.append(f"{p.name}: {type_py_names[p.type]}[_to.Event]")
+    for np_spec in ports.explicit_nttp_params:
+        if np_spec.is_struct:
+            arg_params.append(f"{np_spec.name}: {np_spec.python_struct_name}")
+        else:
+            arg_params.append(f"{np_spec.name}: {PARAM_PYTHON_TYPE[np_spec.type]}")
     if node.params is not None:
         if ports.param_port_name is None:
             raise ValueError(f"node '{node.name}' params missing resolved param_port_name")
@@ -78,12 +184,17 @@ def render_node_block(
     elif len(ports.outputs) == 1:
         only = ports.outputs[0]
         py_t = type_py_names[only.type]
-        ret_type = f"{py_t}[_to.Event]" if only.kind == "event" else py_t
+        if only.kind == "event":
+            ret_type = f"{py_t}[_to.Event]"
+        elif only.kind == "tensor":
+            ret_type = f"_to.Tensor[{py_t}]"
+        else:
+            ret_type = py_t
     else:
         ret_type = _outputs_class_name(node.name)
 
     exports.append(node.name)
-    doc = node.doc or f"Create a `{node.name}` node (`{node.cpp_type}`)."
+    doc_block = _node_docstring_block(node, ports)
     if len(arg_params) == 1:
         sig_lines = [
             f"    {arg_params[0]},",
@@ -100,7 +211,7 @@ def render_node_block(
         f"def {node.name}(",
         *sig_lines,
         f") -> {ret_type}:",
-        f"    {docstring_literal(doc)}",
+        doc_block,
     ]
 
     checks: list[str] = []
@@ -108,14 +219,83 @@ def render_node_block(
         checks.append(f"({p.name!r}, {p.name}, {type_py_names[p.type]}, False)")
     for p in ports.event_inputs:
         checks.append(f"({p.name!r}, {p.name}, {type_py_names[p.type]}, True)")
-    if checks:
+    tensor_checks: list[str] = [
+        f"({p.name!r}, {p.name}, {type_py_names[p.type]})" for p in ports.tensor_inputs
+    ]
+    if checks or tensor_checks:
         fn_lines.append("    _to_g = _to_rt.validate_and_resolve_graph(")
         fn_lines.append("        graph,")
         for c in checks:
             fn_lines.append(f"        {c},")
+        if tensor_checks:
+            fn_lines.append("        tensor_ports=(")
+            for tc in tensor_checks:
+                fn_lines.append(f"            {tc},")
+            fn_lines.append("        ),")
         fn_lines.append("    )")
     else:
         fn_lines.append("    _to_g = _to_rt.validate_and_resolve_graph(graph)")
+
+    for idx, np_spec in enumerate(ports.explicit_nttp_params):
+        if np_spec.is_struct:
+            fn_lines.extend(
+                [
+                    f"    _to_nttp_{idx} = _to_rt.validate_nttp_param(",
+                    f"        {np_spec.name!r},",
+                    f"        {np_spec.name},",
+                    f"        {np_spec.python_struct_name},",
+                    f"        _to_NODE_SPEC_{node.name},",
+                    "    )",
+                ]
+            )
+        else:
+            bdict = _bounds_dict(np_spec.bounds)
+            if bdict is not None:
+                formatted_bounds = _format_literal(bdict, indent=8)
+                fn_lines.extend(
+                    [
+                        f"    _to_nttp_{idx} = _to_rt.validate_nttp_param(",
+                        f"        {np_spec.name!r},",
+                        f"        {np_spec.name},",
+                        f"        {np_spec.type!r},",
+                        f"        bounds={formatted_bounds},",
+                        "    )",
+                    ]
+                )
+            else:
+                fn_lines.append(
+                    f"    _to_nttp_{idx} = _to_rt.validate_nttp_param("
+                    f"{np_spec.name!r}, {np_spec.name}, {np_spec.type!r})"
+                )
+
+    if use_family:
+        explicit_entries = [
+            f"{np_spec.name!r}: _to_nttp_{idx}"
+            for idx, np_spec in enumerate(ports.explicit_nttp_params)
+        ]
+        in_type_entries = [
+            *(f"{p.name!r}: {p.name}.value_type" for p in ports.scalar_inputs),
+            *(f"{p.name!r}: {p.name}.value_type" for p in ports.event_inputs),
+            *(f"{p.name!r}: {p.name}.element_value_type" for p in ports.tensor_inputs),
+        ]
+        in_shape_entries = [f"{p.name!r}: {p.name}.shape" for p in ports.tensor_inputs]
+
+        def _fmt_dict(entries: list[str]) -> list[str]:
+            if not entries:
+                return ["        {},"]
+            return ["        {", *(f"            {e}," for e in entries), "        },"]
+
+        fn_lines.extend(
+            [
+                "    _to_fam = _to_rt.resolve_family_call(",
+                f"        _to_NODE_SPEC_{node.name},",
+                "        _to_TYPE_SPECS,",
+                *_fmt_dict(explicit_entries),
+                *_fmt_dict(in_type_entries),
+                *_fmt_dict(in_shape_entries),
+                "    )",
+            ]
+        )
 
     if node.params is not None:
         assert ports.param_port_name is not None
@@ -127,6 +307,16 @@ def render_node_block(
             f"    _to_params = _to_rt.validate_param({pname!r}, {pname}, {expected_expr})"
         )
 
+    fn_lines.extend(
+        [
+            "    _to_rt.record_contracts(",
+            "        _to_g,",
+            f"        _to_NODE_CONTRACTS_{node.name}[1],",
+            f"        _to_NODE_CONTRACTS_{node.name}[0],",
+            "    )",
+        ]
+    )
+
     fn_lines.append("    _to_nid = _to_g.add_node(")
     fn_lines.append("        _to.NodeCall(")
     fn_lines.append(f"            definition={node.name!r},")
@@ -135,12 +325,22 @@ def render_node_block(
         for p in ports.scalar_inputs:
             fn_lines.append(f"                ({p.name!r}, _to_data_of({p.name}.ref)),")
         fn_lines.append("            ),")
+    if ports.tensor_inputs:
+        fn_lines.append("            tensor_inputs=(")
+        for p in ports.tensor_inputs:
+            fn_lines.append(f"                ({p.name!r}, {p.name}.materialize()),")
+        fn_lines.append("            ),")
     if ports.event_inputs:
         fn_lines.append("            events=(")
         for p in ports.event_inputs:
             fn_lines.append(
                 f"                ({p.name!r}, _to_rt.as_event_ref({p.name!r}, {p.name})),"
             )
+        fn_lines.append("            ),")
+    if ports.explicit_nttp_params:
+        fn_lines.append("            nttp_args=(")
+        for idx, np_spec in enumerate(ports.explicit_nttp_params):
+            fn_lines.append(f"                ({np_spec.name!r}, _to_nttp_{idx}),")
         fn_lines.append("            ),")
     if node.params is not None:
         fn_lines.append("            params=_to_params,")
@@ -152,10 +352,52 @@ def render_node_block(
     elif len(ports.outputs) == 1:
         only = ports.outputs[0]
         py_t = type_py_names[only.type]
-        helper = "_to.event_scalar" if only.kind == "event" else "_to.output_scalar"
-        fn_lines.append(f"    return {helper}(_to_g, _to_nid, {only.name!r}, {py_t})")
+        if only.kind == "tensor":
+            fn_lines.append(f"    _to_shape = _to_fam.port_shapes[{only.name!r}]")
+            fn_lines.append("    assert _to_shape is not None")
+            fn_lines.extend(
+                [
+                    "    return _to_rt.output_tensor(",
+                    f"        _to_g, _to_nid, {only.name!r}, {py_t}, _to_shape,",
+                    f"        element_value_type=_to_fam.port_types[{only.name!r}],",
+                    "    )",
+                ]
+            )
+        else:
+            helper = "_to.event_scalar" if only.kind == "event" else "_to.output_scalar"
+            if types_by_name[only.type].is_parameterized:
+                fn_lines.extend(
+                    [
+                        f"    return {helper}(",
+                        f"        _to_g, _to_nid, {only.name!r}, {py_t},",
+                        f"        value_type=_to_fam.port_types[{only.name!r}],",
+                        "    )",
+                    ]
+                )
+            else:
+                fn_lines.append(f"    return {helper}(_to_g, _to_nid, {only.name!r}, {py_t})")
     else:
-        fn_lines.append(f"    return {_outputs_class_name(node.name)}(_to_g, _to_nid)")
+        if use_family:
+            for out in ports.outputs:
+                if out.kind == "tensor":
+                    fn_lines.append(
+                        f"    _to_g.record_output_type("
+                        f"_to_nid, {out.name!r}, _to_fam.port_types[{out.name!r}])"
+                    )
+            fn_lines.extend(
+                [
+                    f"    return {_outputs_class_name(node.name)}(",
+                    "        _to_g,",
+                    "        _to_nid,",
+                    "        port_types=_to_fam.port_types,",
+                    "        port_shapes={",
+                    "            k: v for k, v in _to_fam.port_shapes.items() if v is not None",
+                    "        },",
+                    "    )",
+                ]
+            )
+        else:
+            fn_lines.append(f"    return {_outputs_class_name(node.name)}(_to_g, _to_nid)")
 
     blocks.append("\n".join(fn_lines))
     return "\n\n\n".join(blocks), exports
@@ -168,11 +410,13 @@ def generate_nodes_code(
     params_module: str | None = None,
 ) -> str:
     """Generate a standalone Python module defining all node factories in ``registry``."""
+    validate_python_bindings(registry)
     require_module_path(types_module, context="types_module")
     if params_module is not None:
         require_module_path(params_module, context="params_module")
 
-    known_types = {t.name for t in registry.types}
+    types_by_name = registry.type_map()
+    known_types = set(types_by_name)
     type_py_names = {t.name: t.python_name for t in registry.types}
     resolved = [(node, resolve_node_ports(node, known_types)) for node in registry.nodes]
     has_nodes = bool(resolved)
@@ -181,10 +425,13 @@ def generate_nodes_code(
     used_types: set[str] = set()
     used_param_structs: set[str] = set()
     for node, ports in resolved:
-        for p in (*ports.scalar_inputs, *ports.event_inputs, *ports.outputs):
+        for p in (*ports.scalar_inputs, *ports.tensor_inputs, *ports.event_inputs, *ports.outputs):
             used_types.add(type_py_names[p.type])
         if node.params is not None and node.params.is_struct:
             used_param_structs.add(node.params.python_struct_name)
+        for np_spec in ports.explicit_nttp_params:
+            if np_spec.is_struct:
+                used_param_structs.add(np_spec.python_struct_name)
 
     header: list[str] = [
         '"""Generated Tapeout node factories — DO NOT EDIT."""',
@@ -193,7 +440,9 @@ def generate_nodes_code(
     ]
 
     if any(
-        len(ports.outputs) > 1 or (node.params is not None and not node.params.is_struct)
+        len(ports.outputs) > 1
+        or (node.params is not None and not node.params.is_struct)
+        or any(not np_spec.is_struct for np_spec in ports.explicit_nttp_params)
         for node, ports in resolved
     ):
         header.extend(["", "import builtins as _to_b"])
@@ -227,9 +476,16 @@ def generate_nodes_code(
             header.extend([f"from {mod} import (", *(f"    {s}," for s in syms), ")"])
 
     body_blocks = [f'REGISTRY_HASH = "{registry.fingerprint}"']
+    if has_nodes:
+        body_blocks.append(
+            render_family_types_block(registry)
+            + "\n_to_TYPE_CONTRACTS = _to_rt.precompute_type_contracts(\n"
+            + "    (*_to_TYPE_SPECS.values(),)\n"
+            + ")"
+        )
     all_exports = ["REGISTRY_HASH"]
     for node, ports in resolved:
-        code, exports = render_node_block(node, ports, type_py_names)
+        code, exports = render_node_block(node, ports, type_py_names, types_by_name)
         body_blocks.append(code)
         all_exports.extend(exports)
 
