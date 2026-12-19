@@ -12,7 +12,6 @@ from tapeout.emit.bindings import (
     Ref,
 )
 from tapeout.emit.board import emit_board
-from tapeout.ir.nodes import StructuralConstant
 
 __all__ = [
     "BoardSpec",
@@ -23,7 +22,6 @@ __all__ = [
     "Instance",
     "Method",
     "Ref",
-    "StructuralConstant",
     "emit_board",
     "emit_catalog",
 ]

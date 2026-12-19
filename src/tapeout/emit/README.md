@@ -2,7 +2,7 @@
 
 [`emit_board(registry, spec, name="prices")`](board.py) returns a mapping of filenames to C++20 sources, linker export files and a `board.cmake` manifest. Write each board to its own directory. Load the registry with `tapeout.registry.load_registry_schema`. [Binding a board](BINDINGS.md) covers construction order, propagation and runtime groups.
 
-Register `tapeout::RuntimeConstantF32` or `tapeout::RuntimeConstantF64` from `<tapeout/constant.hpp>` for a `value` parameter and an `output` initialized at creation. `StructuralConstant` fixes the value at generation instead. It has no parameter or mutable storage.
+Register `tapeout::RuntimeConstantF32` or `tapeout::RuntimeConstantF64` from `<tapeout/constant.hpp>` for a `value` parameter and an `output` initialized at creation. Register `tapeout::ConstantF32<0.0f>`, `tapeout::ConstantF64<0.0>`, or any templated node declared with `TAPEOUT_TEMPLATE` / `tapeout::Nttp<T, Name>` and `tapeout::ConstOut<T, Name>` to fix values at code generation with no runtime parameter or mutable board storage.
 
 ## Compile and link
 

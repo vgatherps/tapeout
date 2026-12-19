@@ -18,16 +18,53 @@ from tapeout.ir.nodes import (
     FieldAccess,
     NodeCall,
     OutputDecl,
-    StructuralConstant,
     TensorGather,
     TensorIndex,
     TensorSpec,
 )
 from tapeout.ir.refs import EventRef, ExternalRef, OutputRef
 from tapeout.prep import DecodedParamStruct, GraphSnapshot, load_graph_json
-from tapeout.registry import load_registry_schema
+from tapeout.registry import RegistrySpec, load_registry_schema
 from tests.emit import REGISTRY_PATH, compile_cpp
 from tests.prep.builders import import_generated_basic_module
+
+
+def _registry_with_constant_f64() -> RegistrySpec:
+    base_registry = load_registry_schema(REGISTRY_PATH)
+    const_node = load_registry_schema(
+        {
+            "schema_version": 2,
+            "types": [{"name": "F64", "cpp_type": "double", "kind": "builtin"}],
+            "nodes": [
+                {
+                    "name": "ConstantF64",
+                    "cpp_type": "tapeout::ConstantF64",
+                    "cpp_header": "tapeout/constant.hpp",
+                    "has_state": False,
+                    "nttp_params": [
+                        {"name": "value", "cpp_type": "double", "type": "f64"},
+                    ],
+                    "methods": [
+                        {
+                            "kind": "init",
+                            "name": "init",
+                            "is_static": True,
+                            "ports": [
+                                {
+                                    "name": "output",
+                                    "access": "write",
+                                    "kind": "scalar",
+                                    "type": "F64",
+                                    "immutable": True,
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+    ).nodes[0]
+    return base_registry.model_copy(update={"nodes": (*base_registry.nodes, const_node)})
 
 
 def test_end_to_end_generated_dsl_to_compiled_board_live_and_wire(tmp_path: Path) -> None:
@@ -128,7 +165,7 @@ def test_end_to_end_generated_dsl_to_compiled_board_live_and_wire(tmp_path: Path
 
 def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) -> None:
     """FieldAccess chains, tensor externals, TensorIndex, and in-place + copy TensorGather."""
-    registry = load_registry_schema(REGISTRY_PATH)
+    registry = _registry_with_constant_f64()
 
     g = Graph()
     g.declare_tensor_external("books", "BBO", (2,))
@@ -152,14 +189,22 @@ def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) 
             inputs=(("a", OutputRef(bid_px, "field")), ("b", ExternalRef("bias"))),
         )
     )
-    m = import_generated_basic_module(tmp_path)
-    fixed = g.add_constant(2.5, m.F64).unique_name("literal")
-    g.add_output("fixed", fixed)
+    from tapeout.registry.structural import StructuralScalar
+
+    fixed_id = g.add_node(
+        NodeCall(
+            definition="ConstantF64",
+            nttp_args=(("value", StructuralScalar("f64", 2.5)),),
+        )
+    )
+    g.register_unique_name(fixed_id, "literal")
+    fixed_ref = OutputRef(fixed_id, "output")
+    g.add_output_ref("fixed", fixed_ref, type_name="F64")
     gathered = g.add_node(
         TensorGather(
             sources=(
                 OutputRef(summed, "output"), ExternalRef("bias"), OutputRef(bid_px, "field"),
-                fixed.ref, OutputRef(summed, "output"),
+                fixed_ref, OutputRef(summed, "output"),
             ),
             shape=(5,),
             element_type="F64",
@@ -170,7 +215,7 @@ def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) 
 
     spec = lower_board(g, registry)
     assert OutputRef(summed, "output") in spec.in_place
-    assert fixed.ref not in spec.in_place
+    assert fixed_ref not in spec.in_place
     assert not spec.unique_names
     assert spec == lower_board(load_graph_json(g.to_json()), registry)
 
@@ -213,7 +258,7 @@ def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) 
 
 def test_end_to_end_out_of_order_wire_snapshot_and_shared_dso(tmp_path: Path) -> None:
     """Out-of-order wire GraphSnapshot compiles to a shared library and loads via dlopen."""
-    registry = load_registry_schema(REGISTRY_PATH)
+    registry = _registry_with_constant_f64()
 
     x, clk, other = ExternalRef("x"), ExternalRef("clk"), ExternalRef("other")
     pulse = OutputRef(7, "pulse")
@@ -241,7 +286,7 @@ def test_end_to_end_out_of_order_wire_snapshot_and_shared_dso(tmp_path: Path) ->
             8: TensorGather((EventRef(clk, OutputRef(9, "element")),), (1,), "F64"),
             9: TensorIndex(TensorSpec(OutputRef(10, "value"), (1,)), (0,), "F64"),
             10: TensorGather((OutputRef(11, "output"),), (1,), "F64"),
-            11: StructuralConstant("F64", 1.0),
+            11: NodeCall("ConstantF64", nttp_args=(("value", 1.0),)),
             12: TensorIndex(TensorSpec(OutputRef(8, "value"), (1,)), (0,), "F64"),
             13: NodeCall("Pulse", inputs=(("input", OutputRef(12, "element")),)),
         },

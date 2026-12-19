@@ -8,7 +8,7 @@ from types import MappingProxyType
 from typing import Any
 
 from tapeout.emit.storage import Access
-from tapeout.ir.nodes import DecodedParamStruct, StructuralConstant, canonical_structural_value
+from tapeout.ir.nodes import DecodedParamStruct, canonical_structural_value
 from tapeout.ir.refs import Endpoint, ExternalRef, OutputRef, invalid_node_id_message
 from tapeout.registry import (
     U64_MAX,
@@ -104,7 +104,7 @@ class Entry:
 class BoardSpec:
     """Instances in construction order. Calls use schedule IDs; None is a synthetic call."""
 
-    instances: Mapping[int, Instance | StructuralConstant]
+    instances: Mapping[int, Instance]
     externals: Mapping[str, ValueType | str | Buffer]
     buffers: Mapping[BufferRef, Buffer]
     calls: Mapping[NodeId, Method | Copy | None]
@@ -301,9 +301,6 @@ def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, 
         if i is None:
             break
         instance = spec.instances[i]
-        if isinstance(instance, StructuralConstant):
-            ready[Ref(OutputRef(i, "output"))] = True
-            continue
         inputs: set[str] = set()
         writes: dict[Ref, bool] = {}
         for method in board.nodes[i].methods:
@@ -329,12 +326,6 @@ def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, 
         if extra := instance.reads.keys() - inputs:
             raise ValueError(f"unknown inputs on {i}: {sorted(extra)}")
         ready.update(writes)
-
-
-def _check_constant(i: int, constant: StructuralConstant, types: Mapping[str, TypeSpec]) -> None:
-    registered = types.get(constant.type)
-    if registered is None or registered.cpp_type != constant.cpp_type:
-        raise ValueError(f"invalid structural constant type {constant.type!r} at instance {i}")
 
 
 def _check_instance_nttp_args(
@@ -388,7 +379,6 @@ def _bind_calls(
             raise ValueError(f"call {key} has unknown or duplicate runtime method {call}")
         methods[key] = method
         instance = spec.instances[call.instance]
-        assert isinstance(instance, Instance)
         reads: list[OutputRef] = []
         writes: list[OutputRef] = []
         for port in methods[key].ports:
@@ -453,10 +443,6 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
     if len(events) != len(spec.events):
         raise ValueError("multiple events share a trigger")
     for i, instance in spec.instances.items():
-        if isinstance(instance, StructuralConstant):
-            _check_constant(i, instance, types)
-            names[OutputRef(i, "output")] = ValueType.plain(instance.type)
-            continue
         if instance.definition not in definitions:
             raise ValueError(f"unknown node definition {instance.definition!r} at instance {i}")
         nodes[i] = definitions[instance.definition]
