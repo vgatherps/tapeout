@@ -17,6 +17,7 @@ from tapeout import (
     Graph,
     NodeCall,
     NodeOutputs,
+    Scalar,
     Tensor,
     Tensor1D,
     Tensor2D,
@@ -96,6 +97,10 @@ def test_only_original_externals_can_declare_groups() -> None:
     def copy_external(edge: ExternalEdge) -> EventEdge:
         return edge.split()
 
+    def copy_scalar(scalar: Scalar[External]) -> Scalar[Event]:
+        return scalar.split()
+
+    assert copy_scalar(x).trigger_like(clock).ref == x.trigger_like(clock).ref
     assert copy_external(m).ref == m.ref
     alias = x.split().tag("copy")
     assert_type(alias, Price[Event])

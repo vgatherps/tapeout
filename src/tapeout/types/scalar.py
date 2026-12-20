@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Generic, Protocol, TypedDict
+from typing import TYPE_CHECKING, Generic, Protocol, TypedDict, overload
 
 from typing_extensions import TypeVar
 
@@ -121,6 +121,16 @@ class Scalar(Edge[L], Generic[L]):
     @property
     def _to_data(self) -> Endpoint:
         return self._endpoint
+
+    @overload
+    def split(self: Scalar[Event]) -> Scalar[Event]: ...
+
+    @overload
+    def split(self) -> Scalar[Value]: ...
+
+    @abstractmethod
+    def split(self) -> Scalar[Value]:
+        """Keep the scalar payload and any trigger on an independent handle."""
 
     def _split_source(self) -> _ScalarSource[Value]:
         return _ScalarSource(self._endpoint, self._split_binding())
