@@ -101,6 +101,56 @@ def test_ordinary_reads_follow_real_writers_in_each_entry(tmp_path: Path) -> Non
         assert set(plan.all_nodes()) & {y_id, logger, z_id, other, mix} == expected
 
 
+def test_indexed_tensor_outputs_follow_their_own_writer() -> None:
+    sides = ("left", "right")
+    reg = make_registry(
+        node_def(
+            "Pair",
+            *(
+                method(
+                    "event",
+                    f"on_{side}",
+                    port(f"tick_{side}", "read", "event_payload", "Unit"),
+                    port(side, "write", "tensor", "F64", ndim=1, dims=(2,)),
+                    is_static=False,
+                )
+                for side in sides
+            ),
+            has_state=True,
+        ),
+        node_def(
+            "Read",
+            method(
+                "compute", "compute",
+                port("x", "read", "scalar", "F64"),
+                port("out", "write", "scalar", "F64"),
+            ),
+        ),
+    )
+    g = Graph()
+    for side in sides:
+        g.declare_scalar_external(side, "Unit")
+        g.declare_trigger_group(f"{side}_only", [side])
+    events = tuple((f"tick_{s}", EventRef(ExternalRef(s), ExternalRef(s))) for s in sides)
+    pair = g.add_node(NodeCall("Pair", events=events))
+    readers = {}
+    for side in sides:
+        tensor = TensorSpec(OutputRef(pair, side), (2,))
+        index = g.add_node(TensorIndex(tensor, (0,), "F64"))
+        reader = g.add_node(NodeCall("Read", inputs=(("x", OutputRef(index, "element")),)))
+        readers[side] = reader
+        g.add_output_ref(side + "_out", OutputRef(reader, "out"), type_name="F64")
+
+    prepared = prepare_graph(g, reg)
+    sched = lower_schedule(prepared)
+    reader_ids = {side: _runtime_node(sched, reader) for side, reader in readers.items()}
+    for side, reader in readers.items():
+        (call,) = prepared.access_table.calls_for_node(reader)
+        assert call.upstream_reads == (OutputRef(pair, side),)
+        plan = sched.entries[f"{side}_only"].plan
+        assert set(plan.all_nodes()).intersection(reader_ids.values()) == {reader_ids[side]}
+
+
 def test_compute_event_payload_read_does_not_wait_for_firing(tmp_path: Path) -> None:
     m = import_generated_basic_module(tmp_path, "_tapeout_sched_alert")
     with Graph() as g:

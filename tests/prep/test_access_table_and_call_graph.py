@@ -501,6 +501,19 @@ def test_linear_resolution_on_growing_gather_chains_and_fan_out_fan_in() -> None
     assert resolver.resolve_visits < 6 * n
 
 
+def test_repeated_gather_slots_do_not_multiply_consumer_work() -> None:
+    g = Graph()
+    g.declare_tensor_external("m", "F64", (2,))
+    m = ExternalRef("m")
+    index = g.add_node(TensorIndex(TensorSpec(m, (2,)), (0,), "F64"))
+    n = 128
+    buf = g.add_node(TensorGather((OutputRef(index, "element"),) * n, (n,), "F64"))
+    resolver = _TransparentResolver(g.nodes)
+    for _ in range(n):
+        assert resolver.flatten(resolver.resolve_link(OutputRef(buf, "value"))) == (m,)
+    assert resolver.resolve_visits < 4 * n
+
+
 def test_access_table_dense_id_invariant() -> None:
     bad = (
         MethodAccess(

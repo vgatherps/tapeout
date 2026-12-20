@@ -93,14 +93,17 @@ class _TransparentResolver:
     def __init__(self, nodes: Mapping[int, GraphNode]) -> None:
         self._nodes = nodes
         self._memo: dict[int, _DepNode] = {}
-        self._views: dict[int, TensorView] = {}
+        self._views: dict[OutputRef, TensorView] = {}
         self.resolve_visits: int = 0
 
     def _sources(self, node: GraphNode) -> tuple[Endpoint, ...]:
+        if isinstance(node, TensorGather):
+            # A repeated slot needs a copy per destination but only one dependency.
+            return tuple(dict.fromkeys(node.sources))
         if isinstance(node, TensorIndex) and isinstance(base := node.source.ref, OutputRef):
-            if base.node_id not in self._views:
-                self._views[base.node_id] = tensor_view(self._nodes, base)
-            view = self._views[base.node_id]
+            if base not in self._views:
+                self._views[base] = tensor_view(self._nodes, base)
+            view = self._views[base]
             if isinstance(view.source, OutputRef):
                 gather = self._nodes[view.source.node_id]
                 if isinstance(gather, TensorGather):
@@ -156,11 +159,11 @@ class _TransparentResolver:
         stack: list[_DepNode] = [root]
         while stack:
             node = stack.pop()
+            self.resolve_visits += 1
             nid = id(node)
             if nid in seen_ids:
                 continue
             seen_ids.add(nid)
-            self.resolve_visits += 1
             for item in node.items:
                 if item not in seen_items:
                     seen_items.add(item)
