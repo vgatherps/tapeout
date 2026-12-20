@@ -1,59 +1,59 @@
 #pragma once
 
-#include <tapeout/board.h>
+#include <tapeout/board_abi.hpp>
 
 #include <cassert>
-#include <cstdio>
+#include <cstddef>
 #include <cstdlib>
+#include <stdexcept>
 #include <string_view>
 
-inline bool named(tapeout_name actual, std::string_view expected) {
-    return std::string_view(actual.data, actual.size) == expected;
-}
-
-inline const tapeout_descriptor& lookup(std::string_view name) {
-    for (size_t i = 0; i < tapeout_board_count; ++i) {
-        if (named(tapeout_boards[i]->name, name)) return *tapeout_boards[i];
+inline const tapeout::abi::Descriptor& lookup(std::string_view name) {
+    for (const auto* desc : tapeout_boards) {
+        if (desc->name == name) return *desc;
     }
     std::abort();
 }
 
-inline size_t find_name(const auto* table, size_t count, std::string_view name) {
-    for (size_t i = 0; i < count; ++i) {
-        if (named(table[i].name, name)) return i;
+inline std::size_t find_name(auto table, std::string_view name) {
+    for (std::size_t i = 0; i < table.size(); ++i) {
+        if (table[i].name == name) return i;
     }
     std::abort();
+}
+
+inline void expect_runtime_error(auto&& call, std::string_view message) {
+    try {
+        call();
+        assert(false);
+    } catch (const std::runtime_error& error) {
+        assert(error.what() == message);
+    }
 }
 
 struct Host {
-    const tapeout_descriptor& api;
+    const tapeout::abi::Descriptor& api;
     void* board;
 
-    explicit Host(const tapeout_descriptor& desc, std::string_view params = "[]") : api(desc) {
-        tapeout_error error{};
-        board = api.create(params.data(), params.size(), &error);
-        if (!board) {
-            std::fprintf(stderr, "%s\n", error.message);
-            std::abort();
-        }
-    }
+    explicit Host(const tapeout::abi::Descriptor& desc, std::string_view params = "[]")
+        : api(desc), board(api.create(params)) {}
     Host(const Host&) = delete;
     ~Host() { api.destroy(board); }
 
-    tapeout_input input(std::string_view name) const {
-        return api.input(board, find_name(api.inputs, api.input_count, name));
+    tapeout::abi::Input input(std::string_view name) const {
+        return api.input(board, find_name(api.inputs, name));
     }
-    tapeout_view output(std::string_view name) const {
-        return api.output(board, find_name(api.outputs, api.output_count, name));
+    tapeout::abi::View output(std::string_view name) const {
+        return api.output(board, find_name(api.outputs, name));
     }
-    const tapeout_group& group(std::string_view name) const {
-        return api.groups[find_name(api.groups, api.group_count, name)];
+    const tapeout::abi::Group& group(std::string_view name) const {
+        return api.groups[find_name(api.groups, name)];
     }
     void run(std::string_view name = "all") const {
-        assert(group(name).run(board, nullptr));
+        group(name).run(board);
     }
 };
 
-inline double value(tapeout_view view) {
+inline double value(tapeout::abi::View view) {
     return *static_cast<const double*>(view.data);
 }

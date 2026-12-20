@@ -4,7 +4,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-from tapeout.emit import BoardSpec, Entry, Instance, Method, Ref, emit_board
+from tapeout.emit import (
+    BoardSpec,
+    Buffer,
+    Entry,
+    Instance,
+    Method,
+    Ref,
+    emit_board,
+)
 from tapeout.ir.refs import ExternalRef, OutputRef
 from tapeout.registry import StructuralScalar, load_registry_schema
 from tapeout.sort import ExecutionGraph, NodeId, NodeItem
@@ -58,65 +66,110 @@ def test_load_two_versions_and_reload_while_the_other_is_live(tmp_path: Path) ->
                 2: Instance("ConstantF64", {}, {"value": StructuralScalar("f64", bias)}),
                 9: Instance("Add", {"a": Ref(ExternalRef("x")), "b": Ref(OutputRef(2, "output"))}),
             },
-            externals={"x": "F64"}, buffers={}, calls={add: Method(9, "compute")}, events={},
-            outputs={"sum": Ref(OutputRef(9, "output"))},
-            entries={"all": Entry(main, ("x",))}, propagation=main,
+            externals={"x": "F64", "tick": "Unit"}, buffers={},
+            calls={add: Method(9, "compute")}, events={},
+            outputs={"sum": Ref(OutputRef(9, "output")), "tick": Ref(ExternalRef("tick"))},
+            output_events={"tick": ExternalRef("tick")},
+            entries={"all": Entry(main, ("x", "tick"))}, propagation=main,
         )
         return emit_board(registry, spec, name="x + Δ")
 
     compile_cpp(tmp_path, """
-        #include <host.hpp>
+        #include <tapeout/board.hpp>
+        #include <cassert>
         #include <dlfcn.h>
+        #include <exception>
+        #include <string>
+        #include <string_view>
+        #include <type_traits>
+        #include <utility>
 
-        static const tapeout_descriptor& descriptor(void* library) {
-            assert(library);
-            auto d = static_cast<const tapeout_descriptor*>(dlsym(library, "tapeout_board_v1"));
-            assert(d && named(d->name, "x + Δ"));
-            return *d;
-        }
+        using tapeout::Board;
+        static_assert(!std::is_copy_constructible_v<Board> && !std::is_copy_assignable_v<Board>);
 
-        static double evaluate(const Host& host, double x) {
-            auto input = host.input("x");
-            *static_cast<double*>(input.data) = x;
-            tapeout_mark(input);
-            host.run();
-            return value(host.output("sum"));
+        template <class P>
+        concept Loadable = requires(P path) { Board::load(path); };
+        static_assert(!Loadable<std::nullptr_t>);
+
+        template <class V>
+        concept HasFired = requires(V v) { v.fired(); };
+
+        template <class V>
+        constexpr bool one_way = !HasFired<V> && HasFired<Board::EventView<V>>
+            && std::is_convertible_v<Board::EventView<V>, V>
+            && !std::is_convertible_v<V, Board::EventView<V>>;
+        static_assert(one_way<Board::Output<double>>);
+        static_assert(one_way<Board::OutputBuffer<double>>);
+
+        static void reject(const char* path, std::string_view params, std::string_view reason) {
+            try {
+                Board::load(path, params);
+            } catch (const std::exception& error) {
+                assert(std::string_view(error.what()).find(reason) != std::string_view::npos);
+                return;
+            }
+            assert(false);
         }
 
         int main(int argc, char** argv) {
             assert(argc == 3);
-            auto second = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
-            {
-                Host b(descriptor(second));
-                auto sum = b.output("sum");
-                for (int i = 0; i < 2; ++i) {
-                    auto first = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+            reject(nullptr, "[]", "empty board path");
+            reject("", "[]", "empty board path");
+            reject((std::string(argv[1]) + ".missing").c_str(), "[]", ".missing");
+            reject(argv[1], "{}", "expected parameter array");
+            #ifdef RTLD_NOLOAD
+            assert(!dlopen(argv[1], RTLD_NOW | RTLD_NOLOAD));
+            #endif
+
+            auto second = Board::load(std::filesystem::path(argv[2]));
+            assert(second.name() == "x + Δ");
+            assert(second.groups().size() == 1 && second.groups()[0].name == "all");
+            assert(!second.outputs()[0].is_event && second.outputs()[1].is_event);
+            auto x = second.input<double>("x");
+            auto sum = second.output<double>("sum");
+            auto tick = second.input<tapeout::Unit>("tick");
+            auto signal = second.event<tapeout::Unit>("tick");
+            auto run = second.group("all");
+            assert(!sum.valid_ref() && !signal.fired());
+            auto b = std::move(second);
+            for (int i = 0; i < 2; ++i) {
+                {
+                    auto a = Board::load(argv[1]);
                     #ifdef RTLD_NOLOAD
                     auto probe = dlopen(argv[1], RTLD_NOW | RTLD_NOLOAD);
-                    assert(probe && dlclose(probe) == 0);
+                    assert(probe);
+                    auto d = static_cast<const tapeout::abi::Descriptor*>(
+                        dlsym(probe, "tapeout_board_v2"));
+                    assert(d && d->name == "x + Δ");
+                    assert(dlclose(probe) == 0);
                     #endif
-                    {
-                        Host a(descriptor(first));
-                        assert(evaluate(a, i) == i + 3);
-                        assert(evaluate(b, i) == i + 7);
-                    }
-                    assert(dlclose(first) == 0);
-                    #ifdef RTLD_NOLOAD
-                    assert(!dlopen(argv[1], RTLD_NOW | RTLD_NOLOAD));
-                    #endif
-                    assert(value(sum) == i + 7 && evaluate(b, 10) == 17);
+                    a.input<double>("x").set(i);
+                    a.group("all")();
+                    x.set(i);
+                    tick.mark();
+                    run();
+                    assert(*a.output<double>("sum") == i + 3);
+                    assert(*sum == i + 7 && signal.fired());
                 }
+                #ifdef RTLD_NOLOAD
+                assert(!dlopen(argv[1], RTLD_NOW | RTLD_NOLOAD));
+                #endif
+                assert(*sum == i + 7);
+                x.set(10);
+                assert(!signal.fired());
+                run();
+                assert(*sum == 17);
+                b.cleanup();
             }
-            assert(dlclose(second) == 0);
         }
-    """, shared=True, first=version(3.0), second=version(7.0))
+    """, shared=True, link_host=True, first=version(3.0), second=version(7.0))
 
     darwin = sys.platform == "darwin"
     flags = ["-gUj"] if darwin else ["-D", "--defined-only", "-j"]
     for directory in ("first", "second"):
         library = tmp_path / directory / "board.so"
         symbols = subprocess.check_output(["nm", *flags, library], text=True)
-        assert symbols.split() == ["_tapeout_board_v1" if darwin else "tapeout_board_v1"]
+        assert symbols.split() == ["_tapeout_board_v2" if darwin else "tapeout_board_v2"]
 
 
 def test_external_only_value_uses_exported_provider_header(tmp_path: Path) -> None:
@@ -141,24 +194,70 @@ def test_external_only_value_uses_exported_provider_header(tmp_path: Path) -> No
     """)
     empty = plan(ExecutionGraph())
     spec = BoardSpec(
-        instances={}, externals={"count": "Count"}, buffers={}, calls={}, events={},
-        outputs={"total": Ref(ExternalRef("count"))},
-        entries={"all": Entry(empty, ("count",))}, propagation=empty,
+        instances={}, externals={"count": "Count", "batch": Buffer("Count", 2)},
+        buffers={}, calls={}, events={},
+        outputs={"total": Ref(ExternalRef("count")), "counts": Ref(ExternalRef("batch"))},
+        output_events={"counts": ExternalRef("batch")},
+        entries={"all": Entry(empty, ("count", "batch"))}, propagation=empty,
     )
     board = emit_board(load_registry_schema(registry), spec, shared=False)
     compile_cpp(tmp_path, """
-        #include <host.hpp>
+        #include <tapeout/board.hpp>
         #include <nodes/count.hpp>
+        #include <cassert>
+        #include <concepts>
+        #include <exception>
+        #include <span>
+        #include <string_view>
+
+        template <class T>
+        concept Dereferenceable = requires(T output) { *output; };
+
+        static void rejects(auto operation) {
+            try {
+                operation();
+            } catch (const std::exception&) {
+                return;
+            }
+            assert(false);
+        }
 
         int main() {
             using describe_fixture::Count;
-            Host host(lookup("board"));
-            auto input = host.input("count");
-            auto total = static_cast<const Count*>(host.output("total").data);
-            assert(*total == -1);
-            *static_cast<Count*>(input.data) = 9007199254740993LL;
-            tapeout_mark(input);
-            host.run();
-            assert(*total == 9007199254740993LL);
+            auto board = tapeout::Board::linked("board");
+            auto inputs = board.inputs();
+            auto outputs = board.outputs();
+            static_assert(std::same_as<decltype(inputs), std::span<const tapeout::abi::Port>>);
+            static_assert(std::same_as<decltype(outputs), std::span<const tapeout::abi::Port>>);
+            assert(inputs.size() == 2 && inputs[0].count == 0 && inputs[1].count == 2);
+            assert(outputs.size() == 2 && outputs[0].count == 0 && outputs[1].count == 2);
+            assert(inputs[0].type == "Count" && inputs[0].cpp_type == typeid(Count).name());
+            assert(outputs[1].name == "counts" && outputs[1].is_event);
+            auto input = board.input<Count>("count");
+            auto total = board.output<Count>("total");
+            static_assert(!Dereferenceable<decltype(total)>);
+            assert(!total.valid_ref());
+            auto batch = board.input_buffer<Count>("batch");
+            auto counts = board.event_buffer<Count>("counts");
+            tapeout::Board::OutputBuffer<Count> payload = counts;
+            static_assert(std::same_as<decltype(batch.values()), std::span<Count>>);
+            static_assert(std::same_as<decltype(counts.values()), std::span<const Count>>);
+            assert(batch.values().size() == 2 && counts.values().size() == 2);
+            rejects([&] { board.input<Count>("batch"); });
+            rejects([&] { board.event<Count>("total"); });
+            rejects([&] { board.output_buffer<Count>("counts"); });
+            rejects([&] { board.output<Count>("counts"); });
+            rejects([&] { board.input_buffer<float>("batch"); });
+            rejects([&] { board.output_buffer<double>("counts"); });
+            input.set(9007199254740993LL);
+            batch.values()[0] = 41;
+            batch.values()[1] = 42;
+            assert(!counts.fired());
+            batch.mark();
+            board.group("all")();
+            assert(total.valid_ref() && *total.valid_ref() == 9007199254740993LL);
+            assert(counts.fired() && payload.values()[0] == 41 && payload.values()[1] == 42);
+            board.cleanup();
+            assert(!counts.fired());
         }
-    """, board=board)
+    """, link_host=True, board=board)

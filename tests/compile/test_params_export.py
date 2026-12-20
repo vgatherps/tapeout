@@ -218,12 +218,12 @@ def test_exported_pre_and_post_dce_params_compile_and_run(tmp_path: Path) -> Non
                                          std::string_view({json.dumps(post_dce_json)})}}) {{
                 Host host(d, cfg);
                 assert(value(host.output("count")) == 10.5);
-                tapeout_mark(host.input("tick"));
+                host.input("tick").mark();
                 host.run("all");
                 assert(value(host.output("count")) == 11.5);
                 auto reset_in = host.input("reset");
                 *static_cast<double*>(reset_in.data) = 42.0;
-                tapeout_mark(reset_in);
+                reset_in.mark();
                 host.run("all");
                 assert(value(host.output("count")) == 42.0);
             }}

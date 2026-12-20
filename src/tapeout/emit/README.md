@@ -34,16 +34,16 @@ Every node, graph value type and parameter struct used by the board needs a `cpp
 
 Generated boards do not need reflect-cpp. Tests that dump a registry do: [configure CMake](../../../CONTRIBUTING.md#build-and-test) or set `TAPEOUT_REFLECTCPP_INCLUDE` to the directory containing `rfl/field_names_t.hpp`.
 
-- For a shared library, use `-Wl,-exported_symbols_list,exports.list` on macOS or `-Wl,--version-script=exports.map` on ELF. With GCC 15 or 16 on macOS, also pass `-nodefaultexport` when linking to avoid exporting GCC runtime helpers. When supported, compile with `-fno-gnu-unique` so a library can unload. Look up `tapeout_board_v1` after loading.
+- For a shared library, use `-Wl,-exported_symbols_list,exports.list` on macOS or `-Wl,--version-script=exports.map` on ELF. With GCC 15 or 16 on macOS, also pass `-nodefaultexport` when linking to avoid exporting GCC runtime helpers. When supported, compile with `-fno-gnu-unique` so a library can unload. Look up `tapeout_board_v2` after loading.
 - For an ordinary link, pass `shared=False` and distinct board names. Compile the source from `emit_catalog(names)` once and link it with the boards. Find each descriptor by name in `tapeout_boards`.
 
 With Apple Clang and AddressSanitizer, compile shared objects with `-fsanitize-address-use-odr-indicator`. This lets ASan distinguish identically named descriptors in separate `RTLD_LOCAL` libraries.
 
-Hosts include only [`<tapeout/board.h>`](../../../cpp/include/tapeout/board.h). Create each instance with a JSON array, for example `[{"node_id":9,"value":10}]` or `[]` without parameters. Use the original graph ID or an explicit `unique_name` selector. Supply each live parameter once. Known eliminated parameters are ignored; unknown IDs and structural overrides are errors. See [creation tests](../../../tests/emit/test_abi.py).
+[C++ applications](../../../cpp/README.md) can use `tapeout::Board` or the [C++20 descriptor](../../../cpp/include/tapeout/board_abi.hpp) directly. Build the host and board with compatible C++ runtimes. Create each instance with a JSON array, for example `[{"node_id":9,"value":10}]` or `[]` without parameters. Use the original graph ID or an explicit `unique_name` selector. Supply each live parameter once. Known eliminated parameters are ignored; unknown IDs and structural overrides are errors. See [creation tests](../../../tests/emit/test_abi.py).
 
 Bind handles once. `input` and `output` return all-null handles for a null board or an out-of-range index. `run` and `cleanup` require a live board.
 
-Write the input, call `tapeout_mark`, then run a group. Read outputs and event flags before cleanup. The next mark or group also finishes pending cleanup. If a group fails, its flags are still pending and state changes are not rolled back. Do not run an instance concurrently or retain its handles after destruction. Destroy all instances before unloading.
+Write the input, call `input.mark()`, then run a group. Read outputs and event flags before cleanup. The next mark or group also finishes pending cleanup. If a group throws, its flags are still pending and state changes are not rolled back. Do not run an instance concurrently or retain its handles after destruction. Destroy all instances before unloading.
 
 ## Execution and storage
 

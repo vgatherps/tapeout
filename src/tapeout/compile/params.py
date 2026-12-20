@@ -33,7 +33,7 @@ def export_params_json(
     *,
     exclude_node_ids: Collection[int] = (),
 ) -> str:
-    """Serialize node parameters into the RFC-8259 JSON array for ``board.h`` ``create()``."""
+    """Serialize node parameters into the RFC-8259 JSON array for the C++ board descriptor."""
     return json.dumps(
         export_params(source, exclude_node_ids=exclude_node_ids),
         sort_keys=True,

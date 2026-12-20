@@ -154,7 +154,7 @@ def validate_value_type(
 def format_abi_type(value_type: ValueType, type_spec: TypeSpec) -> str:
     """Render the canonical ABI port type string using ``type_spec.nttp_params`` order.
 
-    Boundary-only formatter for C ABI metadata (``tapeout_port.type``).
+    Used for the public type name in ``tapeout::abi::Port``.
     """
     if value_type.family != type_spec.name:
         raise ValueError(
