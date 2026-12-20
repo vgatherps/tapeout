@@ -34,7 +34,7 @@ from tapeout.prep import (
     prepare_graph,
 )
 from tapeout.prep._ir_walk import column_major_index
-from tapeout.registry import RegistrySpec
+from tapeout.registry import RegistrySpec, ValueType
 from tapeout.sort import CutConfig, NodeId, SchedulerFactory
 
 
@@ -93,7 +93,8 @@ def _build_instance(validated: ValidatedGraph, nid: int) -> Instance | Structura
         reads[port_name] = _resolve_ref(validated, link)
     for port_name, ev_link in node.events:
         reads[port_name] = _resolve_ref(validated, ev_link)
-    return Instance(node.definition, reads)
+    resolved = dict(validated.resolved_nttp_args.get(nid, {}))
+    return Instance(node.definition, reads, resolved)
 
 
 def lower_board(
@@ -103,6 +104,7 @@ def lower_board(
     extra_roots: Collection[int] = (),
     scheduler: SchedulerFactory | None = None,
     cut_config: CutConfig | None = None,
+    require_contracts: bool = False,
 ) -> BoardSpec:
     """Lower a ``Graph`` or ``GraphSnapshot`` into a validated ``BoardSpec``.
 
@@ -110,23 +112,26 @@ def lower_board(
     and verifies physical/type/construction/schedule invariants with ``check_board``.
     """
     node_reg = registry if isinstance(registry, NodeRegistry) else index_registry(registry)
-    prepared = prepare_graph(graph, node_reg, extra_roots=extra_roots)
+    prepared = prepare_graph(
+        graph, node_reg, extra_roots=extra_roots, require_contracts=require_contracts
+    )
     sched = lower_schedule(prepared, scheduler=scheduler, cut_config=cut_config)
     validated = prepared.validated
     snapshot = validated.snapshot
 
-    externals: dict[str, str | Buffer] = {}
+    externals: dict[str, ValueType | Buffer] = {}
     for ext in snapshot.externals:
-        ext_type_str = ext.value_type.family
+        ext_vt = validated.external_types[ext.name]
         if ext.shape is None:
-            externals[ext.name] = ext_type_str
+            externals[ext.name] = ext_vt
         else:
-            externals[ext.name] = Buffer(ext_type_str, math.prod(ext.shape))
+            externals[ext.name] = Buffer(ext_vt, math.prod(ext.shape))
 
     buffers: dict[BufferRef, Buffer] = {}
     for nid, node in snapshot.nodes.items():
         if isinstance(node, TensorGather):
-            buffers[BufferRef(nid)] = Buffer(node.element_type.family, len(node.sources))
+            buf_vt = validated.node_output_types[(nid, "value")].value_type
+            buffers[BufferRef(nid)] = Buffer(buf_vt, len(node.sources))
 
     in_place: dict[OutputRef, Ref] = {}
     for ep, nesting in sched.gather_plan.nesting_allocations.items():
@@ -194,6 +199,7 @@ def compile_board(
     extra_roots: Collection[int] = (),
     scheduler: SchedulerFactory | None = None,
     cut_config: CutConfig | None = None,
+    require_contracts: bool = False,
 ) -> dict[str, str]:
     """Compile a ``Graph`` or ``GraphSnapshot`` end-to-end into a C++20 board source bundle."""
     reg_spec = registry.spec if isinstance(registry, NodeRegistry) else registry
@@ -203,6 +209,7 @@ def compile_board(
         extra_roots=extra_roots,
         scheduler=scheduler,
         cut_config=cut_config,
+        require_contracts=require_contracts,
     )
     return emit_board(
         reg_spec,

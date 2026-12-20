@@ -7,6 +7,7 @@ from tapeout.emit._cpp import cpp_type, field_name, is_builtin_cpp_type, require
 from tapeout.emit.bindings import Buffer, BufferRef, Ref
 from tapeout.emit.render import Render
 from tapeout.ir.refs import ExternalRef
+from tapeout.registry import format_abi_type
 
 
 def _literal(text: str) -> str:
@@ -51,6 +52,8 @@ def _collect_param_loaders(
             headers.add("string")
         elif t in ("::std::int64_t", "::std::uint64_t"):
             headers.add("cstdint")
+        elif t == "::std::size_t":
+            headers.add("cstddef")
         elif not is_builtin_cpp_type(t):
             headers.add(render.node_headers[key])
         keys.append(key)
@@ -194,8 +197,9 @@ def _ports(render: Render, inputs: bool) -> list[str]:
                 ext = spec.externals[root.name]
                 if isinstance(ext, Buffer):
                     count = ext.size
-        value_type = render.bound.type_of(ref)
-        table.append(f"    {{{_literal(key)}, {_literal(value_type)}, {count}}},")
+        vt = render.bound.type_of(ref)
+        abi_type = format_abi_type(vt, render.types_by_name[vt.family])
+        table.append(f"    {{{_literal(key)}, {_literal(abi_type)}, {count}}},")
         value = render.value(ref) + ("[0]" if count else "")
         if inputs:
             flag = render.flag(ExternalRef(key))
