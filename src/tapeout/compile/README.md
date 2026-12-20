@@ -36,7 +36,7 @@ C++20 source bundle + linker export files
   even inside a dataclass or Pydantic model. For example, `{"bounds": {"min": 1}}` stays
   unchanged after `load_graph_json(graph.to_json())`.
 
-`graph.add_constant(value, F64)` fixes a scalar at compile time. A board can expose it directly or copy it into a gather before a consumer initializes. Neither use needs a runtime assignment. See the [gather test](../../../tests/compile/test_compile_board.py).
+Registered `ConstOut` nodes (such as `tapeout::ConstantF64` and `tapeout::ConstantF32`) fix outputs at compile time as `inline constexpr` storage. A board can expose them directly or copy them into a gather before a consumer initializes, with no runtime assignment. See the [gather test](../../../tests/compile/test_compile_board.py).
 
 A method reading `gather([x, y])[0]` waits for the copy of `x`, not `y`. A whole-tensor
 reader waits for every copy, including tensors in aggregate inputs and event payloads.

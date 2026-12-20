@@ -8,7 +8,7 @@
 
 Keep methods in declaration order: their positions select the registered C++ function pointers. Only static `init` can take a parameter. An event method can omit `event_port` because its sole `event_payload` input identifies the trigger. Methods may share ordinary ports, but only one method may write an `ephemeral` output.
 
-In a handwritten operator, use `graph.add_constant(value, F64)` or `graph.add_constant(value, F32)` for numeric literals. The graph shares equal literals at the target precision and keeps `-0.0` separate from `0.0`. They have no runtime assignment.
+In a handwritten operator, use a registered `ConstOut` template node such as `ConstantF64(value, graph=graph)` or `ConstantF32(value, graph=graph)` from [`constant.hpp`](../../../cpp/include/tapeout/constant.hpp) (or any custom node declared with `TAPEOUT_TEMPLATE` and `tapeout::Nttp<T, Name>`) for fixed compile-time literals. The graph shares equal literals at the target precision and keeps `-0.0` separate from `0.0`. They have no runtime assignment.
 
 For a configurable constant, register `RuntimeConstantF64` or `RuntimeConstantF32` from [`constant.hpp`](../../../cpp/include/tapeout/constant.hpp). These are ordinary parameterized nodes. Two calls with the same default can [load different values](../prep/README.md#runtime-parameter-identity) on the same compiled board. Reuse the returned edge to share an assignment.
 

@@ -132,7 +132,10 @@ y = RollingVector(x=x, window=100)  # instantiates RollingVector<32, 100>, outpu
 
 For compile-time constants that should live in shared `inline constexpr` storage rather than
 per-board memory, use a stateless `init`-only node with `tapeout::ConstOut<T, Name>` (such as
-`tapeout::ConstantF32` / `tapeout::ConstantF64` in `<tapeout/constant.hpp>`).
+`tapeout::ConstantF32` / `tapeout::ConstantF64` in `<tapeout/constant.hpp>`). Migrating from the
+old built-in `Graph.add_constant`: register `static const tapeout::RegisterFamily<tapeout::ConstantF64> reg_c64{};`
+(and `ConstantF32` if needed) in your node library and call the generated `ConstantF64(value=1.5)`
+node (or bind operator literals via `ConstantF64` in your magic-method module).
 
 Node and value destructors must not throw, including when a later initializer fails.
 

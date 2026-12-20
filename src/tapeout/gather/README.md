@@ -75,12 +75,12 @@ All outputs of `GatherAllocationPlan` are emitted in deterministic order:
 
 Some scalars cannot be relocated into a gather buffer's backing array:
 
-- A `StructuralConstant` lives in read-only storage. Each gather slot gets a copy.
+- **Immutable outputs (`ConstOut`)**: nodes with immutable compile-time outputs live in read-only `constexpr` storage and are pinned by `tapeout.compile.immovable_for_emit` (or `extra_immovable`), so each gather slot gets a copy.
 - **View outputs**: `FieldAccess` (port `"field"`) and `TensorIndex` (port
   `"element"`) borrow sub-objects of an existing struct or tensor, so the graph
   adapter marks them immovable automatically.
 - **User pins (`extra_immovable`)**: callers can pin any additional `Link`s
-  (such as externals, event outputs, or structural constants when targeting
+  (such as externals, event outputs, or immutable `ConstOut` outputs when targeting
   `tapeout.emit`). The adapter canonicalizes every pin via `data_of(link)`, so
   passing either `x.ref` (`EventRef(x, x)`) or `x.trigger_like(tick).ref`
   (`EventRef(tick, x)`) pins `x` — never `tick`.
