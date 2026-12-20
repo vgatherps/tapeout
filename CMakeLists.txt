@@ -14,7 +14,7 @@ if(TAPEOUT_SANITIZE)
     set(TAPEOUT_SANITIZE_LINK -fsanitize=address,undefined)
 endif()
 
-# Only registry construction uses reflect-cpp. Fetch its headers without building its serializers.
+# The registry and test server use reflect-cpp headers without building its serializers.
 include(FetchContent)
 FetchContent_Declare(reflectcpp
     URL https://codeload.github.com/munich-data-engineering/reflect-cpp/tar.gz/refs/tags/v0.27.1
@@ -51,6 +51,15 @@ target_link_libraries(tapeout_dump_registry_main PUBLIC tapeout_registry)
 target_compile_options(tapeout_dump_registry_main PRIVATE ${TAPEOUT_WARNINGS} ${TAPEOUT_SANITIZE_COMPILE})
 
 include(cmake/TapeoutNodes.cmake)
+
+add_library(tapeout_testing STATIC EXCLUDE_FROM_ALL cpp/src/server.cpp)
+target_link_libraries(tapeout_testing PUBLIC tapeout_host nlohmann_json::nlohmann_json)
+target_compile_options(tapeout_testing PRIVATE ${TAPEOUT_WARNINGS} ${TAPEOUT_SANITIZE_COMPILE})
+target_link_options(tapeout_testing INTERFACE ${TAPEOUT_SANITIZE_LINK})
+
+add_executable(tapeout_server EXCLUDE_FROM_ALL cpp/src/server_main.cpp)
+target_link_libraries(tapeout_server PRIVATE tapeout_testing)
+target_compile_options(tapeout_server PRIVATE ${TAPEOUT_WARNINGS} ${TAPEOUT_SANITIZE_COMPILE})
 
 if(TAPEOUT_BUILD_TESTS)
     enable_testing()

@@ -43,7 +43,6 @@ struct Value {
     bool is_i64() const noexcept { return std::holds_alternative<std::int64_t>(data); }
     bool is_u64() const noexcept { return std::holds_alternative<std::uint64_t>(data); }
     bool is_bigint() const noexcept { return std::holds_alternative<BigInt>(data); }
-    bool is_float() const noexcept { return std::holds_alternative<double>(data); }
     bool is_string() const noexcept { return std::holds_alternative<std::string>(data); }
     bool is_array() const noexcept { return std::holds_alternative<Array>(data); }
     bool is_object() const noexcept { return std::holds_alternative<Object>(data); }
@@ -100,6 +99,8 @@ inline bool decimal_integer_exact_in_float(std::string_view raw) {
 
 class SaxBuilder : public nlohmann::json::json_sax_t {
 public:
+    explicit SaxBuilder(std::string_view context) : context_(context) {}
+
     Value root{};
     bool has_root = false;
 
@@ -127,10 +128,9 @@ public:
     bool key(string_t& val) override {
         auto& obj = std::get<Object>(stack_.back()->data);
         if (obj.contains(val)) {
-            throw std::invalid_argument("duplicate parameter field: " + val);
+            throw std::invalid_argument("duplicate " + std::string(context_) + " field: " + val);
         }
         pending_key_ = std::move(val);
-        has_pending_key_ = true;
         return true;
     }
 
@@ -168,7 +168,6 @@ private:
             return &arr.back();
         }
         auto& obj = std::get<Object>(parent->data);
-        has_pending_key_ = false;
         auto [it, _] = obj.emplace(std::move(pending_key_), std::move(v));
         return &it->second;
     }
@@ -178,10 +177,52 @@ private:
         return true;
     }
 
+    std::string_view context_;
     std::vector<Value*> stack_{};
     std::string pending_key_{};
-    bool has_pending_key_ = false;
 };
+
+inline Value parse(const char* data, std::size_t size, std::string_view context) {
+    SaxBuilder builder(context);
+    if (!data || std::string_view(data, size).find('\0') != std::string_view::npos ||
+        !nlohmann::json::sax_parse(data, data + size, &builder) || !builder.has_root)
+        throw std::invalid_argument("invalid " + std::string(context) + " JSON");
+    return std::move(builder.root);
+}
+
+// The parameter and stdio protocols handle their own non-finite spellings.
+template <class T>
+T floating_number(const Value& value, std::string_view path) {
+    static_assert(std::is_floating_point_v<T>);
+    auto error = [&](const std::string& reason) {
+        return std::invalid_argument(std::string(path) + ": " + reason);
+    };
+    auto inexact = [&](const std::string& token) {
+        return error(token + " cannot be represented exactly as " + std::string(param_scalar<T>().name));
+    };
+    auto integer = [&](auto number) {
+        auto mag = static_cast<std::uint64_t>(number);
+        if constexpr (std::is_signed_v<decltype(number)>) {
+            if (number < 0) mag = std::uint64_t{0} - mag;
+        }
+        if (mag != 0 && std::bit_width(mag) - std::countr_zero(mag) > std::numeric_limits<T>::digits)
+            throw inexact(std::to_string(number));
+        return static_cast<T>(number);
+    };
+    if (const auto* u = std::get_if<std::uint64_t>(&value.data)) return integer(*u);
+    if (const auto* i = std::get_if<std::int64_t>(&value.data)) return integer(*i);
+    if (const auto* bi = std::get_if<BigInt>(&value.data)) {
+        if (!std::isfinite(bi->approx) || std::abs(bi->approx) > std::numeric_limits<T>::max())
+            throw error("number out of range");
+        if (!decimal_integer_exact_in_float<T>(bi->raw)) throw inexact(bi->raw);
+        return static_cast<T>(bi->approx);
+    }
+    if (const auto* d = std::get_if<double>(&value.data)) {
+        if (std::abs(*d) > std::numeric_limits<T>::max()) throw error("number out of range");
+        return static_cast<T>(*d);
+    }
+    throw error("expected a number");
+}
 
 }  // namespace json_dom
 
@@ -207,38 +248,7 @@ public:
                 if (s == "-Infinity") return -std::numeric_limits<T>::infinity();
                 fail("expected a number");
             }
-            if (value_.is_u64()) {
-                const std::uint64_t mag = std::get<std::uint64_t>(value_.data);
-                if (mag != 0 && std::bit_width(mag) - std::countr_zero(mag) > std::numeric_limits<T>::digits) {
-                    fail(std::to_string(mag) + " cannot be represented exactly as " + std::string(Kind.view()));
-                }
-                return static_cast<T>(mag);
-            }
-            if (value_.is_i64()) {
-                const std::int64_t s = std::get<std::int64_t>(value_.data);
-                const std::uint64_t mag = s < 0 ? std::uint64_t{0} - static_cast<std::uint64_t>(s)
-                                                : static_cast<std::uint64_t>(s);
-                if (mag != 0 && std::bit_width(mag) - std::countr_zero(mag) > std::numeric_limits<T>::digits) {
-                    fail(std::to_string(s) + " cannot be represented exactly as " + std::string(Kind.view()));
-                }
-                return static_cast<T>(s);
-            }
-            if (value_.is_bigint()) {
-                const auto& bi = std::get<json_dom::BigInt>(value_.data);
-                if (!std::isfinite(bi.approx) || std::abs(bi.approx) > std::numeric_limits<T>::max()) {
-                    fail("number out of range");
-                }
-                if (!json_dom::decimal_integer_exact_in_float<T>(bi.raw)) {
-                    fail(bi.raw + " cannot be represented exactly as " + std::string(Kind.view()));
-                }
-                return static_cast<T>(bi.approx);
-            }
-            if (value_.is_float()) {
-                const double d = std::get<double>(value_.data);
-                if (std::abs(d) > std::numeric_limits<T>::max()) fail("number out of range");
-                return static_cast<T>(d);
-            }
-            fail("expected a number");
+            return json_dom::floating_number<T>(value_, path_);
         } else if constexpr (std::is_same_v<T, bool>) {
             if (!value_.is_bool()) fail("expected a boolean");
             return std::get<bool>(value_.data);
@@ -280,13 +290,8 @@ class Parameters {
 public:
     using Name = std::pair<std::string_view, Id>;
 
-    Parameters(const char* data, std::size_t size, std::span<const Name> names) {
-        if (!data || std::string_view(data, size).find('\0') != std::string_view::npos)
-            throw std::invalid_argument("invalid parameter JSON");
-        json_dom::SaxBuilder builder;
-        if (!nlohmann::json::sax_parse(data, data + size, &builder) || !builder.has_root)
-            throw std::invalid_argument("invalid parameter JSON");
-        records_ = std::move(builder.root);
+    Parameters(const char* data, std::size_t size, std::span<const Name> names)
+        : records_(json_dom::parse(data, size, "parameter")) {
         if (!records_.is_array()) throw std::invalid_argument("expected parameter array");
         for (const auto& record_val : std::get<json_dom::Array>(records_.data)) {
             if (!record_val.is_object())
