@@ -10,12 +10,12 @@ class Tags:
 
     def __init__(self, initial: frozenset[str] | set[str] = frozenset()) -> None:
         self._tags: set[str] = set(initial)
-        self._owner: TagSet | None = None
+        self._owners: tuple[TagSet, ...] = ()
 
     def add(self, tag: str) -> None:
         self._tags.add(tag)
-        if self._owner is not None:
-            self._owner._tags.add(tag)
+        for owner in self._owners:
+            owner._tags.add(tag)
 
     def has(self, tag: str) -> bool:
         return tag in self._tags
@@ -36,8 +36,12 @@ class TagSet:
         return tags
 
     def attach(self, tags: Tags) -> None:
-        self._tags.update(tags._tags)
-        tags._owner = self
+        if self not in tags._owners:
+            self._tags.update(tags._tags)
+            tags._owners += (self,)
+
+    def _include(self, tags: frozenset[str]) -> None:
+        self._tags.update(tags)
 
     def _bind_to(self, node: TagSet) -> None:
         """Publish pending tags once and direct later writes to the same node."""

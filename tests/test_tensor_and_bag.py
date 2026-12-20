@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from tapeout import Event, EventRef, ExternalRef, Graph, LazyBag, Tensor, Tensor1D, Tensor2D, Value
+from tapeout.ir import Tags
 from tapeout.ir.nodes import TensorGather, TensorTranspose
 from tapeout.ir.refs import OutputRef, data_of
 from tests._sample_types import Price, Tick
@@ -141,6 +142,43 @@ def test_explicit_bag_cannot_substitute_an_unrelated_spec() -> None:
         Tensor(Price, g, bag=bag, spec=unrelated)
     with pytest.raises(ValueError, match="different Graph"):
         Tensor(Price, Graph(), bag=bag)
+
+
+def test_bag_at_requires_one_integer_per_axis() -> None:
+    g = Graph()
+    a, b, c, d = (g.add_external(name, Price) for name in "abcd")
+    bag = LazyBag(Price, (2, 2), (a, b, c, d), g)
+    assert bag.at(-1, 0).ref == ExternalRef("b")
+    assert bag.at(0, -1).ref == ExternalRef("c")
+    with pytest.raises(TypeError, match="integer index"):
+        bag.at(slice(None), 1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="integer index"):
+        bag.at(1, slice(None))  # type: ignore[arg-type]
+
+
+def test_explicit_tags_keep_both_gathers_up_to_date() -> None:
+    g = Graph()
+    tags = Tags()
+    a, b = (g.add_external(name, Price) for name in "ab")
+    left = Tensor(Price, g, bag=LazyBag(Price, (1,), (a,), g), tags=tags)
+    right = Tensor(Price, g, bag=LazyBag(Price, (1,), (b,), g), tags=tags)
+    g.add_output("left", left)
+    g.add_output("right", right)
+    left.tag("late")
+    assert [node["tags"] for node in g.to_dict()["nodes"]] == [["late"], ["late"]]
+
+
+def test_stacking_dense_tensors_captures_namespace_on_new_and_reused_indices() -> None:
+    g = Graph()
+    v = g.add_external_tensor("v", Price, (2,))
+    v[0].tag("first")
+    with g.namespace("across"):
+        Tensor.hstack([v, v])
+    with g.namespace("down"):
+        Tensor.vstack([v, v])
+    assert [node["tags"] for node in g.to_dict()["nodes"]] == [
+        ["across", "down", "first"], ["across", "down"]
+    ]
 
 
 def test_lazy_link_and_split_share_realization() -> None:

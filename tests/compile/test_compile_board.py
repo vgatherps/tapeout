@@ -20,6 +20,7 @@ from tapeout.ir.nodes import (
 from tapeout.ir.refs import EventRef, ExternalRef, OutputRef
 from tapeout.prep import DecodedParamStruct, GraphSnapshot, load_graph_json
 from tapeout.registry import RegistrySpec, StructuralScalar, load_registry_schema
+from tapeout.types import Tensor
 from tests.emit import REGISTRY_PATH
 from tests.emit.server import Server, build_server
 from tests.prep.builders import import_generated_basic_module
@@ -175,7 +176,15 @@ def test_external_plain_and_sampled_exports(tmp_path: Path) -> None:
         b = m.Unit.external("b")
         x = m.F64.external("x")
         plain = matrix.T.T
-        sampled = plain.trigger_like(a).trigger_like(b)
+        transposed: Tensor[Any, tuple[int, int]] = Tensor(m.F64, g, spec=matrix.T.spec)
+        flattened = Tensor(m.F64, g, spec=matrix.reshape(6).spec)
+        rotated = flattened.reshape(3, 2)
+        before = g.node_count
+        recovered = transposed.T
+        assert recovered.ref == flattened.reshape(2, 3).ref == plain.ref == ExternalRef("matrix")
+        assert rotated.reshape(2, 3).ref == plain.ref
+        assert g.node_count == before
+        sampled = recovered.trigger_like(a).trigger_like(b)
         g.add_output("original", matrix)
         assert g.output_name_for(plain) is None
         assert g.output_name_for(sampled) is None

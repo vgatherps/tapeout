@@ -149,6 +149,8 @@ class LazyBag(_TensorData[E]):
         if len(indices) != len(self.shape):
             raise IndexError(f"expected {len(self.shape)} indices, got {len(indices)}")
         dims = normalize_indices(indices, self.shape)
+        if not all(isinstance(dim, DimIndex) for dim in dims):
+            raise TypeError("LazyBag.at requires an integer index for every axis")
         return self._value_at(dims)
 
     def _value_at(self, dims: tuple[DimSpec, ...]) -> E:

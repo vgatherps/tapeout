@@ -279,9 +279,12 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
         if isinstance(self._data, LazyBag):
             return self._data._at(row, col)
         indices = (row,) if self.ndim == 1 else (row, col)
-        return self._index(indices)
+        ref = self._index(indices)
+        if tags := self.graph.current_namespace_tags():
+            self.graph.node_state(ref.node_id).tag_set._include(tags)
+        return ref
 
-    def _index(self, indices: tuple[int, ...]) -> Endpoint:
+    def _index(self, indices: tuple[int, ...]) -> OutputRef:
         node = TensorIndex(
             source=self.spec, indices=indices, element_type=self.element_value_type
         )
@@ -439,6 +442,20 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
     def __getitem__(self, index: Any) -> Any:
         return self._slice(index, require_contiguous=False)
 
+    def _dense_ancestor(
+        self, operation: type[TensorTranspose] | type[TensorReshape], shape: tuple[int, ...]
+    ) -> TensorSpec | None:
+        """Rewrapping a spec loses the Python view links, but the IR retains its sources."""
+        spec = self.spec
+        while isinstance(spec.ref, OutputRef) and spec.ref.port == "value":
+            node = self.graph.nodes[spec.ref.node_id]
+            if not isinstance(node, operation):
+                break
+            spec = node.source
+            if spec.shape == shape:
+                return spec
+        return None
+
     @property
     def T(self: Tensor[Elem, tuple[int, int], Any]) -> Tensor[Elem, tuple[int, int], Value]:
         """Swap axes. The inverse recovers the source data, never its binding or tags."""
@@ -451,6 +468,8 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
             data = self._data.transpose()
         else:
             shape = (self.shape[1], self.shape[0])
+            if source := self._dense_ancestor(TensorTranspose, shape):
+                return Tensor(self.element_type, self.graph, spec=source)
             node = TensorTranspose(
                 source=self.spec, axes=(1, 0), output_shape=shape,
                 element_type=self.element_value_type,
@@ -498,6 +517,8 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
         if isinstance(self._data, LazyBag):
             data = self._data.reshape(new_shape)
         else:
+            if source := self._dense_ancestor(TensorReshape, new_shape):
+                return Tensor(self.element_type, self.graph, spec=source)
             node = TensorReshape(
                 source=self.spec, shape=new_shape, element_type=self.element_value_type
             )
