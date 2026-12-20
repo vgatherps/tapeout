@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -44,14 +45,19 @@ public:
         } else if constexpr (std::is_same_v<T, std::string>) {
             if (!value_.is_string()) fail("expected a string");
         } else {
-            static_assert(std::is_same_v<T, std::int64_t> || std::is_same_v<T, std::uint64_t>);
+            static_assert(std::is_same_v<T, std::int64_t> || std::is_same_v<T, std::uint64_t> ||
+                          (std::is_same_v<T, std::size_t> &&
+                           sizeof(std::size_t) == sizeof(std::uint64_t)));
             if (!value_.is_number_integer()) fail("expected an integer");
             if (value_.is_number_unsigned()) {
-                if (value_.get<std::uint64_t>() > static_cast<std::uint64_t>(std::numeric_limits<T>::max()))
+                const auto u = value_.get<std::uint64_t>();
+                if (u > static_cast<std::uint64_t>(std::numeric_limits<T>::max()))
                     fail("integer out of range");
-            } else if (std::is_unsigned_v<T> && value_.get<std::int64_t>() < 0) {
-                fail("expected an unsigned integer");
+                return static_cast<T>(u);
             }
+            const auto s = value_.get<std::int64_t>();
+            if (std::is_unsigned_v<T> && s < 0) fail("expected an unsigned integer");
+            return static_cast<T>(s);
         }
         return value_.get<T>();
     }

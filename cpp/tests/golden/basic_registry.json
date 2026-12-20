@@ -121,7 +121,8 @@
         "fields": [
           {
             "name": "value",
-            "type": "f64"
+            "type": "f64",
+            "cpp_type": "double"
           }
         ]
       },

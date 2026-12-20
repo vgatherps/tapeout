@@ -537,3 +537,13 @@ TEST_CASE("valid_copy works for a value type with an explicit copy constructor a
     REQUIRE(event_copy.has_value());
     CHECK(event_copy->value == 2.5);
 }
+
+TEST_CASE("ConstOut writes in constexpr evaluation") {
+    constexpr double value = [] {
+        double out = tapeout::Value<double>::invalid();
+        tapeout::ConstOut<double, "output"> port{out};
+        port.set(2.5);
+        return out;
+    }();
+    CHECK(value == 2.5);
+}
