@@ -3278,7 +3278,11 @@ def test_generated_output_types_before_access(
         call = g.nodes[nid]
         assert isinstance(call, NodeCall)
         # A bad declaration must neither add an earlier port nor change a later one.
-        for bad in ({"extra": f32, "out": f64, "alert": f32}, {"out": f64}):
+        for bad in (
+            {"out": f64, "alert": f32},
+            {"extra": f32, "out": f64, "alert": f32},
+            {"out": f64},
+        ):
             with pytest.raises(TypeError, match="conflicting concrete output types"):
                 g._add_generated_call(call, MappingProxyType(bad))
         with pytest.raises(TypeError, match="unknown output port 'extra'"):
