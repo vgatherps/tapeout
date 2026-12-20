@@ -36,7 +36,8 @@ from tapeout.sort.types import (
     NodeId,
     NodeItem,
 )
-from tests.emit import REGISTRY_PATH, compile_cpp
+from tests.emit import REGISTRY_PATH
+from tests.emit.server import build_server
 from tests.prep.builders import import_generated_basic_module
 
 
@@ -207,27 +208,18 @@ def test_exported_pre_and_post_dce_params_compile_and_run(tmp_path: Path) -> Non
     # Compile and execute with BOTH pre-DCE export_params_json(g) and post-DCE snapshot JSON.
     pre_dce_json = export_params_json(g)
     post_dce_json = export_params_json(post_snap)
-    bundle = emit_board(reg_schema, spec, shared=False)
-    compile_cpp(
-        tmp_path,
-        f"""
-        #include <host.hpp>
-        int main() {{
-            const auto& d = lookup("board");
-            for (std::string_view cfg : {{std::string_view({json.dumps(pre_dce_json)}),
-                                         std::string_view({json.dumps(post_dce_json)})}}) {{
-                Host host(d, cfg);
-                assert(value(host.output("count")) == 10.5);
-                host.input("tick").mark();
-                host.run("all");
-                assert(value(host.output("count")) == 11.5);
-                auto reset_in = host.input("reset");
-                *static_cast<double*>(reset_in.data) = 42.0;
-                reset_in.mark();
-                host.run("all");
-                assert(value(host.output("count")) == 42.0);
-            }}
-        }}
-        """,
-        board=bundle,
-    )
+    run = build_server(tmp_path, emit_board(reg_schema, spec))
+    count = {"cmd": "get_output", "name": "count"}
+    ok = {"status": "ok"}
+    for config in (pre_dce_json, post_dce_json):
+        assert run([
+            count,
+            {"cmd": "set_external", "name": "tick", "value": None},
+            {"cmd": "call"},
+            count,
+            {"cmd": "set_external", "name": "reset", "value": 42},
+            {"cmd": "call"},
+            count,
+        ], config) == [
+            {**ok, "data": 10.5}, ok, ok, {**ok, "data": 11.5}, ok, ok, {**ok, "data": 42},
+        ]

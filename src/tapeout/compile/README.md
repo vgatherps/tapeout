@@ -53,9 +53,13 @@ trigger needs no further copies after initialization, so reading a fixed value c
 remove a consumer's clock guard. See the
 [schedule tests](../../../tests/compile/test_lower_schedule.py).
 
-## Testing Note
+## Run a generated graph
 
-The inline `compile_cpp` smoke tests in `tests/compile/test_compile_board.py` are a temporary
-stopgap. Avoid adding more ad-hoc C++ compilation inside Python tests; once the proper
-compile-to-server-`dlopen` workflow is built, migrate E2E execution tests onto it and keep
-Python tests focused on lowering and `BoardSpec` verification.
+[Build the emitted bundle](../emit/README.md#compile-and-link) with CMake. Use the
+[C++ board API](../../../cpp/README.md) in applications. The
+[end-to-end tests](../../../tests/compile/test_compile_board.py) send JSON lines to a
+native test server. [The BBO example](../../../tests/compile/book_server.cpp) supplies the
+C++ type and lets the server reflect its fields. The
+[rolling vector test](../../../tests/emit/test_structural_constants_emit.py) indexes a tensor
+of `Vec<3>` and calls `RollingVector(x=vectors[1], window=5)`. The input supplies the vector
+width, so only the window needs to be specified.
