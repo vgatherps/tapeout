@@ -12,7 +12,7 @@ from typing import Any
 from pydantic import SerializerFunctionWrapHandler, StrictStr, model_serializer
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
-from tapeout.ir.refs import EventRef, Link
+from tapeout.ir.refs import Endpoint, EventRef, Link, _require_endpoint
 from tapeout.registry.structural import (
     StructuralScalar,
     StructuralStruct,
@@ -34,10 +34,18 @@ def _validate_positive_shape(shape: tuple[int, ...], *, context: str) -> None:
 
 @dataclass(frozen=True)
 class TensorSpec:
-    """A tensor edge reference paired with its concrete static shape."""
+    """A tensor data endpoint paired with its concrete static shape."""
 
-    ref: Link
+    ref: Endpoint
     shape: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        _require_endpoint(self.ref, "TensorSpec.ref")
+
+
+def _require_tensor_spec(source: object, context: str) -> None:
+    if not isinstance(source, TensorSpec):
+        raise TypeError(f"{context} requires a TensorSpec, got {type(source).__name__}")
 
 
 @dataclass(frozen=True)
@@ -46,6 +54,12 @@ class EventTensorSpec:
 
     ref: EventRef
     shape: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.ref, EventRef):
+            raise TypeError(
+                f"EventTensorSpec.ref requires an EventRef, got {type(self.ref).__name__}"
+            )
 
 
 @dataclass(frozen=True)
@@ -117,6 +131,8 @@ class OutputDecl:
         type_name: ValueType | str,
         shape: tuple[int, ...] | None = None,
     ) -> None:
+        if not isinstance(ref, EventRef):
+            _require_endpoint(ref, "OutputDecl.ref")
         vt = coerce_value_type_input(type_name, context=f"output {name!r}")
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "ref", ref)
@@ -223,9 +239,9 @@ class NodeCall:
     """
 
     definition: str
-    inputs: tuple[tuple[str, Link], ...] = ()
+    inputs: tuple[tuple[str, Endpoint], ...] = ()
     tensor_inputs: tuple[tuple[str, TensorSpec], ...] = ()
-    aggregate_inputs: tuple[tuple[str, tuple[Link, ...]], ...] = ()
+    aggregate_inputs: tuple[tuple[str, tuple[Endpoint, ...]], ...] = ()
     aggregate_tensor_inputs: tuple[tuple[str, tuple[TensorSpec, ...]], ...] = ()
     events: tuple[tuple[str, EventRef], ...] = ()
     tensor_events: tuple[tuple[str, EventTensorSpec], ...] = ()
@@ -234,6 +250,24 @@ class NodeCall:
     map_variant: str | None = None
 
     def __post_init__(self) -> None:
+        for name, ref in self.inputs:
+            _require_endpoint(ref, name)
+        for name, spec in self.tensor_inputs:
+            _require_tensor_spec(spec, name)
+        for name, refs in self.aggregate_inputs:
+            for ref in refs:
+                _require_endpoint(ref, name)
+        for name, specs in self.aggregate_tensor_inputs:
+            for spec in specs:
+                _require_tensor_spec(spec, name)
+        for name, event in self.events:
+            if not isinstance(event, EventRef):
+                raise TypeError(f"event port {name!r} on {self.definition!r} requires an EventRef")
+        for name, tensor_event in self.tensor_events:
+            if not isinstance(tensor_event, EventTensorSpec):
+                raise TypeError(
+                    f"event port {name!r} on {self.definition!r} requires an EventTensorSpec"
+                )
         if self.params is not None:
             try:
                 hash(self.params)
@@ -293,11 +327,12 @@ class NodeCall:
 class FieldAccess:
     """Struct field projection (output port is always 'field')."""
 
-    source: Link
+    source: Endpoint
     field_name: str
     field_type: ValueType
 
-    def __init__(self, source: Link, field_name: str, field_type: ValueType | str) -> None:
+    def __init__(self, source: Endpoint, field_name: str, field_type: ValueType | str) -> None:
+        _require_endpoint(source, "FieldAccess.source")
         vt = coerce_value_type_input(field_type, context=f"FieldAccess.{field_name}")
         object.__setattr__(self, "source", source)
         object.__setattr__(self, "field_name", field_name)
@@ -315,6 +350,7 @@ class TensorIndex:
     def __init__(
         self, source: TensorSpec, indices: tuple[int, ...], element_type: ValueType | str
     ) -> None:
+        _require_tensor_spec(source, "TensorIndex.source")
         if len(indices) != len(source.shape):
             raise ValueError(
                 f"TensorIndex expected {len(source.shape)} indices, got {len(indices)}"
@@ -344,6 +380,7 @@ class TensorSlice:
         output_shape: tuple[int, ...],
         element_type: ValueType | str,
     ) -> None:
+        _require_tensor_spec(source, "TensorSlice.source")
         vt = coerce_value_type_input(element_type, context="TensorSlice.element_type")
         object.__setattr__(self, "source", source)
         object.__setattr__(self, "dims", dims)
@@ -355,13 +392,13 @@ class TensorSlice:
 class TensorGather:
     """Assemble scalars (column-major) into a dense tensor."""
 
-    sources: tuple[Link, ...]
+    sources: tuple[Endpoint, ...]
     shape: tuple[int, ...]
     element_type: ValueType
 
     def __init__(
         self,
-        sources: tuple[Link, ...],
+        sources: tuple[Endpoint, ...],
         shape: tuple[int, ...],
         element_type: ValueType | str,
     ) -> None:
@@ -371,6 +408,8 @@ class TensorGather:
             raise ValueError(
                 f"TensorGather shape {shape} requires {expected} sources, got {len(sources)}"
             )
+        for source in sources:
+            _require_endpoint(source, "TensorGather source")
         vt = coerce_value_type_input(element_type, context="TensorGather.element_type")
         object.__setattr__(self, "sources", sources)
         object.__setattr__(self, "shape", shape)
@@ -391,6 +430,7 @@ class TensorReshape:
         shape: tuple[int, ...],
         element_type: ValueType | str,
     ) -> None:
+        _require_tensor_spec(source, "TensorReshape.source")
         _validate_positive_shape(shape, context="TensorReshape")
         if math.prod(shape) != math.prod(source.shape):
             raise ValueError(f"TensorReshape cannot reshape {source.shape} to {shape}")
@@ -416,6 +456,7 @@ class TensorTranspose:
         output_shape: tuple[int, int],
         element_type: ValueType | str,
     ) -> None:
+        _require_tensor_spec(source, "TensorTranspose.source")
         if len(source.shape) != 2:
             raise ValueError(
                 f"TensorTranspose requires a 2D source tensor, got shape {source.shape}"

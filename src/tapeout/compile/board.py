@@ -24,7 +24,7 @@ from tapeout.ir.nodes import (
     TensorGather,
     TensorIndex,
 )
-from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link, OutputRef, data_of
+from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, OutputRef, data_of
 from tapeout.prep import (
     GraphSnapshot,
     NodeRegistry,
@@ -37,9 +37,8 @@ from tapeout.registry import RegistrySpec, ValueType
 from tapeout.sort import CutConfig, NodeId, SchedulerFactory
 
 
-def _resolve_ref(validated: ValidatedGraph, link: Link) -> Ref:
-    """Resolve a ``Link`` through ``FieldAccess`` and ``TensorIndex`` to an emit ``Ref``."""
-    ep = data_of(link)
+def _resolve_ref(validated: ValidatedGraph, ep: Endpoint) -> Ref:
+    """Resolve a data endpoint through fields and indices to an emit ``Ref``."""
     if isinstance(ep, ExternalRef):
         return Ref(ep)
 
@@ -52,7 +51,7 @@ def _resolve_ref(validated: ValidatedGraph, link: Link) -> Ref:
 
     if isinstance(node, TensorIndex):
         flat = column_major_index(node.indices, node.source.shape)
-        src_ep = data_of(node.source.ref)
+        src_ep = node.source.ref
         if isinstance(src_ep, ExternalRef):
             return Ref(src_ep, flat)
         src_node = nodes[src_ep.node_id]
@@ -89,7 +88,7 @@ def _build_instance(validated: ValidatedGraph, nid: int) -> Instance:
     for port_name, link in node.inputs:
         reads[port_name] = _resolve_ref(validated, link)
     for port_name, ev_link in node.events:
-        reads[port_name] = _resolve_ref(validated, ev_link)
+        reads[port_name] = _resolve_ref(validated, ev_link.data)
     resolved = dict(validated.resolved_nttp_args.get(nid, {}))
     return Instance(node.definition, reads, resolved)
 
@@ -154,7 +153,7 @@ def lower_board(
     outputs: dict[str, Ref] = {}
     output_events: dict[str, Endpoint] = {}
     for out_decl in snapshot.outputs:
-        outputs[out_decl.name] = _resolve_ref(validated, out_decl.ref)
+        outputs[out_decl.name] = _resolve_ref(validated, data_of(out_decl.ref))
         if isinstance(out_decl.ref, EventRef):
             output_events[out_decl.name] = out_decl.ref.trigger
 

@@ -40,7 +40,7 @@ The single entry point `prepare_graph(graph, registry)` runs all four stages in 
 - **`_ir_walk.py`**: Single source of truth for 6-bucket `NodeCall` port maps and IR link
   iteration.
 - **`validator.py`**: Concrete graph validation (DAG acyclicity, types, concrete tensor
-  shapes & `PTRDIFF_MAX` lower-bound byte checks, `EventRef` event-port invariants, full
+  shapes & `PTRDIFF_MAX` lower-bound byte checks, event trigger eligibility, full
   required-port wiring, storage checks for all writes including `cleanup`, presence-only
   `params` checking, and chained `FieldAccess` flattening). Works on both pre- and post-DCE
   `GraphSnapshot`s.
@@ -51,8 +51,20 @@ The single entry point `prepare_graph(graph, registry)` runs all four stages in 
   `tapeout.ir.refs.Endpoint` directly.
 - **`call_graph.py`**: transparent view/gather resolution (shared `_DepNode` DAGs
   and indexed element selection through slices, transposes and reshapes), synthetic event-join and
-  consumed-marker synthesis, and deterministic runtime call dependency lowering.
+  external readiness markers, and deterministic runtime call dependency lowering.
 - **`pipeline.py`**: High-level `prepare_graph` facade.
+
+## Data and events
+
+Ordinary inputs, view sources and gather elements take data endpoints (`ExternalRef`
+or `OutputRef`). Event ports take `EventRef(trigger, data)`. An export can use either
+form. Live IR construction and [wire decoding](snapshot.py) reject the wrong kind.
+Validation and dead code elimination follow both endpoints of an event, even if
+only an export uses it.
+
+`EventLogger(x.trigger_like(tick))` samples `x` when `tick` fires. An ordinary reader
+of `x` waits for `x`, not `tick`. A reader of the logger's `last` waits for the handler
+that writes it. See the [call graph tests](../../../tests/prep/test_access_table_and_call_graph.py).
 
 ## `MethodAccess.upstream_reads` vs. Storage / Gather-Copy Attachment
 
@@ -78,9 +90,6 @@ Consider `VecSum(gather(x, x))`:
   `_build_call_deps`). A `Counter` triggered solely by `tick` keeps `tick` in
   `external_events` without emitting an unreferenced synthetic `tick` marker; adding an
   ordinary reader of `tick` restores the marker.
-- **`SYNTHETIC_EVENT_HANDLER`**: Synthesized per internal `EventRef` trigger encountered
-  through ordinary reads or transparent views/gathers so event-frame guards survive
-  flattening.
 - **Same-node ordering**: Every earlier-declared external handler on a node precedes every
   later-declared external handler on a distinct external (matching Breadboard
   `builder.rs:1169-1185`), and all `EVENT_HANDLER` calls on a node precede its `COMPUTE`.

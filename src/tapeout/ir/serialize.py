@@ -98,18 +98,20 @@ def _ser_endpoint(ref: Endpoint) -> dict[str, Any]:
     return {"node": int(ref.node_id), "port": ref.port}
 
 
+def _ser_event(ref: EventRef) -> dict[str, Any]:
+    return {"event": {"trigger": _ser_endpoint(ref.trigger), "data": _ser_endpoint(ref.data)}}
+
+
 def _ser_link(ref: Link) -> dict[str, Any]:
-    if isinstance(ref, EventRef):
-        return {"event": {"trigger": _ser_endpoint(ref.trigger), "data": _ser_endpoint(ref.data)}}
-    return _ser_endpoint(ref)
+    return _ser_event(ref) if isinstance(ref, EventRef) else _ser_endpoint(ref)
 
 
 def _ser_tensor_spec(spec: TensorSpec) -> dict[str, Any]:
-    return {"ref": _ser_link(spec.ref), "shape": [int(d) for d in spec.shape]}
+    return {"ref": _ser_endpoint(spec.ref), "shape": [int(d) for d in spec.shape]}
 
 
 def _ser_event_tensor_spec(spec: EventTensorSpec) -> dict[str, Any]:
-    return {"ref": _ser_link(spec.ref), "shape": [int(d) for d in spec.shape]}
+    return {"ref": _ser_event(spec.ref), "shape": [int(d) for d in spec.shape]}
 
 
 def _ser_dim(dim: DimSpec) -> dict[str, Any]:
@@ -131,16 +133,16 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
         payload: dict[str, Any] = {
             "kind": "NodeCall",
             "definition": node.definition,
-            "inputs": {k: _ser_link(v) for k, v in node.inputs},
+            "inputs": {k: _ser_endpoint(v) for k, v in node.inputs},
             "tensor_inputs": {k: _ser_tensor_spec(v) for k, v in node.tensor_inputs},
             "aggregate_inputs": {
-                k: [_ser_link(item) for item in vs] for k, vs in node.aggregate_inputs
+                k: [_ser_endpoint(item) for item in vs] for k, vs in node.aggregate_inputs
             },
             "aggregate_tensor_inputs": {
                 k: [_ser_tensor_spec(item) for item in vs]
                 for k, vs in node.aggregate_tensor_inputs
             },
-            "events": {k: _ser_link(v) for k, v in node.events},
+            "events": {k: _ser_event(v) for k, v in node.events},
             "tensor_events": {
                 k: _ser_event_tensor_spec(v) for k, v in node.tensor_events
             },
@@ -157,7 +159,7 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
     if isinstance(node, FieldAccess):
         return {
             "kind": "FieldAccess",
-            "source": _ser_link(node.source),
+            "source": _ser_endpoint(node.source),
             "field": node.field_name,
             "field_type": _ser_value_type(node.field_type),
             **meta,
@@ -185,7 +187,7 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
     if isinstance(node, TensorGather):
         return {
             "kind": "TensorGather",
-            "sources": [_ser_link(s) for s in node.sources],
+            "sources": [_ser_endpoint(s) for s in node.sources],
             "shape": [int(d) for d in node.shape],
             "element_type": _ser_value_type(node.element_type),
             **meta,

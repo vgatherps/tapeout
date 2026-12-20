@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from types import MappingProxyType
 
-from tapeout.ir.refs import Endpoint, Link, data_of
+from tapeout.ir.refs import Endpoint, ExternalRef, Link, OutputRef, data_of
 from tapeout.registry.structural import ValueType, coerce_value_type_input
 
 _EMPTY_NESTING: Mapping[Endpoint, NestingInfo] = MappingProxyType({})
@@ -38,13 +38,13 @@ class GatherBuffer:
     """One dense gather destination buffer and its ordered scalar sources."""
 
     buffer_id: int
-    sources: tuple[Link, ...]
+    sources: tuple[Endpoint, ...]
     element_type: ValueType
 
     def __init__(
         self,
         buffer_id: int,
-        sources: tuple[Link, ...],
+        sources: tuple[Endpoint, ...],
         element_type: ValueType | str,
     ) -> None:
         buf_id = _require_int_coord(buffer_id, "buffer_id")
@@ -52,6 +52,9 @@ class GatherBuffer:
             raise GatherPlanError(f"buffer_id must be a non-negative int, got {buffer_id!r}")
         if not sources:
             raise GatherPlanError(f"GatherBuffer {buffer_id} must have at least one source")
+        for src in sources:
+            if not isinstance(src, (OutputRef, ExternalRef)):
+                raise GatherPlanError(f"GatherBuffer {buffer_id} sources must be Endpoints")
         if isinstance(element_type, str) and not element_type:
             raise GatherPlanError(f"GatherBuffer {buffer_id} element_type must be non-empty")
         try:
@@ -98,13 +101,12 @@ class GatherCopy:
 
 @dataclass(frozen=True, slots=True, init=False)
 class CopySourceGroup:
-    """Per-buffer grouping of copies from one canonical source, retaining trigger links."""
+    """All destinations copied from one data endpoint in a single buffer."""
 
     dest_buffer_id: int
     source: Endpoint
     dest_indices: tuple[int, ...]
     element_type: ValueType
-    original_links: tuple[Link, ...]
 
     def __init__(
         self,
@@ -112,14 +114,12 @@ class CopySourceGroup:
         source: Endpoint,
         dest_indices: tuple[int, ...],
         element_type: ValueType | str,
-        original_links: tuple[Link, ...],
     ) -> None:
         vt = coerce_value_type_input(element_type, context="CopySourceGroup element_type")
         object.__setattr__(self, "dest_buffer_id", dest_buffer_id)
         object.__setattr__(self, "source", source)
         object.__setattr__(self, "dest_indices", dest_indices)
         object.__setattr__(self, "element_type", vt)
-        object.__setattr__(self, "original_links", original_links)
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,23 +148,6 @@ def _sort_unique_buffers(buffers: Sequence[GatherBuffer]) -> list[GatherBuffer]:
     return sorted_buffers
 
 
-def _build_copy_groups(
-    buf: GatherBuffer,
-    canon: tuple[Endpoint, ...],
-    src_to_indices: Mapping[Endpoint, Sequence[int]],
-) -> list[CopySourceGroup]:
-    by_src: dict[Endpoint, list[Link]] = defaultdict(list)
-    seen: set[Link] = set()
-    for orig_link, src in zip(buf.sources, canon, strict=True):
-        if src in src_to_indices and orig_link not in seen:
-            seen.add(orig_link)
-            by_src[src].append(orig_link)
-    return [
-        CopySourceGroup(buf.buffer_id, src, tuple(indices), buf.element_type, tuple(by_src[src]))
-        for src, indices in src_to_indices.items()
-    ]
-
-
 def plan_gather(
     buffers: Sequence[GatherBuffer],
     *,
@@ -178,12 +161,11 @@ def plan_gather(
     if not buffers:
         return GatherAllocationPlan()
 
-    # 1. Canonicalize each buffer's sources and collect per-source buffer demand.
+    # 1. Collect the buffers that need each source.
     sorted_buffers = _sort_unique_buffers(buffers)
-    canon_per_buf = [tuple(data_of(link) for link in buf.sources) for buf in sorted_buffers]
     wanted_by: dict[Endpoint, list[int]] = defaultdict(list)
-    for buf_idx, canon in enumerate(canon_per_buf):
-        for src in dict.fromkeys(canon):
+    for buf_idx, buf in enumerate(sorted_buffers):
+        for src in dict.fromkeys(buf.sources):
             wanted_by[src].append(buf_idx)
 
     # 2. Assign uncontested movable sources and break conflicts by highest uncontested count.
@@ -208,18 +190,19 @@ def plan_gather(
     copy_operations: list[GatherCopy] = []
     copy_source_groups: list[CopySourceGroup] = []
     for buf_idx, buf in enumerate(sorted_buffers):
-        canon = canon_per_buf[buf_idx]
         pending_nest = won_by_buf[buf_idx]
         buf_copy_groups: dict[Endpoint, list[int]] = defaultdict(list)
-        for pos, src in enumerate(canon):
+        for pos, src in enumerate(buf.sources):
             if src in pending_nest:
                 pending_nest.remove(src)
                 nesting_allocations[src] = NestingInfo(buf.buffer_id, pos)
             else:
                 copy_operations.append(GatherCopy(buf.buffer_id, src, pos, buf.element_type))
                 buf_copy_groups[src].append(pos)
-        if buf_copy_groups:
-            copy_source_groups.extend(_build_copy_groups(buf, canon, buf_copy_groups))
+        for src, indices in buf_copy_groups.items():
+            copy_source_groups.append(
+                CopySourceGroup(buf.buffer_id, src, tuple(indices), buf.element_type)
+            )
 
     return GatherAllocationPlan(
         nesting_allocations=MappingProxyType(nesting_allocations),
@@ -228,19 +211,9 @@ def plan_gather(
     )
 
 
-def _first_positions_by_buffer(
-    canon_by_id: Mapping[int, tuple[Endpoint, ...]],
-) -> dict[int, dict[Endpoint, int]]:
-    return {
-        buf_id: {canon[i]: i for i in range(len(canon) - 1, -1, -1)}
-        for buf_id, canon in canon_by_id.items()
-    }
-
-
 def _validate_nestings(
     plan: GatherAllocationPlan,
     buffers_by_id: Mapping[int, GatherBuffer],
-    canon_by_id: Mapping[int, tuple[Endpoint, ...]],
     first_pos_by_id: Mapping[int, Mapping[Endpoint, int]],
     immovable: AbstractSet[Endpoint],
 ) -> set[tuple[int, int]]:
@@ -254,16 +227,16 @@ def _validate_nestings(
         pos = _require_int_coord(info.element_index, "nesting element_index")
         if buf_id not in buffers_by_id:
             raise GatherPlanError(f"nested source {src!r} targets unknown buffer_id {buf_id}")
-        canon = canon_by_id[buf_id]
-        if not (0 <= pos < len(canon)):
+        sources = buffers_by_id[buf_id].sources
+        if not (0 <= pos < len(sources)):
             raise GatherPlanError(f"nested source {src!r} index {pos} out of range for {buf_id}")
         coord = (buf_id, pos)
         if coord in nested_slots:
             raise GatherPlanError(f"multiple sources nest in slot {coord}: {src!r}")
         if prev_nest is not None and coord <= prev_nest:
             raise GatherPlanError(f"nesting_allocations not strictly increasing: {coord}")
-        if canon[pos] != src:
-            raise GatherPlanError(f"nested {src!r} at {coord} does not match {canon[pos]!r}")
+        if sources[pos] != src:
+            raise GatherPlanError(f"nested {src!r} at {coord} does not match {sources[pos]!r}")
         first = first_pos_by_id[buf_id][src]
         if pos != first:
             raise GatherPlanError(f"nested {src!r} at {pos}, first occurrence is {first}")
@@ -276,7 +249,6 @@ def _validate_copies(
     plan: GatherAllocationPlan,
     sorted_buffers: Sequence[GatherBuffer],
     buffers_by_id: Mapping[int, GatherBuffer],
-    canon_by_id: Mapping[int, tuple[Endpoint, ...]],
     nested_slots: AbstractSet[tuple[int, int]],
 ) -> dict[int, dict[Endpoint, list[int]]]:
     """Verify copy ordering, validity, mutual exclusion with nesting, and full slot coverage."""
@@ -292,25 +264,26 @@ def _validate_copies(
         dest_buf = buffers_by_id.get(buf_id)
         if dest_buf is None:
             raise GatherPlanError(f"copy_operation targets unknown buffer_id {buf_id}")
-        canon = canon_by_id[buf_id]
-        if not (0 <= pos < len(canon)):
+        if not (0 <= pos < len(dest_buf.sources)):
             raise GatherPlanError(f"copy_operation index {pos} out of range for {buf_id}")
         if coord in copied_slots:
             raise GatherPlanError(f"duplicate copy_operation targeting slot {coord}")
         if coord in nested_slots:
             raise GatherPlanError(f"slot {coord} is both nested and copied")
-        if copy.source != canon[pos]:
-            raise GatherPlanError(f"copy at {coord} has source {copy.source!r} != {canon[pos]!r}")
+        if copy.source != dest_buf.sources[pos]:
+            raise GatherPlanError(
+                f"copy at {coord} has source {copy.source!r} != {dest_buf.sources[pos]!r}"
+            )
         if copy.element_type != dest_buf.element_type:
             raise GatherPlanError(f"copy at {coord} has element_type {copy.element_type!r}")
         copied_slots.add(coord)
         copies_by_buf_src[buf_id][copy.source].append(pos)
         prev_copy = coord
 
-    if len(nested_slots) + len(copied_slots) != sum(len(c) for c in canon_by_id.values()):
+    if len(nested_slots) + len(copied_slots) != sum(len(b.sources) for b in sorted_buffers):
         covered = nested_slots | copied_slots
         for buf in sorted_buffers:
-            for pos in range(len(canon_by_id[buf.buffer_id])):
+            for pos in range(len(buf.sources)):
                 if (buf.buffer_id, pos) not in covered:
                     raise GatherPlanError(f"slot {(buf.buffer_id, pos)} neither nested nor copied")
 
@@ -321,14 +294,13 @@ def _validate_conflict_winners(
     plan: GatherAllocationPlan,
     sorted_buffers: Sequence[GatherBuffer],
     buffers_by_id: Mapping[int, GatherBuffer],
-    canon_by_id: Mapping[int, tuple[Endpoint, ...]],
     first_pos_by_id: Mapping[int, Mapping[Endpoint, int]],
     immovable: AbstractSet[Endpoint],
 ) -> None:
     """Independently recompute uncontested scores and check every movable source's winner."""
     wanted_by: dict[Endpoint, list[int]] = defaultdict(list)
     for buf in sorted_buffers:
-        for src in dict.fromkeys(canon_by_id[buf.buffer_id]):
+        for src in dict.fromkeys(buf.sources):
             if src not in immovable:
                 wanted_by[src].append(buf.buffer_id)
     eligible_score = dict.fromkeys(buffers_by_id, 0)
@@ -348,40 +320,37 @@ def _validate_conflict_winners(
 def _validate_copy_source_groups(
     plan: GatherAllocationPlan,
     buffers_by_id: Mapping[int, GatherBuffer],
-    canon_by_id: Mapping[int, tuple[Endpoint, ...]],
     copies_by_buf_src: Mapping[int, Mapping[Endpoint, Sequence[int]]],
 ) -> None:
-    """Verify CopySourceGroup ordering, uniqueness, partition equality, and original_links."""
+    """Verify that groups partition the copies in first-destination order."""
     seen_groups: set[tuple[int, Endpoint]] = set()
     prev_group: tuple[int, int] | None = None
     for group in plan.copy_source_groups:
         buf_id = _require_int_coord(group.dest_buffer_id, "copy_source_group dest_buffer_id")
         if not group.dest_indices:
             raise GatherPlanError(f"copy_source_group for {group.source!r} has empty dest_indices")
-        indices = tuple(
-            _require_int_coord(idx, "copy_source_group dest_index") for idx in group.dest_indices
-        )
+        for idx in group.dest_indices:
+            _require_int_coord(idx, "copy_source_group dest_index")
         key = (buf_id, group.source)
         if key in seen_groups:
             raise GatherPlanError(f"duplicate copy_source_group for {key}")
-        g_coord = (buf_id, indices[0])
+        g_coord = (buf_id, group.dest_indices[0])
         if prev_group is not None and g_coord <= prev_group:
             raise GatherPlanError(f"copy_source_groups not ordered by key: {g_coord}")
         seen_groups.add(key)
         prev_group = g_coord
 
-    expected_groups = tuple(
-        g
-        for buf_id, src_to_indices in copies_by_buf_src.items()
-        for g in _build_copy_groups(buffers_by_id[buf_id], canon_by_id[buf_id], src_to_indices)
-    )
-    if plan.copy_source_groups != expected_groups:
-        for a, e in zip(plan.copy_source_groups, expected_groups, strict=False):
-            if a != e and a.original_links != e.original_links and (
-                a.dest_buffer_id, a.source, a.dest_indices, a.element_type
-            ) == (e.dest_buffer_id, e.source, e.dest_indices, e.element_type):
-                raise GatherPlanError(f"copy_source_group original_links mismatch: {a} != {e}")
+    if len(seen_groups) != sum(len(sources) for sources in copies_by_buf_src.values()):
         raise GatherPlanError("copy_source_groups do not exactly partition copy_operations")
+    for group in plan.copy_source_groups:
+        buf_id = group.dest_buffer_id
+        indices = copies_by_buf_src.get(buf_id, {}).get(group.source)
+        if (
+            indices is None
+            or group.dest_indices != tuple(indices)
+            or group.element_type != buffers_by_id[buf_id].element_type
+        ):
+            raise GatherPlanError("copy_source_groups do not exactly partition copy_operations")
 
 
 def validate_gather_plan(
@@ -393,16 +362,12 @@ def validate_gather_plan(
     """Independently verify all structural and semantic invariants of a gather plan."""
     sorted_buffers = _sort_unique_buffers(buffers)
     buffers_by_id = {b.buffer_id: b for b in sorted_buffers}
-    canon_by_id = {b.buffer_id: tuple(data_of(link) for link in b.sources) for b in sorted_buffers}
-    first_pos_by_id = _first_positions_by_buffer(canon_by_id)
+    first_pos_by_id = {
+        b.buffer_id: {b.sources[i]: i for i in range(len(b.sources) - 1, -1, -1)}
+        for b in sorted_buffers
+    }
 
-    nested_slots = _validate_nestings(
-        plan, buffers_by_id, canon_by_id, first_pos_by_id, immovable
-    )
-    copies_by_buf_src = _validate_copies(
-        plan, sorted_buffers, buffers_by_id, canon_by_id, nested_slots
-    )
-    _validate_conflict_winners(
-        plan, sorted_buffers, buffers_by_id, canon_by_id, first_pos_by_id, immovable
-    )
-    _validate_copy_source_groups(plan, buffers_by_id, canon_by_id, copies_by_buf_src)
+    nested_slots = _validate_nestings(plan, buffers_by_id, first_pos_by_id, immovable)
+    copies_by_buf_src = _validate_copies(plan, sorted_buffers, buffers_by_id, nested_slots)
+    _validate_conflict_winners(plan, sorted_buffers, buffers_by_id, first_pos_by_id, immovable)
+    _validate_copy_source_groups(plan, buffers_by_id, copies_by_buf_src)

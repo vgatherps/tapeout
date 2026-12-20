@@ -21,7 +21,6 @@ class CallKind(Enum):
     CLEANUP = "cleanup"
     SYNTHETIC_EVENT_JOIN = "synthetic_event_join"
     SYNTHETIC_EXTERNAL_HANDLER = "synthetic_external_handler"
-    SYNTHETIC_EVENT_HANDLER = "synthetic_event_handler"
 
 
 RUNTIME_CALL_KINDS: frozenset[CallKind] = frozenset(
@@ -30,7 +29,6 @@ RUNTIME_CALL_KINDS: frozenset[CallKind] = frozenset(
         CallKind.EVENT_HANDLER,
         CallKind.SYNTHETIC_EVENT_JOIN,
         CallKind.SYNTHETIC_EXTERNAL_HANDLER,
-        CallKind.SYNTHETIC_EVENT_HANDLER,
     }
 )
 
@@ -38,7 +36,6 @@ _SYNTHETIC_CALL_KINDS: frozenset[CallKind] = frozenset(
     {
         CallKind.SYNTHETIC_EVENT_JOIN,
         CallKind.SYNTHETIC_EXTERNAL_HANDLER,
-        CallKind.SYNTHETIC_EVENT_HANDLER,
     }
 )
 

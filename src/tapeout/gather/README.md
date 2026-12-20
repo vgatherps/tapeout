@@ -17,9 +17,8 @@ Because gather buffers never nest inside one another, nesting is strictly
 
 ## Allocation Formalism
 
-Every `Link` in a gather buffer is first canonicalized to its storage identity
-via `data_of(link) -> Endpoint` (`OutputRef | ExternalRef`). Given a set of
-`GatherBuffer`s and a set of `immovable` endpoints:
+A `GatherBuffer` lists data endpoints (`OutputRef` or `ExternalRef`) in column-major
+order. Given these buffers and a set of `immovable` endpoints:
 
 > Slot `p` of buffer `B` holds canonical source `e` **in-place** if and only if
 > `e` is movable (`e not in immovable`), `B` is `e`'s **winner buffer**, and `p`
@@ -85,17 +84,13 @@ Some scalars cannot be relocated into a gather buffer's backing array:
   passing either `x.ref` (`EventRef(x, x)`) or `x.trigger_like(tick).ref`
   (`EventRef(tick, x)`) pins `x` — never `tick`.
 
-## Trigger Preservation via `CopySourceGroup.original_links`
+## Repeated sources
 
-Storage identity is canonicalized to `Endpoint`, but downstream copy scheduling
-still needs every trigger edge associated with a copied source in a buffer.
-
-For example, in a buffer with sources `[EventRef(trigger=clk, data=x), x]`,
-slot `0` nests `x` and slot `1` copies `x`. If the copy group only recorded
-slot `1`'s plain link `x`, the copy scheduler would lose the `clk` trigger.
-`CopySourceGroup.original_links` therefore retains **all distinct original
-`Link`s** referencing `source` anywhere in `dest_buffer_id` (including nested
-slots) in first-seen order.
+`CopySourceGroup` lists the destination slots copied from one endpoint in one
+buffer. In `[x, x, x]`, if `x` lives in slot 0, the group covers slots 1 and 2.
+If `x` is pinned, the group covers all three. [Scheduling](../compile/README.md)
+orders the copies after the writer of `x`. See the
+[allocation tests](../../../tests/gather/test_gather_plan.py).
 
 ## Post-DCE Graph Adapter (`HasNodes`, Zero `prep` Coupling)
 
@@ -130,8 +125,5 @@ validate_gather_plan(plan, buffers, immovable=immovable)
   `take([2, 0, 2])` and row/column/diagonal extraction remain in Python /
   `LazyBag` until materialized.
 - **Contiguous-run dense stacking (targeted future IR extension)**: represent
-  dense stacking as `(source link, start, count)` runs in typed elements with
-  destination offsets computed as prefix sums of counts and independently owned
-  destination buffers, preserving original trigger links and accounting for copy
-  work when splitting chunks so `hstack`/`vstack` scale with run count rather
-  than element count.
+  dense stacking as `(source endpoint, start, count)` runs in typed elements with
+  destination offsets computed as prefix sums of counts.

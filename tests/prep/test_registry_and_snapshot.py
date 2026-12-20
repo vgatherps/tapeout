@@ -221,6 +221,8 @@ def test_wire_round_trip_all_ir_node_kinds() -> None:
     )
     g.add_output_ref("out", OutputRef(call_id, "y"), type_name="F64")
     g.add_output_ref("t_out", OutputRef(tt_id, "tensor"), type_name="F64", shape=(3, 2))
+    pair = EventRef(ExternalRef("x"), OutputRef(tt_id, "tensor"))
+    g.add_output_ref("sample", pair, type_name="F64", shape=(3, 2))
 
     live = snapshot_from_graph(g)
     wire = load_graph_json(g.to_json())
@@ -231,6 +233,9 @@ def test_wire_round_trip_all_ir_node_kinds() -> None:
     live_call = live.nodes[call_id]
     wire_call = wire.nodes[call_id]
     assert isinstance(live_call, NodeCall) and isinstance(wire_call, NodeCall)
+    assert wire.outputs == live.outputs
+    assert wire_call.events == live_call.events
+    assert wire_call.tensor_events == live_call.tensor_events
     assert live_call.params == float("inf")
     # Quoted wire token "Infinity" preserved distinctly on wire until schema validation
     assert wire_call.params == "Infinity"
@@ -239,6 +244,27 @@ def test_wire_round_trip_all_ir_node_kinds() -> None:
         ("Scale", StructuralScalar("f64", -0.0)),
         ("Width", StructuralScalar("u64", 4)),
     )
+
+
+def test_wire_rejects_wrong_link_kinds() -> None:
+    x = {"ext": "x"}
+    event = {"event": {"trigger": {"ext": "tick"}, "data": x}}
+    tensor = {"ref": event, "shape": [2]}
+    f64 = {"family": "F64", "args": {}}
+    call = {"kind": "NodeCall", "definition": "Rich"}
+    for node in (
+        {**call, "inputs": {"a": event}},
+        {**call, "aggregate_inputs": {"items": [x, event]}},
+        {**call, "tensor_inputs": {"t": tensor}},
+        {**call, "aggregate_tensor_inputs": {"items": [tensor]}},
+        {**call, "events": {"ev": x}},
+        {**call, "tensor_events": {"ev": {"ref": x, "shape": [2]}}},
+        {"kind": "FieldAccess", "source": event, "field": "x", "field_type": f64},
+        {"kind": "TensorIndex", "source": tensor, "indices": [0], "element_type": f64},
+        {"kind": "TensorGather", "sources": [x, event], "shape": [2], "element_type": f64},
+    ):
+        with pytest.raises(GraphLoadError, match=r"nodes\.0\."):
+            load_graph_dict({"schema_version": 2, "externals": [], "nodes": [node], "outputs": []})
 
 
 def test_omitted_params_vs_explicit_null_and_strict_wire_errors() -> None:

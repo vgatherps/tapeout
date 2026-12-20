@@ -3759,12 +3759,12 @@ def test_ordinary_tensor_reads_strip_linked_triggers(tmp_path: Path) -> None:
     assert ExternalRef("clock") not in prep_trig.external_events
 
 
-def test_ordinary_views_normalize_triggers_while_preserving_event_ports_and_raw_ir(
+def test_ordinary_views_normalize_triggers_while_preserving_event_ports(
     tmp_path: Path,
 ) -> None:
     """Indexed/sliced/transposed/reshaped reads drop clock triggers without breaking events."""
-    from tapeout.ir.nodes import TensorIndex, TensorSpec
-    from tapeout.ir.refs import EventRef, OutputRef
+    from tapeout.ir.nodes import TensorSpec
+    from tapeout.ir.refs import EventRef
     from tapeout.prep import load_registry as load_prep_registry
     from tapeout.prep import prepare_graph
 
@@ -3912,30 +3912,9 @@ def test_ordinary_views_normalize_triggers_while_preserving_event_ports_and_raw_
     prep_ev = prepare_graph(g_ev, prep_reg)
     assert ExternalRef("clock") in prep_ev.external_events
 
-    # 4. Intentionally linked low-level IR views still propagate their inner trigger.
-    with Graph() as g_raw:
-        g_raw.declare_tensor_external("t", "F64", (4,))
-        g_raw.declare_scalar_external("x", "F64")
-        g_raw.declare_scalar_external("clock", "F64")
-        idx_id = g_raw.add_node(
-            TensorIndex(
-                source=TensorSpec(
-                    ref=EventRef(trigger=ExternalRef("clock"), data=ExternalRef("t")),
-                    shape=(4,),
-                ),
-                indices=(0,),
-                element_type="F64",
-            )
-        )
-        add_id = g_raw.add_node(
-            NodeCall(
-                "Add",
-                inputs=(("a", OutputRef(idx_id, "element")), ("b", ExternalRef("x"))),
-            )
-        )
-        g_raw.add_output_ref("out", OutputRef(add_id, "out"), type_name="F64")
-    prep_raw = prepare_graph(g_raw, prep_reg)
-    assert ExternalRef("clock") in prep_raw.external_events
+    # 4. Raw IR must already have projected the ordinary tensor to data.
+    with pytest.raises(TypeError, match="TensorSpec.ref requires an Endpoint"):
+        TensorSpec(EventRef(ExternalRef("clock"), ExternalRef("t")), (4,))  # type: ignore[arg-type]
 
 
 def test_direct_scalar_rewrap_and_conflicting_explicit_type_rejection(tmp_path: Path) -> None:

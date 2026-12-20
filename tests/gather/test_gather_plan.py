@@ -36,7 +36,7 @@ from tapeout.ir import (
     TensorIndex,
     TensorSpec,
 )
-from tests._sample_types import Price, Tick
+from tests._sample_types import Price
 
 
 def _ext(name: str) -> ExternalRef:
@@ -47,7 +47,7 @@ def _out(node_id: int, port: str = "value") -> OutputRef:
     return OutputRef(node_id, port)
 
 
-def _buf(bid: int, *srcs: Link, element_type: str = "F64") -> GatherBuffer:
+def _buf(bid: int, *srcs: Endpoint, element_type: str = "F64") -> GatherBuffer:
     return GatherBuffer(buffer_id=bid, sources=srcs, element_type=element_type)
 
 
@@ -124,7 +124,7 @@ def test_duplicate_source_within_one_buffer_first_nests_rest_copy() -> None:
         GatherCopy(10, _ext("x"), 2, "F64"),
     )
     assert plan.copy_source_groups == (
-        CopySourceGroup(10, _ext("x"), (1, 2), "F64", (_ext("x"),)),
+        CopySourceGroup(10, _ext("x"), (1, 2), "F64"),
     )
 
 
@@ -260,7 +260,7 @@ def test_post_dce_surviving_sparse_mapping_and_has_nodes_protocol() -> None:
         assert post_plan.nesting_allocations == {_ext("x"): NestingInfo(live_id, 0)}
         assert post_plan.copy_operations == (GatherCopy(live_id, _ext("x"), 1, "F64"),)
         assert post_plan.copy_source_groups == (
-            CopySourceGroup(live_id, _ext("x"), (1,), "F64", (_ext("x"),)),
+            CopySourceGroup(live_id, _ext("x"), (1,), "F64"),
         )
 
 
@@ -295,7 +295,7 @@ def test_post_dce_sparse_mapping_preserves_original_ids_and_pins() -> None:
     assert plan.nesting_allocations == {_out(prod2_id, "value"): NestingInfo(gather_id, 1)}
     assert plan.copy_operations == (GatherCopy(gather_id, prod1_pin, 0, "F64"),)
     assert plan.copy_source_groups == (
-        CopySourceGroup(gather_id, prod1_pin, (0,), "F64", (prod1_pin,)),
+        CopySourceGroup(gather_id, prod1_pin, (0,), "F64"),
     )
 
 
@@ -304,13 +304,13 @@ def test_extra_immovable_canonicalizes_typed_event_refs() -> None:
     # x.trigger_like(tick).ref = EventRef(tick, x); both must pin x, NOT tick.
     g = Graph()
     x = g.add_external("x", Price)
-    tick = g.add_external("tick", Tick)
+    tick = g.add_external("tick", Price)
     x_on_tick = x.trigger_like(tick)
 
     assert x.ref == EventRef(trigger=_ext("x"), data=_ext("x"))
     assert x_on_tick.ref == EventRef(trigger=_ext("tick"), data=_ext("x"))
     gid = g.add_node(
-        TensorGather(sources=(x_on_tick.ref, tick.ref), shape=(2,), element_type="Price")
+        TensorGather(sources=(_ext("x"), _ext("tick")), shape=(2,), element_type="Price")
     )
 
     for pin in (x.ref, x_on_tick.ref):
@@ -322,57 +322,20 @@ def test_extra_immovable_canonicalizes_typed_event_refs() -> None:
         assert plan.get_nesting(tick.ref) == NestingInfo(gid, 1)
         assert plan.copy_operations == (GatherCopy(gid, _ext("x"), 0, "Price"),)
         assert plan.copy_source_groups == (
-            CopySourceGroup(gid, _ext("x"), (0,), "Price", (x_on_tick.ref,)),
+            CopySourceGroup(gid, _ext("x"), (0,), "Price"),
         )
 
 
-def test_event_ref_canonicalization_and_trigger_preservation() -> None:
+def test_event_pin_on_output_does_not_pin_trigger() -> None:
     g = Graph()
-    g.declare_scalar_external("clk", "F64")
-    g.declare_scalar_external("x", "F64")
-    g.declare_scalar_external("point", "Point")
-
-    prod_id = g.add_node(NodeCall(definition="Producer", inputs=(("in", _ext("x")),)))
-    trig_id = g.add_node(NodeCall(definition="Clock", inputs=(("in", _ext("clk")),)))
-    fa_id = g.add_node(FieldAccess(source=_ext("point"), field_name="x", field_type="F64"))
-
-    linked_node = EventRef(trigger=_out(trig_id, "trigger"), data=_out(prod_id, "value"))
-    native_node = EventRef(trigger=_out(prod_id, "tick"), data=_out(prod_id, "tick"))
-    linked_ext = EventRef(trigger=_ext("clk"), data=_ext("x"))
-    immovable_ev = EventRef(trigger=_ext("clk"), data=_out(fa_id, "field"))
-
-    prod_val = _out(prod_id, "value")
-    gid = g.add_node(
-        TensorGather(
-            sources=(linked_node, prod_val, native_node, linked_ext, _ext("x"), immovable_ev),
-            shape=(6,),
-            element_type="F64",
-        )
-    )
-    plan = _plan_source_and_verify(g)
-    assert plan.get_nesting(linked_node) == NestingInfo(gid, 0)
-    assert plan.get_nesting(prod_val) == NestingInfo(gid, 0)
-    assert plan.get_nesting(native_node) == NestingInfo(gid, 2)
-    assert plan.get_nesting(linked_ext) == NestingInfo(gid, 3)
-    assert plan.get_nesting(immovable_ev) is None
-    assert plan.copy_source_groups == (
-        CopySourceGroup(gid, prod_val, (1,), "F64", (linked_node, prod_val)),
-        CopySourceGroup(gid, _ext("x"), (4,), "F64", (linked_ext, _ext("x"))),
-        CopySourceGroup(gid, _out(fa_id, "field"), (5,), "F64", (immovable_ev,)),
-    )
-
-    # Trigger only on nested slot, plus multiple distinct triggers deduped in first-seen order.
-    ev1 = EventRef(trigger=_ext("clk1"), data=_ext("x"))
-    ev2 = EventRef(trigger=_ext("clk2"), data=_ext("x"))
-    assert _plan_and_verify([_buf(10, ev1, _ext("x"))]).copy_source_groups == (
-        CopySourceGroup(10, _ext("x"), (1,), "F64", (ev1, _ext("x"))),
-    )
-    assert _plan_and_verify([_buf(10, ev1, ev2, ev1)]).copy_source_groups == (
-        CopySourceGroup(10, _ext("x"), (1, 2), "F64", (ev1, ev2)),
-    )
-    assert _plan_and_verify([_buf(20, _ext("x"), ev1, ev2, _ext("x"))]).copy_source_groups == (
-        CopySourceGroup(20, _ext("x"), (1, 2, 3), "F64", (_ext("x"), ev1, ev2)),
-    )
+    value = _out(g.add_node(NodeCall("Producer")))
+    trigger = _out(g.add_node(NodeCall("Clock")))
+    gid = g.add_node(TensorGather((value, trigger, value), (3,), "F64"))
+    pin = EventRef(trigger, value)
+    plan = _plan_source_and_verify(g, extra_immovable={pin})
+    assert plan.get_nesting(pin) is None
+    assert plan.nesting_allocations == {trigger: NestingInfo(gid, 1)}
+    assert plan.copy_source_groups == (CopySourceGroup(gid, value, (0, 2), "F64"),)
 
 
 def test_copy_source_groups_ordering_and_mixed_element_types() -> None:
@@ -382,12 +345,12 @@ def test_copy_source_groups_ordering_and_mixed_element_types() -> None:
     plan = _plan_and_verify([b20, b10], immovable=frozenset({f1, f2, f3}))
     assert plan.nesting_allocations == {_ext("p"): NestingInfo(20, 0)}
     assert plan.copy_source_groups == (
-        CopySourceGroup(10, f1, (0, 2), "F32", (f1,)),
-        CopySourceGroup(10, f2, (1, 4), "F32", (f2,)),
-        CopySourceGroup(10, f3, (3,), "F32", (f3,)),
-        CopySourceGroup(20, f2, (1,), "Point", (f2,)),
-        CopySourceGroup(20, _ext("p"), (2,), "Point", (_ext("p"),)),
-        CopySourceGroup(20, f1, (3,), "Point", (f1,)),
+        CopySourceGroup(10, f1, (0, 2), "F32"),
+        CopySourceGroup(10, f2, (1, 4), "F32"),
+        CopySourceGroup(10, f3, (3,), "F32"),
+        CopySourceGroup(20, f2, (1,), "Point"),
+        CopySourceGroup(20, _ext("p"), (2,), "Point"),
+        CopySourceGroup(20, f1, (3,), "Point"),
     )
 
 
@@ -411,6 +374,8 @@ def test_unsorted_buffer_input_determinism_and_immutability() -> None:
 
 
 def test_input_validation_errors() -> None:
+    with pytest.raises(GatherPlanError, match="sources must be Endpoints"):
+        _buf(10, EventRef(_ext("tick"), _ext("x")))  # type: ignore[arg-type]
     dup = [_buf(5, _ext("a")), _buf(5, _ext("b"))]
     with pytest.raises(GatherPlanError, match="duplicate gather buffer_id 5"):
         plan_gather(dup)
@@ -436,7 +401,6 @@ _A, _B, _S, _T, _U, _X = (_ext(k) for k in ("a", "b", "s", "t", "u", "x"))
 _F1, _F2 = _out(1, "field"), _out(2, "field")
 _IMM: frozenset[Endpoint] = frozenset({_F1, _F2})
 _IMM_X: frozenset[Endpoint] = frozenset({_X})
-_EV1, _EV2 = EventRef(_ext("clk1"), _X), EventRef(_ext("clk2"), _X)
 _A_B = [_buf(10, _A)]
 _AB = [_buf(10, _A, _B)]
 _X1 = [_buf(1, _X)]
@@ -448,11 +412,8 @@ def _c(bid: int, src: Endpoint, idx: int, ty: str = "F64") -> GatherCopy:
     return GatherCopy(bid, src, idx, ty)
 
 
-def _g(
-    bid: int, src: Endpoint, idxs: tuple[int, ...], links: tuple[Link, ...] | None = None,
-    ty: str = "F64",
-) -> CopySourceGroup:
-    return CopySourceGroup(bid, src, idxs, ty, links if links is not None else (src,))
+def _g(bid: int, src: Endpoint, idxs: tuple[int, ...], ty: str = "F64") -> CopySourceGroup:
+    return CopySourceGroup(bid, src, idxs, ty)
 
 
 def _p(
@@ -545,13 +506,9 @@ _INVALID_CASES: list[
     ("group_wrong_type", _F12, _IMM,
      _p(copies=_F12_CPY, groups=(_g(10, _F1, (0, 2), ty="F32"), _g(10, _F2, (1,)))),
      "do not exactly partition"),
-    ("orig_links_drop_nested", [_buf(10, _EV1, _X)], _NO_IMM,
-     _p({_X: _N(10, 0)}, (_c(10, _X, 1),), (_g(10, _X, (1,), (_X,)),)), "original_links"),
-    ("orig_links_wrong_order", [_buf(10, _EV1, _X)], _NO_IMM,
-     _p({_X: _N(10, 0)}, (_c(10, _X, 1),), (_g(10, _X, (1,), (_X, _EV1)),)), "original_links"),
-    ("orig_links_duplicates", [_buf(10, _EV1, _EV2, _EV1)], _NO_IMM,
-     _p({_X: _N(10, 0)}, (_c(10, _X, 1), _c(10, _X, 2)),
-        (_g(10, _X, (1, 2), (_EV1, _EV2, _EV1)),)), "original_links"),
+    ("group_wrong_slots", _F12, _IMM,
+     _p(copies=_F12_CPY, groups=(_g(10, _F1, (0,)), _g(10, _F2, (1, 2)))),
+     "do not exactly partition"),
 ]
 
 
@@ -611,4 +568,4 @@ def test_stress_1000_buffers_64_slots_heavy_conflicts() -> None:
     buf1_hot0 = [
         g for g in plan.copy_source_groups if g.dest_buffer_id == 1 and g.source == hot_sources[0]
     ]
-    assert buf1_hot0 == [CopySourceGroup(1, hot_sources[0], (0, 55), "F64", (hot_sources[0],))]
+    assert buf1_hot0 == [CopySourceGroup(1, hot_sources[0], (0, 55), "F64")]

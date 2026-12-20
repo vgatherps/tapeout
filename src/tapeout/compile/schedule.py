@@ -20,7 +20,7 @@ from tapeout.ir.nodes import (
     TensorSlice,
     TensorTranspose,
 )
-from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link, OutputRef, data_of
+from tapeout.ir.refs import Endpoint, ExternalRef, Link, OutputRef, data_of
 from tapeout.prep._ir_walk import (
     TensorView,
     iter_link_endpoints,
@@ -52,7 +52,6 @@ _SYNTHETIC_KINDS: frozenset[CallKind] = frozenset(
     {
         CallKind.SYNTHETIC_EVENT_JOIN,
         CallKind.SYNTHETIC_EXTERNAL_HANDLER,
-        CallKind.SYNTHETIC_EVENT_HANDLER,
     }
 )
 
@@ -248,9 +247,6 @@ def lower_schedule(
     ext_handlers: dict[ExternalRef, NodeId] = {
         ext_ref: NodeId(cid) for ext_ref, cid in prepared.external_handler_calls.items()
     }
-    ev_handlers: dict[OutputRef, NodeId] = {
-        ev_ref: NodeId(cid) for ev_ref, cid in prepared.event_handler_calls.items()
-    }
 
     def ensure_external_handler(ext_ref: ExternalRef) -> NodeId:
         nonlocal next_nid
@@ -271,45 +267,21 @@ def lower_schedule(
         ext_handlers[ext_ref] = nid
         return nid
 
-    def ensure_event_handler(ev_ref: OutputRef) -> NodeId:
-        nonlocal next_nid
-        existing = ev_handlers.get(ev_ref)
-        if existing is not None:
-            return existing
-        prod_cid = prepared.event_producers[ev_ref]
-        nid = NodeId(next_nid)
-        next_nid += 1
-        graph.add_node(nid, (NodeId(prod_cid),))
-        graph.set_node_type(nid, EventHandler(event=event_ids[ev_ref]))
-        graph.set_hints(nid, ExecutionHints.synthetic())
-        call_bindings[nid] = None
-        ev_handlers[ev_ref] = nid
-        return nid
-
     views: dict[Endpoint, TensorView] = {}
 
-    def read_storage(
-        ep: Endpoint, triggers: list[Endpoint] | None = None
-    ) -> tuple[Endpoint, int | None]:
+    def read_storage(ep: Endpoint) -> tuple[Endpoint, int | None]:
         while isinstance(ep, OutputRef):
             node = snapshot.nodes[ep.node_id]
             if isinstance(node, FieldAccess):
-                if triggers is not None and isinstance(node.source, EventRef):
-                    triggers.append(node.source.trigger)
-                ep = data_of(node.source)
+                ep = node.source
                 continue
             if isinstance(node, TensorIndex):
-                link = node.source.ref
-                if triggers is not None and isinstance(link, EventRef):
-                    triggers.append(link.trigger)
-                ep = data_of(link)
+                ep = node.source.ref
             elif not isinstance(node, (TensorSlice, TensorReshape, TensorTranspose)):
                 break
             if ep not in views:
                 views[ep] = tensor_view(snapshot.nodes, ep)
             view = views[ep]
-            if triggers is not None:
-                triggers.extend(view.triggers)
             source = view.source
             if (
                 isinstance(node, TensorIndex)
@@ -336,38 +308,26 @@ def lower_schedule(
     # readiness in propagation order below, once the latter's producer is known.
     copy_sources: dict[NodeId, tuple[GatherCopy, Endpoint | NodeId]] = {}
     for group in gather_plan.copy_source_groups:
-        triggers: list[Endpoint] = []
-        source, slot = read_storage(group.source, triggers)
-        deps: set[NodeId] = set()
+        source, slot = read_storage(group.source)
         upstream: Endpoint | NodeId = source
         if slot is not None:
             assert isinstance(source, OutputRef)
             inner = copies_by_buffer.get(source.node_id, {}).get(slot)
             if inner is not None:
                 upstream = inner[0]
-                deps.add(upstream)
             else:
                 gather = snapshot.nodes[source.node_id]
                 assert isinstance(gather, TensorGather)
-                selected = gather.sources[slot]
-                if isinstance(selected, EventRef):
-                    triggers.append(selected.trigger)
-                upstream = data_of(selected)
+                upstream = gather.sources[slot]
 
         if isinstance(upstream, ExternalRef):
-            deps.add(ensure_external_handler(upstream))
+            shared = [ensure_external_handler(upstream)]
         elif isinstance(upstream, OutputRef):
-            deps.update(runtime_writers.get(upstream, ()))
+            shared = runtime_writers.get(upstream, [])
+        else:
+            shared = [upstream]
 
-        triggers.extend(link.trigger for link in group.original_links if isinstance(link, EventRef))
-        for trig in dict.fromkeys(triggers):
-            if isinstance(trig, ExternalRef):
-                deps.add(ensure_external_handler(trig))
-            else:
-                deps.add(ensure_event_handler(trig))
-
-        # Share the union of original triggers without duplicating it at every destination.
-        shared = sorted(deps)
+        # Repeated destinations share the wait for a multi-writer source.
         if len(shared) > 1 and len(group.dest_indices) > 1:
             join = NodeId(next_nid)
             next_nid += 1
@@ -435,7 +395,6 @@ def lower_schedule(
         if call.kind in (
             CallKind.EVENT_HANDLER,
             CallKind.SYNTHETIC_EXTERNAL_HANDLER,
-            CallKind.SYNTHETIC_EVENT_HANDLER,
         ):
             assert call.trigger_event is not None
             graph.set_node_type(
@@ -489,7 +448,7 @@ def lower_schedule(
     init_copies = {b: tuple(cids) for b, cids in sorted(init_copies_map.items())}
 
     # 5. A fixed slot is already populated. Keeping its unconditional copy as a runtime
-    # dependency would pull a clock-triggered reader out of its event frame.
+    # dependency would pull a reader of a handler's output out of its event frame.
     all_externals = tuple(ext.name for ext in snapshot.externals)
     runtime = full_plan
     if init_only:

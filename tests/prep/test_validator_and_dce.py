@@ -123,47 +123,31 @@ def test_real_generated_constant_counter_add_validate_and_prune_live_and_wire(
 
 
 def test_live_malformed_event_bindings_rejected_pre_dce() -> None:
+    x = ExternalRef("x")
+    with pytest.raises(TypeError, match="event port 'log' on 'EventLogger' requires an EventRef"):
+        NodeCall("EventLogger", events=(("log", x),))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="EventTensorSpec.ref requires an EventRef"):
+        EventTensorSpec(x, (4,))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="event port 'ev' on 'TensorLogger'"):
+        NodeCall(
+            "TensorLogger",
+            tensor_events=(("ev", TensorSpec(x, (4,))),),  # type: ignore[arg-type]
+        )
+
+
+def test_output_only_event_keeps_both_producers_live() -> None:
     reg = load_registry(BASIC_REGISTRY_PATH)
     g = Graph()
     g.declare_scalar_external("x", "F64")
-    # Hand-built live NodeCall passing raw ExternalRef into events instead of EventRef
-    bad_ev = NodeCall(
-        definition="EventLogger",
-        events=(("log", ExternalRef("x")),),  # type: ignore[arg-type]
-    )
-    nid = g.add_node(bad_ev)
-    g.add_output_ref("last", OutputRef(nid, "last"), type_name="F64")
-
-    with pytest.raises(GraphValidationError, match="requires an EventRef") as exc_info:
-        validate_graph(snapshot_from_graph(g), reg)
-    assert exc_info.value.node_id == nid
-    assert exc_info.value.port == "log"
-
-    # Same check for tensor_events wrapping a non-EventRef
-    t_reg = make_registry(
-        node_def(
-            "TensorLogger",
-            method(
-                "event",
-                "on_t",
-                port("ev", "read", "event_tensor_payload", "F64", ndim=1, dims=(4,)),
-                port("out", "write", "scalar", "F64"),
-                is_static=False,
-            ),
-            has_state=True,
-        )
-    )
-    gt = Graph()
-    gt.declare_tensor_external("vec", "F64", (4,))
-    bad_tev = NodeCall(
-        definition="TensorLogger",
-        tensor_events=(("ev", EventTensorSpec(ExternalRef("vec"), (4,))),),  # type: ignore[arg-type]
-    )
-    tnid = gt.add_node(bad_tev)
-    with pytest.raises(GraphValidationError, match="EventTensorSpec wrapping an EventRef") as texc:
-        validate_graph(snapshot_from_graph(gt), t_reg)
-    assert texc.value.node_id == tnid
-    assert texc.value.port == "ev"
+    x = ExternalRef("x")
+    trigger = g.add_node(NodeCall("Pulse", inputs=(("input", x),)))
+    data = g.add_node(NodeCall("Add", inputs=(("a", x), ("b", x))))
+    pair = EventRef(OutputRef(trigger, "pulse"), OutputRef(data, "output"))
+    g.add_output_ref("sample", pair, type_name="F64")
+    for snapshot in (snapshot_from_graph(g), load_graph_json(g.to_json())):
+        live = eliminate_dead_nodes(validate_graph(snapshot, reg)).snapshot
+        assert set(live.nodes) == {trigger, data}
+        assert live.outputs[0].ref == pair
 
 
 def test_cleanup_tensor_write_storage_validated_without_exposing_as_readable_or_trigger() -> None:

@@ -179,12 +179,12 @@ class _WireEventRef(BaseModel):
         return EventRef(trigger=self.event.trigger.to_ir(), data=self.event.data.to_ir())
 
 
-type _WireLink = _WireEventRef | _WireExternalRef | _WireOutputRef
+type _WireLink = _WireEventRef | _WireEndpoint
 
 
 class _WireTensorSpec(BaseModel):
     model_config = _WIRE_STRICT
-    ref: _WireLink
+    ref: _WireEndpoint
     shape: list[int]
 
     def to_ir(self) -> TensorSpec:
@@ -230,9 +230,9 @@ class _WireNodeBase(BaseModel):
 class _WireNodeCall(_WireNodeBase):
     kind: Literal["NodeCall"]
     definition: _NonEmptyStr
-    inputs: dict[_NonEmptyStr, _WireLink] = Field(default_factory=dict)
+    inputs: dict[_NonEmptyStr, _WireEndpoint] = Field(default_factory=dict)
     tensor_inputs: dict[_NonEmptyStr, _WireTensorSpec] = Field(default_factory=dict)
-    aggregate_inputs: dict[_NonEmptyStr, list[_WireLink]] = Field(default_factory=dict)
+    aggregate_inputs: dict[_NonEmptyStr, list[_WireEndpoint]] = Field(default_factory=dict)
     aggregate_tensor_inputs: dict[_NonEmptyStr, list[_WireTensorSpec]] = Field(default_factory=dict)
     events: dict[_NonEmptyStr, _WireEventRef] = Field(default_factory=dict)
     tensor_events: dict[_NonEmptyStr, _WireEventTensorSpec] = Field(default_factory=dict)
@@ -280,7 +280,7 @@ class _WireNodeCall(_WireNodeBase):
 
 class _WireFieldAccess(_WireNodeBase):
     kind: Literal["FieldAccess"]
-    source: _WireLink
+    source: _WireEndpoint
     field_name: _NonEmptyStr = Field(alias="field")
     field_type: _WireTypeField
 
@@ -324,7 +324,7 @@ class _WireTensorSlice(_WireNodeBase):
 
 class _WireTensorGather(_WireNodeBase):
     kind: Literal["TensorGather"]
-    sources: list[_WireLink]
+    sources: list[_WireEndpoint]
     shape: list[int]
     element_type: _WireTypeField
 

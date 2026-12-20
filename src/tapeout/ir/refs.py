@@ -23,6 +23,11 @@ class ExternalRef:
 type Endpoint = OutputRef | ExternalRef
 
 
+def _require_endpoint(ref: object, context: str) -> None:
+    if not isinstance(ref, (OutputRef, ExternalRef)):
+        raise TypeError(f"{context} requires an Endpoint, got {type(ref).__name__}")
+
+
 @dataclass(frozen=True)
 class EventRef:
     """Reference to a triggered edge: a trigger source paired with a data source.
@@ -34,6 +39,10 @@ class EventRef:
 
     trigger: Endpoint
     data: Endpoint
+
+    def __post_init__(self) -> None:
+        _require_endpoint(self.trigger, "EventRef.trigger")
+        _require_endpoint(self.data, "EventRef.data")
 
 
 type Link = Endpoint | EventRef
