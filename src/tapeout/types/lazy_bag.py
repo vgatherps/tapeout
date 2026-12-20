@@ -38,13 +38,29 @@ class _ScalarInput(ScalarFactory[E], Protocol[E]):
 
 @dataclass(slots=True, eq=False)
 class _TensorData(Generic[E]):
-    element_type: type[ScalarFactory[E]]
-    graph: Graph
-    shape: tuple[int, ...]
-    element_value_type: ValueType
+    _element_type: type[ScalarFactory[E]]
+    _graph: Graph
+    _shape: tuple[int, ...]
+    _element_value_type: ValueType
     _spec: TensorSpec | None
     _transpose: _TensorData[E] | None = None
     _reshapes: dict[tuple[int, ...], _TensorData[E]] | None = None
+
+    @property
+    def element_type(self) -> type[ScalarFactory[E]]:
+        return self._element_type
+
+    @property
+    def graph(self) -> Graph:
+        return self._graph
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self._shape
+
+    @property
+    def element_value_type(self) -> ValueType:
+        return self._element_value_type
 
 
 @dataclass(frozen=True, slots=True)

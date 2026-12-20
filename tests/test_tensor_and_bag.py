@@ -132,6 +132,11 @@ def test_explicit_bag_cannot_substitute_an_unrelated_spec() -> None:
         Tensor(Price, g, bag=bag, spec=unrelated)
     assert vec.is_lazy
     assert _gather(vec).sources == (ExternalRef("a"), ExternalRef("b"))
+    with pytest.raises(AttributeError):
+        bag.shape = (1, 2)  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        bag.graph = Graph()  # type: ignore[misc]
+    assert vec.shape == vec.spec.shape == (2,) and vec[1].graph is g
     with pytest.raises(ValueError, match="spec"):
         Tensor(Price, g, bag=bag, spec=unrelated)
     with pytest.raises(ValueError, match="different Graph"):

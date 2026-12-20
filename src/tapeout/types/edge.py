@@ -45,10 +45,10 @@ def ensure_same_graph(*edges: Edge[Value]) -> Graph:
 
 
 def _resolve_value_type(
-    graph: Graph, ref: Endpoint | None, family: str, explicit: ValueType | None
+    graph: Graph, ref: Endpoint, family: str, explicit: ValueType | None
 ) -> ValueType:
     """Resolve a scalar or tensor element against its payload before attaching tags."""
-    known = graph.known_value_type(ref) if ref is not None else None
+    known = graph.known_value_type(ref)
     if known is not None and explicit is not None and known != explicit:
         raise TypeError(
             f"value_type {str(explicit)!r} does not match backing graph type {str(known)!r}"
