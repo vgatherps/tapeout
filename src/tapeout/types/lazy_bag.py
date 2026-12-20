@@ -24,7 +24,7 @@ E = TypeVar("E", covariant=True, bound="Scalar[Value]")
 class LazyBag(Generic[E]):
     """Symbolic 1D/2D column-major collection of scalar edges not yet gathered into a node."""
 
-    element_type: ScalarFactory[E]
+    element_type: type[ScalarFactory[E]]
     shape: tuple[int, ...]
     elements: tuple[E, ...]
     graph: Graph

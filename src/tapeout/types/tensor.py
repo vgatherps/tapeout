@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Generic, Literal, Self, SupportsIndex, overload
+from typing import TYPE_CHECKING, Any, Generic, Literal, SupportsIndex, overload
 
 import numpy as np
 from typing_extensions import TypeVar
@@ -17,12 +17,12 @@ from tapeout.ir.nodes import (
     TensorSpec,
     TensorTranspose,
 )
-from tapeout.ir.refs import EventRef, ExternalRef, Link, OutputRef, data_of
+from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, OutputRef, data_of
 from tapeout.ir.tags import Tags
 from tapeout.registry.structural import ValueType
 from tapeout.types.edge import Edge, _resolve_value_type, ensure_same_graph
 from tapeout.types.lazy_bag import LazyBag
-from tapeout.types.links import Event, Value
+from tapeout.types.links import PLAIN, Event, External, Value
 from tapeout.types.scalar import Scalar, ScalarFactory
 from tapeout.types.slice_utils import (
     compute_output_shape,
@@ -98,11 +98,37 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
       works immediately with zero deferred name-collision hazards.
     """
 
+    @overload
     def __init__(
-        self,
-        element_type: ScalarFactory[Elem],
+        self: Tensor[Elem, Shape, Value],
+        element_type: type[ScalarFactory[Elem]],
         graph: Graph,
         *,
+        spec: TensorSpec | None = None,
+        bag: LazyBag[Elem] | None = None,
+        tags: Tags | None = None,
+        element_value_type: ValueType | None = None,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        element_type: type[ScalarFactory[Elem]],
+        graph: Graph,
+        *,
+        _binding: L,
+        spec: TensorSpec | None = None,
+        bag: LazyBag[Elem] | None = None,
+        tags: Tags | None = None,
+        element_value_type: ValueType | None = None,
+    ) -> None: ...
+
+    def __init__(
+        self: Tensor[Elem, Shape, Value],
+        element_type: type[ScalarFactory[Elem]],
+        graph: Graph,
+        *,
+        _binding: Value = PLAIN,
         spec: TensorSpec | None = None,
         bag: LazyBag[Elem] | None = None,
         tags: Tags | None = None,
@@ -134,20 +160,41 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
             element_value_type = bag_vt
 
         ref = spec.ref if spec is not None else None
-        self._element_type: ScalarFactory[Elem] = element_type
+        if isinstance(ref, EventRef):
+            raise TypeError("TensorSpec requires a data endpoint, not an EventRef")
+        self._element_type: type[ScalarFactory[Elem]] = element_type
         self._element_value_type = _resolve_value_type(
             graph, ref, element_type.type_name(), element_value_type
         )
-        super().__init__(ref, graph, tags=tags)
+        super().__init__(_binding, graph, ref, tags=tags)
         self._spec: TensorSpec | None = spec
         self._bag: LazyBag[Elem] | None = bag
+
+    @staticmethod
+    def _declare_external[E: Scalar[Value], D: tuple[int, ...]](
+        element_type: type[ScalarFactory[E]],
+        graph: Graph,
+        name: str,
+        shape: D,
+        value_type: ValueType,
+    ) -> Tensor[E, D, External]:
+        decl = graph.declare_tensor_external(name, value_type, shape)
+        assert decl.shape is not None
+        endpoint = ExternalRef(decl.name)
+        return Tensor(
+            element_type,
+            graph,
+            _binding=External(endpoint),
+            spec=TensorSpec(ref=endpoint, shape=decl.shape),
+            element_value_type=decl.value_type,
+        )
 
     @classmethod
     def type_name(cls) -> str:
         return "Tensor"
 
     @property
-    def element_type(self) -> ScalarFactory[Elem]:
+    def element_type(self) -> type[ScalarFactory[Elem]]:
         return self._element_type
 
     @property
@@ -178,8 +225,8 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
         return self.materialize()
 
     @property
-    def ref(self) -> Link:
-        return self.materialize().ref
+    def _to_data(self) -> Endpoint:
+        return data_of(self.materialize().ref)
 
     @property
     def view(self) -> ViewAccessor[Elem, Shape]:
@@ -192,42 +239,34 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
         assert self._bag is not None
         node_id, spec = self._bag.materialize()
         self._spec = spec
-        self._ref = spec.ref
         self._graph.node_state(node_id).tag_set.attach(self._tags)
         return spec
 
-    def unique_name(self, name: str) -> Self:
-        """Assign a unique name to this tensor's node (materializes eagerly if lazy)."""
-        self.materialize()
-        return super().unique_name(name)
+    def get_unique_names(self) -> tuple[str, ...]:
+        return () if self.is_lazy else super().get_unique_names()
 
-    def split(self) -> Self:
-        return type(self)(
+    @overload
+    def split(self: Tensor[Elem, Shape, Event]) -> Tensor[Elem, Shape, Event]: ...
+
+    @overload
+    def split(self) -> Tensor[Elem, Shape, Value]: ...
+
+    def split(self) -> Tensor[Elem, Shape, Value]:
+        return Tensor(
             self._element_type,
             self._graph,
+            _binding=self._split_binding(),
             spec=self._spec,
             bag=self._bag,
             element_value_type=self._element_value_type,
         )
 
     def trigger_like(self, event_source: Edge[Event]) -> Tensor[Elem, Shape, Event]:
-        """Validate ``event_source`` BEFORE materializing, then bind its trigger to this tensor."""
-        ensure_same_graph(self, event_source)
-        src_ref = event_source.ref
-        if isinstance(src_ref, EventRef):
-            trigger = src_ref.trigger
-        elif isinstance(src_ref, ExternalRef):
-            trigger = src_ref
-        else:
-            raise TypeError(
-                "trigger_like() requires an event or external edge, got an untriggered OutputRef"
-            )
-        spec = self.materialize()
-        linked_ref = EventRef(trigger=trigger, data=data_of(spec.ref))
         return Tensor(
             self._element_type,
             self._graph,
-            spec=TensorSpec(ref=linked_ref, shape=spec.shape),
+            _binding=self._linked_binding(event_source),
+            spec=self._spec,
             bag=self._bag,
             element_value_type=self._element_value_type,
         )
@@ -241,7 +280,7 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
         cls,
         elements: Sequence[E],
         *,
-        element_type: ScalarFactory[E] | None = None,
+        element_type: type[ScalarFactory[E]] | None = None,
     ) -> Tensor[E, tuple[int], Value]:
         """Assemble a 1D lazy tensor from a non-empty sequence of scalar edges."""
         if not elements:
@@ -273,7 +312,7 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
         cls,
         rows: Sequence[Sequence[E]],
         *,
-        element_type: ScalarFactory[E] | None = None,
+        element_type: type[ScalarFactory[E]] | None = None,
     ) -> Tensor[E, tuple[int, int], Value]:
         """Assemble a 2D lazy tensor from row-major nested sequences (stored column-major)."""
         if not rows or not rows[0]:
@@ -431,11 +470,6 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
     # Indexing, slicing, transpose, reshape, unsqueeze, squeeze
     # ------------------------------------------------------------------
 
-    def _data_spec(self) -> TensorSpec:
-        """Return a materialized ``TensorSpec`` with any linked trigger stripped."""
-        spec = self.materialize()
-        return TensorSpec(ref=data_of(spec.ref), shape=spec.shape)
-
     def _slice(self, index: Any, *, require_contiguous: bool) -> Any:
         dims = normalize_indices(index, self._shape)
         if require_contiguous and not is_contiguous_col_major(self._shape, dims):
@@ -456,7 +490,7 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
                 )
             return result
 
-        spec = self._data_spec()
+        spec = self.materialize()
         out_shape = compute_output_shape(dims)
         if len(out_shape) == 0:
             indices = tuple(d.index for d in dims if isinstance(d, DimIndex))
@@ -533,7 +567,7 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
                 element_value_type=self._element_value_type,
             )
 
-        spec = self._data_spec()
+        spec = self.materialize()
         if isinstance(spec.ref, OutputRef):
             prev = self._graph.nodes[spec.ref.node_id]
             if isinstance(prev, TensorTranspose) and prev.axes == (1, 0):
@@ -594,13 +628,8 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
                 bag=self._bag.reshape(new_shape),
                 element_value_type=self._element_value_type,
             )
-        raw_spec = self.materialize()
-        spec = TensorSpec(ref=data_of(raw_spec.ref), shape=raw_spec.shape)
+        spec = self.materialize()
         if new_shape == self._shape:
-            if not (
-                isinstance(raw_spec.ref, EventRef) and raw_spec.ref.trigger != raw_spec.ref.data
-            ):
-                return self
             return Tensor(
                 self._element_type,
                 self._graph,

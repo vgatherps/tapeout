@@ -7,7 +7,6 @@ from tapeout.types.edge import (
     ExternalEdge,
     NodeOutputs,
     ensure_same_graph,
-    make_linked_event_ref,
 )
 from tapeout.types.lazy_bag import LazyBag
 from tapeout.types.links import Event, External, Value
@@ -68,7 +67,6 @@ __all__ = [
     "event_scalar",
     "float_to_wire",
     "is_contiguous_col_major",
-    "make_linked_event_ref",
     "normalize_indices",
     "order",
     "output_scalar",

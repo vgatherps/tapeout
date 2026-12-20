@@ -9,8 +9,11 @@ import pytest
 
 from tapeout import (
     Event,
+    EventEdge,
+    EventRef,
     External,
     ExternalEdge,
+    ExternalRef,
     Graph,
     NodeCall,
     NodeOutputs,
@@ -20,6 +23,7 @@ from tapeout import (
     Value,
     output_scalar,
 )
+from tapeout.ir.refs import data_of
 from tests._sample_types import OrderBookLevel, Price, Tick
 
 
@@ -50,7 +54,9 @@ def test_open_set_covariant_link_subtyping_and_real_user_ergonomics() -> None:
 
     # Real-user pattern #2: event-requiring port accepts Event AND External, rejects plain Value
     def on_price(ev: Price[Event]) -> Price:
-        nid = ev.graph.add_node(NodeCall(definition="Observe", inputs=(("x", ev.ref),)))
+        ref = ev.ref
+        assert isinstance(ref, EventRef)
+        nid = ev.graph.add_node(NodeCall(definition="Observe", events=(("x", ref),)))
         return output_scalar(ev.graph, nid, "out", Price)
 
     observed = on_price(bid)
@@ -80,6 +86,50 @@ def test_open_set_covariant_link_subtyping_and_real_user_ergonomics() -> None:
     assert vec.shape == (2,)
 
 
+def test_only_original_externals_can_declare_groups() -> None:
+    g = Graph()
+    x = g.add_external("x", Price).tag("original")
+    clock = g.add_external("clock", Tick)
+    m = g.add_external_tensor("m", Price, (2, 3))
+    g.add_trigger_group("inputs", [x, m])
+
+    def copy_external(edge: ExternalEdge) -> EventEdge:
+        return edge.split()
+
+    assert copy_external(m).ref == m.ref
+    alias = x.split().tag("copy")
+    assert_type(alias, Price[Event])
+    assert x.get_tags() == {"original"} and alias.get_tags() == {"copy"}
+    pair = EventRef(ExternalRef("x"), ExternalRef("x"))
+    for event in (alias, x.trigger_like(x), Price(pair, g)):
+        assert event.is_event and not event.is_external
+        assert event.ref == pair
+        assert clock.trigger_like(event).ref == EventRef(ExternalRef("x"), ExternalRef("clock"))
+        with pytest.raises(TypeError, match="requires external handles"):
+            g.add_trigger_group("bad", [event])  # type: ignore[list-item]
+
+    plain = m.T.T
+    sampled = plain.trigger_like(x).trigger_like(clock)
+    assert m.spec == sampled.spec == plain.spec
+    assert m.spec.ref == ExternalRef("m")
+    assert sampled.ref == EventRef(ExternalRef("clock"), ExternalRef("m"))
+    for view in (plain, m.reshape(2, 3), plain.split()):
+        assert not view.is_event and not view.is_external
+        with pytest.raises(TypeError, match="requires an event or external"):
+            x.trigger_like(view)  # type: ignore[arg-type]
+    for member in (plain, m.split(), m.trigger_like(m), sampled):
+        with pytest.raises(TypeError, match="requires external handles"):
+            g.add_trigger_group("bad", [member])  # type: ignore[list-item]
+
+    g.add_output("original", m)
+    assert g.output_name_for(plain) is None and g.output_name_for(sampled) is None
+    g.add_output("plain", plain)
+    g.add_output("sampled", sampled)
+    assert g.output_name_for(m) == "original"
+    assert g.output_name_for(plain) == "plain"
+    assert g.output_name_for(sampled) == "sampled"
+
+
 def test_struct_field_access_and_external_tensor_over_arbitrary_user_types() -> None:
     with Graph() as g:
         lvl = g.add_external("lvl", OrderBookLevel)
@@ -87,6 +137,8 @@ def test_struct_field_access_and_external_tensor_over_arbitrary_user_types() -> 
         bid = lvl.bid
         assert_type(bid, Price[Value])
         assert isinstance(bid, Price)
+        assert lvl.trigger_like(g.add_external("tick", Tick)).bid.ref == bid.ref
+        assert not bid.is_event
 
         # Open-set external tensors work over ANY user-defined scalar or struct type!
         m = g.add_external_tensor("m", Price, (3, 2))
@@ -121,7 +173,7 @@ def test_node_outputs_caching_unique_names_and_hierarchical_namespaces() -> None
             return self._cached_event_scalar("hi", Price)
 
     with g.namespace("signal_q"), g.namespace("market_a"):
-        nid = g.add_node(NodeCall(definition="Split", inputs=(("x", x.ref),)))
+        nid = g.add_node(NodeCall(definition="Split", inputs=(("x", data_of(x.ref)),)))
         out = SplitOutputs(g, nid).tag("book").unique_name("split_main")
 
     assert out.get_tags() == frozenset({"signal_q", "signal_q/market_a", "book"})
@@ -158,7 +210,7 @@ def test_ambient_graph_cross_graph_isolation() -> None:
         with pytest.raises(ValueError, match="different Graph"):
             g1.add_trigger_group("bad", [x2])
 
-    nid = g1.add_node(NodeCall(definition="Id", inputs=(("x", x1.ref),)))
+    nid = g1.add_node(NodeCall(definition="Id", inputs=(("x", data_of(x1.ref)),)))
     plain = output_scalar(g1, nid, "out", Price)
     bad_ev: Any = plain
     with pytest.raises(TypeError, match="requires an event or external"):

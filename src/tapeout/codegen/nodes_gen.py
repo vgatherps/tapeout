@@ -143,12 +143,16 @@ def render_node_block(
                     ]
                 )
             elif out.kind == "tensor":
+                assert out.dims is not None
+                tensor_type = f"_to.Tensor{len(out.dims)}D[{py_t}]"
                 cls_lines.extend(
                     [
                         "",
                         "    @_to_b.property",
-                        f"    def {out.name}(self) -> _to.Tensor[{py_t}]:",
-                        f"        return self._cached_tensor({out.name!r}, {py_t})",
+                        f"    def {out.name}(self) -> {tensor_type}:",
+                        f"        _to_shape = self._port_shapes[{out.name!r}]",
+                        f"        assert _to_b.len(_to_shape) == {len(out.dims)}",
+                        f"        return self._cached_tensor({out.name!r}, {py_t}, _to_shape)",
                     ]
                 )
             else:
@@ -190,7 +194,8 @@ def render_node_block(
         if only.kind == "event":
             ret_type = f"{py_t}[_to.Event]"
         elif only.kind == "tensor":
-            ret_type = f"_to.Tensor[{py_t}]"
+            assert only.dims is not None
+            ret_type = f"_to.Tensor{len(only.dims)}D[{py_t}]"
         else:
             ret_type = py_t
     else:
@@ -326,19 +331,17 @@ def render_node_block(
     if ports.scalar_inputs:
         fn_lines.append("            inputs=(")
         for p in ports.scalar_inputs:
-            fn_lines.append(f"                ({p.name!r}, _to_data_of({p.name}.ref)),")
+            fn_lines.append(f"                ({p.name!r}, {p.name}._to_data),")
         fn_lines.append("            ),")
     if ports.tensor_inputs:
         fn_lines.append("            tensor_inputs=(")
         for p in ports.tensor_inputs:
-            fn_lines.append(f"                ({p.name!r}, _to_rt.tensor_data({p.name})),")
+            fn_lines.append(f"                ({p.name!r}, {p.name}.spec),")
         fn_lines.append("            ),")
     if ports.event_inputs:
         fn_lines.append("            events=(")
         for p in ports.event_inputs:
-            fn_lines.append(
-                f"                ({p.name!r}, _to_rt.as_event_ref({p.name!r}, {p.name})),"
-            )
+            fn_lines.append(f"                ({p.name!r}, {p.name}._to_event_ref()),")
         fn_lines.append("            ),")
     if ports.explicit_nttp_params:
         fn_lines.append("            nttp_args=(")
@@ -369,7 +372,10 @@ def render_node_block(
         py_t = type_py_names[only.type]
         if only.kind == "tensor":
             fn_lines.append(f"    _to_shape = _to_fam.port_shapes[{only.name!r}]")
-            fn_lines.append("    assert _to_shape is not None")
+            assert only.dims is not None
+            fn_lines.append(
+                f"    assert _to_shape is not None and _to_b.len(_to_shape) == {len(only.dims)}"
+            )
             fn_lines.append(
                 f"    return _to_rt.output_tensor(_to_g, _to_nid, {only.name!r}, {py_t}, _to_shape)"
             )
@@ -411,7 +417,6 @@ def generate_nodes_code(
     known_types = set(type_py_names)
     resolved = [(node, resolve_node_ports(node, known_types)) for node in registry.nodes]
     has_nodes = bool(resolved)
-    needs_data_of = any(bool(ports.scalar_inputs) for _, ports in resolved)
 
     used_types: set[str] = set()
     used_param_structs: set[str] = set()
@@ -432,6 +437,7 @@ def generate_nodes_code(
 
     if any(
         len(ports.outputs) > 1
+        or any(p.is_tensor for p in ports.outputs)
         or (node.params is not None and not node.params.is_struct)
         or any(not np_spec.is_struct for np_spec in ports.explicit_nttp_params)
         for node, ports in resolved
@@ -448,8 +454,6 @@ def generate_nodes_code(
             raise ValueError("params_module is required when registry nodes use struct params")
         target = rel_from if params_module.startswith(".") else abs_from
         target.append((params_module, sorted(used_param_structs)))
-    if has_nodes and needs_data_of:
-        abs_from.append(("tapeout.ir.refs", ["data_of as _to_data_of"]))
 
     if has_nodes or abs_from:
         header.append("")

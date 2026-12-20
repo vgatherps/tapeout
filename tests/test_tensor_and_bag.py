@@ -72,7 +72,9 @@ def test_lazy_tensor_trigger_like_and_output_name_for() -> None:
     ev_vec = vec.trigger_like(same_ev)
     assert_type(ev_vec, Tensor1D[Price[External], Event])
     assert ev_vec.is_event and not ev_vec.is_external
-    assert (vec.is_lazy, g1.node_count) == (False, 1)
+    assert a.trigger_like(ev_vec).ref == a.trigger_like(same_ev).ref
+    assert g1.output_name_for(ev_vec) is None
+    assert vec.is_lazy and ev_vec.is_lazy and g1.node_count == 0
 
 
 def test_realized_tensor_views_reshape_unsqueeze_squeeze_and_stacking() -> None:
@@ -106,7 +108,8 @@ def test_realized_tensor_views_reshape_unsqueeze_squeeze_and_stacking() -> None:
     r2 = r1.reshape((3, 4))
     assert_type(r2, Tensor2D[Price[Value], Value])
     assert r2.shape == (3, 4)
-    assert m.reshape(4, 3) is m
+    identity = m.reshape(4, 3)
+    assert identity.ref == data_of(m.ref) and not identity.is_event
     with pytest.raises(TypeError, match="ints"):
         m.reshape(4.0, 3)  # type: ignore[call-overload]
     with pytest.raises(TypeError, match="ints"):

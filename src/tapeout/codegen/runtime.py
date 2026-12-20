@@ -12,7 +12,7 @@ from pydantic import BaseModel
 
 from tapeout.ir.graph import Graph, resolve_graph
 from tapeout.ir.nodes import TensorSpec as TensorSpec
-from tapeout.ir.refs import EventRef, ExternalRef, OutputRef, data_of
+from tapeout.ir.refs import OutputRef
 from tapeout.registry import (
     F32_MAX,
     I64_MAX,
@@ -34,33 +34,15 @@ from tapeout.registry import (
     resolve_node_family,
 )
 from tapeout.types.edge import Edge, ensure_same_graph
+from tapeout.types.links import Value
 from tapeout.types.scalar import Scalar, ScalarFactory
 from tapeout.types.tensor import Tensor
-
-
-def as_event_ref(port_name: str, edge: Edge[Any]) -> EventRef:
-    """Normalize an event or external edge's ref into an ``EventRef``."""
-    ref = edge.ref
-    if isinstance(ref, EventRef):
-        return ref
-    if isinstance(ref, ExternalRef):
-        return EventRef(trigger=ref, data=ref)
-    raise TypeError(
-        f"event port {port_name!r} requires an event or external edge, "
-        f"got untriggered {type(edge).__name__}"
-    )
-
-
-def tensor_data(tensor: Tensor[Any, Any, Any]) -> TensorSpec:
-    """Materialize a tensor and strip any linked trigger for ordinary tensor reads."""
-    spec = tensor.materialize()
-    return TensorSpec(ref=data_of(spec.ref), shape=spec.shape)
 
 
 def validate_and_resolve_graph(
     graph: Graph | None,
     *checked_ports: tuple[str, Any, type[Edge[Any]], bool],
-    tensor_ports: tuple[tuple[str, Any, type[Scalar[Any]]], ...] = (),
+    tensor_ports: tuple[tuple[str, Any, type[ScalarFactory[Scalar[Value]]]], ...] = (),
 ) -> Graph:
     """Validate every node input edge (type, eventness, tensor element type, same-graph)."""
     if graph is not None and not isinstance(graph, Graph):
@@ -73,7 +55,7 @@ def validate_and_resolve_graph(
                 f"port {port_name!r} expected {expected_cls.__name__}, got {type(value).__name__}"
             )
         if require_event:
-            as_event_ref(port_name, value)
+            value._require_event(f"event port {port_name!r}")
         edges.append(value)
 
     for port_name, value, expected_elem_cls in tensor_ports:
@@ -110,15 +92,15 @@ def resolved_output_types(
     return MappingProxyType({port: call.port_types[port] for port in outputs})
 
 
-def output_tensor[S: Scalar[Any]](
+def output_tensor[S: Scalar[Value], D: tuple[int, ...]](
     graph: Graph,
     node_id: int,
     port: str,
-    element_type: ScalarFactory[S],
-    shape: tuple[int, ...],
+    element_type: type[ScalarFactory[S]],
+    shape: D,
     *,
     element_value_type: ValueType | None = None,
-) -> Tensor[S, Any, Any]:
+) -> Tensor[S, D, Value]:
     """Wrap a node tensor output port as a typed ``Tensor`` handle."""
     return Tensor(
         element_type,

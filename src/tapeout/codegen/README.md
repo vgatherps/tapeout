@@ -14,6 +14,8 @@ For a configurable constant, register `RuntimeConstantF64` or `RuntimeConstantF3
 
 A generated factory declares the concrete type of every output when it adds the node, even if you never access that output. Rewrapping an output recovers its type, including template arguments. For example, `F32(y.ref, graph)` raises `TypeError` if `y` is an `F64` result. [Structural codegen tests](../../../tests/test_structural_codegen_and_prep.py) cover rewrapping and graph preparation.
 
-For a commutative operator, convert literals first, then call `a, b = tapeout.order(lhs, rhs)` in the handwritten function before `Add(a=a, b=b)`. This lets `a + b` and `b + a` share a node. `commutative=True` controls reflected dispatch only.
+An ordinary port reads the payload of an event. `Add(a=x.trigger_like(clock), b=y)` shares a node with `Add(a=x, b=y)`. An event port such as `EventLogger(x.trigger_like(clock))` samples `x` when `clock` fires. Relinking replaces the trigger. Only the original external can join a trigger group. Its `split()` keeps the trigger and gets independent tags. Tensor views such as `m.T.T` return plain data, even when they refer to external storage. See the [handle tests](../../../tests/test_type_hierarchy.py).
+
+For a commutative operator, convert literals first, then call `a, b = tapeout.order(lhs, rhs)` in the handwritten function before `Add(a=a, b=b)`. It compares payloads only, so `a + b` and `b + a` can share a node regardless of triggers. `commutative=True` controls reflected dispatch only.
 
 [Codegen tests](../../../tests/test_codegen.py) cover the [C++ dump](../../../cpp/tests/golden/basic_registry.json), hand-written registries and generated factories. [Magic method tests](../../../tests/test_magic_spec.py) show how to add operators.

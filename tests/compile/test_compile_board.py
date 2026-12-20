@@ -165,6 +165,63 @@ def test_end_to_end_generated_dsl_to_compiled_board_live_and_wire(tmp_path: Path
         )
 
 
+def test_external_plain_and_sampled_exports(tmp_path: Path) -> None:
+    """The same buffer can be exported with its own trigger, no trigger, or another one."""
+    m = import_generated_basic_module(tmp_path)
+    registry = load_registry_schema(REGISTRY_PATH)
+    with Graph() as g:
+        matrix = m.F64.external_tensor("matrix", (2, 3))
+        a = m.Unit.external("a")
+        b = m.Unit.external("b")
+        x = m.F64.external("x")
+        plain = matrix.T.T
+        sampled = plain.trigger_like(a).trigger_like(b)
+        g.add_output("original", matrix)
+        assert g.output_name_for(plain) is None
+        assert g.output_name_for(sampled) is None
+        g.add_output("plain", plain)
+        g.add_output("sampled", sampled)
+        g.add_output("last", m.EventLogger(x.trigger_like(a).trigger_like(b)))
+        assert g.output_name_for(matrix) == "original"
+        assert g.output_name_for(plain) == "plain"
+        assert g.output_name_for(sampled) == "sampled"
+
+    bundle = compile_board(g, registry)
+    assert bundle == compile_board(load_graph_json(g.to_json()), registry)
+    run = build_server(tmp_path, bundle)
+    data = [1, 2, 3, 4, 5, 6]
+    original = {"cmd": "get_event", "name": "original"}
+    sampled_out = {"cmd": "get_event", "name": "sampled"}
+    last = {"cmd": "get_output", "name": "last"}
+    fired = {"data": data, "fired": True}
+    idle = {"data": data, "fired": False}
+    check_transcript(
+        run,
+        ({"cmd": "set_external", "name": "matrix", "value": data}, {}),
+        ({"cmd": "call_main_only"}, {}),
+        (original, fired),
+        ({"cmd": "get_output", "name": "plain"}, {"data": data}),
+        ({"cmd": "get_event", "name": "plain"}, {"status": "error"}),
+        (sampled_out, idle),
+        ({"cmd": "set_external", "name": "x", "value": 7}, {}),
+        ({"cmd": "set_external", "name": "a", "value": None}, {}),
+        ({"cmd": "call_main_only"}, {}),
+        (original, idle),
+        (sampled_out, idle),
+        (last, {"data": 0}),
+        ({"cmd": "set_external", "name": "x", "value": 9}, {}),
+        ({"cmd": "call"}, {}),
+        (last, {"data": 0}),
+        ({"cmd": "set_external", "name": "b", "value": None}, {}),
+        ({"cmd": "call_main_only"}, {}),
+        (original, idle),
+        (sampled_out, fired),
+        (last, {"data": 9}),
+        ({"cmd": "call_cleanup"}, {}),
+        (sampled_out, idle),
+    )
+
+
 def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) -> None:
     """FieldAccess chains, tensor externals, TensorIndex, and in-place + copy TensorGather."""
     registry = _registry_with_constant_f64()
