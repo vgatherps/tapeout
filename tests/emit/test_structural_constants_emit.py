@@ -30,6 +30,7 @@ from tapeout.registry import (
 )
 from tapeout.sort.types import ExecutionPlan
 from tests.emit import compile_cpp, dump_registry
+from tests.emit.server import build_server
 
 _CUSTOM_HEADER = """\
 #pragma once
@@ -857,6 +858,45 @@ def test_templated_family_rolling_vector_end_to_end(
         """,
         family_board=bundle,
     )
+
+
+def test_rolling_vector_from_external_tensor_over_stdio(
+    tmp_path: Path, structural_fixture: tuple[Path, Any, Any]
+) -> None:
+    root, registry, m = structural_fixture
+    (tmp_path / "custom_structural.hpp").symlink_to(root / "custom_structural.hpp")
+
+    with Graph() as g:
+        vectors = m.Vec.external_tensor("vectors", (2,), n=3)
+        g.add_output("rolling", m.RollingVector(x=vectors[1], window=5))
+
+    bundle = compile_board(g, registry, name="rolling_board")
+    assert bundle == compile_board(load_graph_json(g.to_json()), registry, name="rolling_board")
+
+    run = build_server(tmp_path, bundle, main=Path(__file__).with_name("vec_server.cpp"))
+    commands: list[dict[str, Any]] = []
+    expected: list[dict[str, Any]] = []
+    for sample, total in (
+        ([1, 10, -2], [1, 10, -2]),
+        ([2, 10, 3], [3, 20, 1]),
+        ([3, 10, -4], [6, 30, -3]),
+        ([4, 10, 5], [10, 40, 2]),
+        ([5, 10, -6], [15, 50, -4]),
+        ([6, 10, 7], [20, 50, 5]),  # Evicts the first vector.
+    ):
+        values = [{"data": [100, 200, 300]}, {"data": sample}]
+        commands.extend([
+            {"cmd": "set_external", "name": "vectors", "value": values},
+            {"cmd": "call"},
+            {"cmd": "get_output", "name": "rolling"},
+        ])
+        expected.extend([
+            {"status": "ok"},
+            {"status": "ok"},
+            {"status": "ok", "data": {"data": total}},
+        ])
+
+    assert run(commands) == expected
 
 
 def _compile_init_expect_failure(tmp_path: Path, bundle: dict[str, str]) -> str:
