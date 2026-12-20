@@ -14,6 +14,7 @@ from tapeout.types.links import Event, External, Value
 
 if TYPE_CHECKING:
     from tapeout.ir.graph import Graph
+    from tapeout.registry.structural import ValueType
     from tapeout.types.scalar import EventScalarFactory, Scalar, ScalarFactory
 
 L = TypeVar("L", covariant=True, bound=Value, default=Value)
@@ -167,13 +168,22 @@ class NodeOutputs:
     ``has_tag()``, ``get_tags()``, ``unique_name()``, and the ``__bool__`` truthiness guard.
     """
 
-    def __init__(self, graph: Graph, node_id: int) -> None:
+    def __init__(
+        self,
+        graph: Graph,
+        node_id: int,
+        *,
+        port_types: dict[str, ValueType] | None = None,
+        port_shapes: dict[str, tuple[int, ...]] | None = None,
+    ) -> None:
         resolve_graph(graph)
         self._graph: Graph = graph
         self._node_id: int = node_id
         ns_tags = graph.current_namespace_tags()
         self._tags: Tags = graph.node_state(node_id).tag_set.new_tags(ns_tags)
         self._port_cache: dict[str, Any] = {}
+        self._port_types: dict[str, ValueType] = port_types or {}
+        self._port_shapes: dict[str, tuple[int, ...]] = port_shapes or {}
 
     def __bool__(self) -> NoReturn:
         raise TypeError(EDGE_HAS_NO_TRUTH_VALUE)
@@ -198,9 +208,14 @@ class NodeOutputs:
             return cached
         from tapeout.ir.refs import OutputRef
 
-        handle = scalar_type._make_value(
-            OutputRef(node_id=self._node_id, port=port), self._graph, tags=self._tags
-        )
+        concrete = self._port_types.get(port)
+        ref = OutputRef(node_id=self._node_id, port=port)
+        if concrete is None:
+            handle = scalar_type._make_value(ref, self._graph, tags=self._tags)
+        else:
+            handle = scalar_type._make_value(
+                ref, self._graph, tags=self._tags, value_type=concrete
+            )
         self._port_cache[port] = handle
         return handle
 
@@ -213,8 +228,34 @@ class NodeOutputs:
         from tapeout.ir.refs import OutputRef
 
         out_ref = OutputRef(node_id=self._node_id, port=port)
-        handle = scalar_type._make_event(
-            EventRef(trigger=out_ref, data=out_ref), self._graph, tags=self._tags
+        ev_ref = EventRef(trigger=out_ref, data=out_ref)
+        concrete = self._port_types.get(port)
+        if concrete is None:
+            handle = scalar_type._make_event(ev_ref, self._graph, tags=self._tags)
+        else:
+            handle = scalar_type._make_event(
+                ev_ref, self._graph, tags=self._tags, value_type=concrete
+            )
+        self._port_cache[port] = handle
+        return handle
+
+    def _cached_tensor[S: Scalar[Value]](
+        self, port: str, element_type: ScalarFactory[S]
+    ) -> Any:
+        cached = self._port_cache.get(port)
+        if cached is not None:
+            return cached
+        from tapeout.ir.nodes import TensorSpec
+        from tapeout.ir.refs import OutputRef
+        from tapeout.types.tensor import Tensor
+
+        shape = self._port_shapes[port]
+        handle = Tensor(
+            element_type,
+            self._graph,
+            spec=TensorSpec(ref=OutputRef(node_id=self._node_id, port=port), shape=shape),
+            tags=self._tags,
+            element_value_type=self._port_types.get(port),
         )
         self._port_cache[port] = handle
         return handle

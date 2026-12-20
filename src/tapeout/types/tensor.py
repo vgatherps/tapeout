@@ -19,6 +19,7 @@ from tapeout.ir.nodes import (
 )
 from tapeout.ir.refs import EventRef, ExternalRef, Link, OutputRef, data_of
 from tapeout.ir.tags import Tags
+from tapeout.registry.structural import ValueType
 from tapeout.types.edge import Edge, ensure_same_graph
 from tapeout.types.lazy_bag import LazyBag
 from tapeout.types.links import Event, Value
@@ -105,6 +106,7 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
         spec: TensorSpec | None = None,
         bag: LazyBag[Elem] | None = None,
         tags: Tags | None = None,
+        element_value_type: ValueType | None = None,
     ) -> None:
         cls_obj: object = element_type
         if not (isinstance(cls_obj, type) and issubclass(cls_obj, Scalar)):
@@ -124,7 +126,37 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
             super().__init__(None, graph, tags=tags)
             self._shape = bag.shape
 
+        if bag is not None:
+            bag_vt = bag.resolved_element_value_type
+            if element_value_type is not None and element_value_type != bag_vt:
+                raise TypeError(
+                    f"Tensor element_value_type {element_value_type.format_display()!r} does not "
+                    f"match LazyBag element type {bag_vt.format_display()!r}"
+                )
+            resolved_elem = bag_vt
+        else:
+            assert spec is not None
+            inferred = graph.known_value_type(spec.ref)
+            if element_value_type is not None:
+                if inferred is not None and inferred != element_value_type:
+                    raise TypeError(
+                        f"Tensor element_value_type {element_value_type.format_display()!r} does "
+                        f"not match backing graph type {inferred.format_display()!r}"
+                    )
+                resolved_elem = element_value_type
+            elif inferred is not None:
+                resolved_elem = inferred
+            else:
+                resolved_elem = ValueType.plain(element_type.type_name())
+
+        if resolved_elem.family != element_type.type_name():
+            raise TypeError(
+                f"Tensor element factory {element_type.type_name()!r} does not match "
+                f"backing element type {resolved_elem.format_display()!r}"
+            )
+
         self._element_type: ScalarFactory[Elem] = element_type
+        self._element_value_type: ValueType = resolved_elem
         self._spec: TensorSpec | None = spec
         self._bag: LazyBag[Elem] | None = bag
 
@@ -135,6 +167,11 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
     @property
     def element_type(self) -> ScalarFactory[Elem]:
         return self._element_type
+
+    @property
+    def element_value_type(self) -> ValueType:
+        """Concrete structured element ``ValueType`` (independent of tensor shape)."""
+        return self._element_value_type
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -188,6 +225,7 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
             self._graph,
             spec=self._spec,
             bag=self._bag,
+            element_value_type=self._element_value_type,
         )
 
     def trigger_like(self, event_source: Edge[Event]) -> Tensor[Elem, Shape, Event]:
@@ -209,6 +247,7 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
             self._graph,
             spec=TensorSpec(ref=linked_ref, shape=spec.shape),
             bag=self._bag,
+            element_value_type=self._element_value_type,
         )
 
     # ------------------------------------------------------------------
@@ -232,14 +271,20 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
                 )
         g = ensure_same_graph(*elements)
         elem_cls: Any = element_type if element_type is not None else type(elements[0])
+        elem_vt = elements[0].value_type
         for elem in elements:
             if type(elem) is not elem_cls:
                 raise TypeError(
                     f"mixed element types in Tensor.from_1d: expected {elem_cls.__name__}, "
                     f"got {type(elem).__name__}"
                 )
-        bag: LazyBag[E] = LazyBag(elem_cls, (len(elements),), tuple(elements), g)
-        return Tensor(elem_cls, g, bag=bag)
+            if elem.value_type != elem_vt:
+                raise TypeError(
+                    f"mixed element types in Tensor.from_1d: expected {elem_vt.format_display()}, "
+                    f"got {elem.value_type.format_display()}"
+                )
+        bag: LazyBag[E] = LazyBag(elem_cls, (len(elements),), tuple(elements), g, elem_vt)
+        return Tensor(elem_cls, g, bag=bag, element_value_type=elem_vt)
 
     @classmethod
     def from_2d[E: Scalar[Value]](
@@ -269,14 +314,20 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
                 col_major.append(item)
         g = ensure_same_graph(*col_major)
         elem_cls: Any = element_type if element_type is not None else type(col_major[0])
+        elem_vt = col_major[0].value_type
         for elem in col_major:
             if type(elem) is not elem_cls:
                 raise TypeError(
                     f"mixed element types in Tensor.from_2d: expected {elem_cls.__name__}, "
                     f"got {type(elem).__name__}"
                 )
-        bag: LazyBag[E] = LazyBag(elem_cls, (n_rows, n_cols), tuple(col_major), g)
-        return Tensor(elem_cls, g, bag=bag)
+            if elem.value_type != elem_vt:
+                raise TypeError(
+                    f"mixed element types in Tensor.from_2d: expected {elem_vt.format_display()}, "
+                    f"got {elem.value_type.format_display()}"
+                )
+        bag: LazyBag[E] = LazyBag(elem_cls, (n_rows, n_cols), tuple(col_major), g, elem_vt)
+        return Tensor(elem_cls, g, bag=bag, element_value_type=elem_vt)
 
     def _elements_col_major(self) -> tuple[Elem, ...]:
         """Return column-major scalar elements (via ``_bag`` or ``TensorIndex``)."""
@@ -312,12 +363,13 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
             raise ValueError("Tensor.hstack requires at least one tensor")
         g = ensure_same_graph(*tensors)
         elem_cls = tensors[0].element_type
+        elem_vt = tensors[0].element_value_type
         ndim = tensors[0].ndim
         for t in tensors[1:]:
-            if t.element_type is not elem_cls:
+            if t.element_type is not elem_cls or t.element_value_type != elem_vt:
                 raise TypeError(
-                    f"Tensor.hstack element type mismatch: {elem_cls.type_name()} vs "
-                    f"{t.element_type.type_name()}"
+                    f"Tensor.hstack element type mismatch: {elem_vt.format_display()} vs "
+                    f"{t.element_value_type.format_display()}"
                 )
             if t.ndim != ndim:
                 raise ValueError(f"Tensor.hstack rank mismatch: {ndim} vs {t.ndim}")
@@ -326,7 +378,12 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
             elems: list[E] = []
             for t in tensors:
                 elems.extend(t._elements_col_major())
-            return Tensor(elem_cls, g, bag=LazyBag(elem_cls, (len(elems),), tuple(elems), g))
+            return Tensor(
+                elem_cls,
+                g,
+                bag=LazyBag(elem_cls, (len(elems),), tuple(elems), g, elem_vt),
+                element_value_type=elem_vt,
+            )
 
         n_rows = tensors[0].shape[0]
         total_cols = 0
@@ -339,7 +396,10 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
             total_cols += t.shape[1]
             elems_2d.extend(t._elements_col_major())
         return Tensor(
-            elem_cls, g, bag=LazyBag(elem_cls, (n_rows, total_cols), tuple(elems_2d), g)
+            elem_cls,
+            g,
+            bag=LazyBag(elem_cls, (n_rows, total_cols), tuple(elems_2d), g, elem_vt),
+            element_value_type=elem_vt,
         )
 
     @classmethod
@@ -351,12 +411,13 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
             raise ValueError("Tensor.vstack requires at least one tensor")
         g = ensure_same_graph(*tensors)
         elem_cls = tensors[0].element_type
+        elem_vt = tensors[0].element_value_type
         normalized: list[tuple[int, int, tuple[E, ...]]] = []
         for t in tensors:
-            if t.element_type is not elem_cls:
+            if t.element_type is not elem_cls or t.element_value_type != elem_vt:
                 raise TypeError(
-                    f"Tensor.vstack element type mismatch: {elem_cls.type_name()} vs "
-                    f"{t.element_type.type_name()}"
+                    f"Tensor.vstack element type mismatch: {elem_vt.format_display()} vs "
+                    f"{t.element_value_type.format_display()}"
                 )
             if t.ndim == 1:
                 normalized.append((1, t.shape[0], t._elements_col_major()))
@@ -378,12 +439,20 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
                 offset = c * r_count
                 col_major.extend(elems[offset : offset + r_count])
         return Tensor(
-            elem_cls, g, bag=LazyBag(elem_cls, (total_rows, n_cols), tuple(col_major), g)
+            elem_cls,
+            g,
+            bag=LazyBag(elem_cls, (total_rows, n_cols), tuple(col_major), g, elem_vt),
+            element_value_type=elem_vt,
         )
 
     # ------------------------------------------------------------------
     # Indexing, slicing, transpose, reshape, unsqueeze, squeeze
     # ------------------------------------------------------------------
+
+    def _data_spec(self) -> TensorSpec:
+        """Return a materialized ``TensorSpec`` with any linked trigger stripped."""
+        spec = self.materialize()
+        return TensorSpec(ref=data_of(spec.ref), shape=spec.shape)
 
     def _slice(self, index: Any, *, require_contiguous: bool) -> Any:
         dims = normalize_indices(index, self._shape)
@@ -397,34 +466,42 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
         if self._bag is not None:
             result = self._bag.slice_by_dims(dims)
             if isinstance(result, LazyBag):
-                return Tensor(self._element_type, self._graph, bag=result)
+                return Tensor(
+                    self._element_type,
+                    self._graph,
+                    bag=result,
+                    element_value_type=self._element_value_type,
+                )
             return result
 
-        spec = self.materialize()
+        spec = self._data_spec()
         out_shape = compute_output_shape(dims)
         if len(out_shape) == 0:
             indices = tuple(d.index for d in dims if isinstance(d, DimIndex))
             idx_node = TensorIndex(
                 source=spec,
                 indices=indices,
-                element_type=self._element_type.type_name(),
+                element_type=self._element_value_type,
             )
             nid = self._graph.add_node(idx_node)
             return self._element_type._make_value(
-                OutputRef(node_id=nid, port="element"), self._graph
+                OutputRef(node_id=nid, port="element"),
+                self._graph,
+                value_type=self._element_value_type,
             )
 
         slice_node = TensorSlice(
             source=spec,
             dims=dims,
             output_shape=out_shape,
-            element_type=self._element_type.type_name(),
+            element_type=self._element_value_type,
         )
         nid = self._graph.add_node(slice_node)
         return Tensor(
             self._element_type,
             self._graph,
             spec=TensorSpec(ref=OutputRef(node_id=nid, port="value"), shape=out_shape),
+            element_value_type=self._element_value_type,
         )
 
     @overload
@@ -467,26 +544,37 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
         if len(self._shape) != 2:
             raise ValueError(f"transpose requires a 2D tensor, got shape {self._shape}")
         if self._bag is not None:
-            return Tensor(self._element_type, self._graph, bag=self._bag.transpose())
+            return Tensor(
+                self._element_type,
+                self._graph,
+                bag=self._bag.transpose(),
+                element_value_type=self._element_value_type,
+            )
 
-        spec = self.materialize()
+        spec = self._data_spec()
         if isinstance(spec.ref, OutputRef):
             prev = self._graph.nodes[spec.ref.node_id]
             if isinstance(prev, TensorTranspose) and prev.axes == (1, 0):
-                return Tensor(self._element_type, self._graph, spec=prev.source)
+                return Tensor(
+                    self._element_type,
+                    self._graph,
+                    spec=prev.source,
+                    element_value_type=self._element_value_type,
+                )
 
         out_shape = (spec.shape[1], spec.shape[0])
         node = TensorTranspose(
             source=spec,
             axes=(1, 0),
             output_shape=out_shape,
-            element_type=self._element_type.type_name(),
+            element_type=self._element_value_type,
         )
         nid = self._graph.add_node(node)
         return Tensor(
             self._element_type,
             self._graph,
             spec=TensorSpec(ref=OutputRef(node_id=nid, port="value"), shape=out_shape),
+            element_value_type=self._element_value_type,
         )
 
     @overload
@@ -518,20 +606,36 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
                 f"to {new_shape} ({math.prod(new_shape)} elements)"
             )
         if self._bag is not None:
-            return Tensor(self._element_type, self._graph, bag=self._bag.reshape(new_shape))
+            return Tensor(
+                self._element_type,
+                self._graph,
+                bag=self._bag.reshape(new_shape),
+                element_value_type=self._element_value_type,
+            )
+        raw_spec = self.materialize()
+        spec = TensorSpec(ref=data_of(raw_spec.ref), shape=raw_spec.shape)
         if new_shape == self._shape:
-            return self
-        spec = self.materialize()
+            if not (
+                isinstance(raw_spec.ref, EventRef) and raw_spec.ref.trigger != raw_spec.ref.data
+            ):
+                return self
+            return Tensor(
+                self._element_type,
+                self._graph,
+                spec=spec,
+                element_value_type=self._element_value_type,
+            )
         node = TensorReshape(
             source=spec,
             shape=new_shape,
-            element_type=self._element_type.type_name(),
+            element_type=self._element_value_type,
         )
         nid = self._graph.add_node(node)
         return Tensor(
             self._element_type,
             self._graph,
             spec=TensorSpec(ref=OutputRef(node_id=nid, port="value"), shape=new_shape),
+            element_value_type=self._element_value_type,
         )
 
     def unsqueeze(

@@ -117,15 +117,16 @@ def lower_board(
 
     externals: dict[str, str | Buffer] = {}
     for ext in snapshot.externals:
+        ext_type_str = ext.value_type.family
         if ext.shape is None:
-            externals[ext.name] = ext.type_name
+            externals[ext.name] = ext_type_str
         else:
-            externals[ext.name] = Buffer(ext.type_name, math.prod(ext.shape))
+            externals[ext.name] = Buffer(ext_type_str, math.prod(ext.shape))
 
     buffers: dict[BufferRef, Buffer] = {}
     for nid, node in snapshot.nodes.items():
         if isinstance(node, TensorGather):
-            buffers[BufferRef(nid)] = Buffer(node.element_type, len(node.sources))
+            buffers[BufferRef(nid)] = Buffer(node.element_type.family, len(node.sources))
 
     in_place: dict[OutputRef, Ref] = {}
     for ep, nesting in sched.gather_plan.nesting_allocations.items():

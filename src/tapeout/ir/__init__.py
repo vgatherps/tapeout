@@ -17,6 +17,7 @@ from tapeout.ir.nodes import (
     TensorSlice,
     TensorSpec,
     TensorTranspose,
+    canonical_structural_value,
 )
 from tapeout.ir.refs import (
     Endpoint,
@@ -58,6 +59,7 @@ __all__ = [
     "TensorSpec",
     "TensorTranspose",
     "active_graph",
+    "canonical_structural_value",
     "data_node_id",
     "data_of",
     "encode_wire_json",
