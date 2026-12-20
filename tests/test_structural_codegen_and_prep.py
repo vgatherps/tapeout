@@ -2096,7 +2096,7 @@ def test_tensor_factory_mismatch_rejected_and_node_call_vec_tensor_rewrap_recove
 
     with Graph() as g:
         f64_spec = mod.F64.external_tensor("x", (3,)).materialize()
-        with pytest.raises(TypeError, match="does not match backing element type"):
+        with pytest.raises(TypeError, match="does not match scalar family 'F32'"):
             Tensor(mod.F32, g, spec=f64_spec)
 
         v_in = mod.Vec.external_tensor("v_in", (2,), n=3)
@@ -2111,7 +2111,7 @@ def test_tensor_factory_mismatch_rejected_and_node_call_vec_tensor_rewrap_recove
         assert elem0.value_type == vec3
 
         # Rewrapping with the wrong factory family fails immediately.
-        with pytest.raises(TypeError, match="does not match backing element type"):
+        with pytest.raises(TypeError, match="does not match scalar family 'F64'"):
             Tensor(mod.F64, g, spec=node_spec)
 
         g.add_output("out", rewrapped)
@@ -3134,12 +3134,14 @@ def test_nodecall_requires_structural_value_and_dedups_with_factory(tmp_path: Pa
     # and keeps runtime-parameterized calls independent.
     with Graph() as g:
         x = mod.F64.external("x")
-        c_fac = mod.ConstantF32(1.0)
         nid_direct = g.add_node(
             NodeCall("ConstantF32", nttp_args=(("value", StructuralScalar("f32", 1.0)),))
         )
+        assert g.known_value_type(OutputRef(nid_direct, "out")) is None
+        c_fac = mod.ConstantF32(1.0)
         assert isinstance(c_fac.ref, OutputRef)
         assert nid_direct == c_fac.ref.node_id
+        assert g.known_value_type(c_fac.ref) == ValueType.plain("F32")
 
         c_pos = mod.ConstantF32(0.0)
         c_neg = mod.ConstantF32(-0.0)
@@ -3163,6 +3165,158 @@ def test_nodecall_requires_structural_value_and_dedups_with_factory(tmp_path: Pa
     p_live = prepare_graph(g, prep_reg)
     p_wire = prepare_graph(load_graph_json(g.to_json()), prep_reg)
     assert p_live.validated.resolved_nttp_args == p_wire.validated.resolved_nttp_args
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["bundle", "split"])
+def test_generated_output_types_before_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, split: bool
+) -> None:
+    import importlib
+    from types import MappingProxyType
+
+    from tapeout import EventRef, OutputRef, Tensor, event_scalar, output_scalar
+    from tapeout.codegen import generate_types_code
+    from tapeout.codegen.runtime import output_tensor
+    from tapeout.ir.nodes import TensorSpec
+    from tapeout.prep import prepare_graph
+
+    x_port = {"name": "x", "access": "read", "kind": "scalar", "type": "F64"}
+    out = {"name": "out", "access": "write", "kind": "scalar", "type": "F64"}
+    alert = {**out, "name": "alert", "kind": "event"}
+    block = {**out, "name": "block", "kind": "tensor", "ndim": 1, "dims": [2]}
+
+    def compute(name: str, *outputs: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "name": name,
+            "cpp_type": name,
+            "methods": [{"kind": "compute", "name": "run", "ports": [x_port, *outputs]}],
+        }
+
+    schema = load_registry(
+        {
+            "schema_version": 2,
+            "types": [
+                {"name": "F64", "cpp_type": "double", "kind": "builtin"},
+                {"name": "F32", "cpp_type": "float", "kind": "builtin"},
+            ],
+            "nodes": [
+                compute("Pass", out),
+                compute("Emit", alert),
+                compute("Split", out, alert),
+                compute("Pack", block),
+                compute("Pair", out, block),
+                {
+                    **compute("Scale", out),
+                    "nttp_params": [{"name": "n", "type": "u64", "cpp_type": "std::size_t"}],
+                },
+            ],
+        }
+    )
+    if split:
+        pkg = tmp_path / "_output_types_split"
+        pkg.mkdir()
+        (pkg / "types.py").write_text(generate_types_code(schema))
+        (pkg / "nodes.py").write_text(generate_nodes_code(schema, types_module=".types"))
+        (pkg / "__init__.py").write_text(generate_split_init_code(schema))
+        monkeypatch.syspath_prepend(str(tmp_path))
+        try:
+            mod = importlib.import_module(pkg.name)
+        finally:
+            for suffix in ("", ".nodes", ".types"):
+                sys.modules.pop(pkg.name + suffix, None)
+    else:
+        mod = _import_code(tmp_path, "_output_types_bundle", generate_bundle(schema))
+
+    f64 = ValueType.plain("F64")
+    f32 = ValueType.plain("F32")
+    with Graph() as g:
+        x = mod.F64.external("x")
+        y = mod.Pass(x)
+        with g.namespace("invalid"), pytest.raises(TypeError, match="F32"):
+            mod.F32(y.ref, g)
+        assert not g.node_state(y.ref.node_id).tag_set.all_tags()
+        assert g.known_value_type(y.ref) == f64
+        assert mod.F64(y.ref, g).value_type == f64
+        assert mod.Pass(x).ref == y.ref
+
+        z = mod.Pass(y)
+        with pytest.raises(TypeError, match="F32"):
+            output_scalar(g, z.ref.node_id, "out", mod.F32, value_type=f32)
+        assert g.known_value_type(z.ref) == f64
+        assert output_scalar(g, z.ref.node_id, "out", mod.F64).value_type == f64
+        assert mod.Pass(y).ref == z.ref
+
+        ev = mod.Emit(x)
+        ev_id = ev.ref.data.node_id
+        with pytest.raises(TypeError, match="F32"):
+            event_scalar(g, ev_id, "alert", mod.F32, value_type=f32)
+        assert g.known_value_type(ev.ref) == f64
+        assert event_scalar(g, ev_id, "alert", mod.F64).ref == ev.ref
+        assert mod.Emit(x).ref == ev.ref
+
+        t = mod.Pack(x)
+        with g.namespace("invalid"), pytest.raises(TypeError, match="F32"):
+            Tensor(mod.F32, g, spec=t.spec)
+        assert not g.node_state(t.ref.node_id).tag_set.all_tags()
+        assert g.known_value_type(t.ref) == f64
+        assert Tensor(mod.F64, g, spec=t.spec).element_value_type == f64
+        assert mod.Pack(x).ref == t.ref
+
+        u = mod.Pack(y)
+        with pytest.raises(TypeError, match="F32"):
+            output_tensor(g, u.ref.node_id, "block", mod.F32, (2,), element_value_type=f32)
+        assert g.known_value_type(u.ref) == f64
+        assert output_tensor(g, u.ref.node_id, "block", mod.F64, (2,)).element_value_type == f64
+        assert mod.Pack(y).ref == u.ref
+
+        parts = mod.Split(x)
+        nid = parts.node_id
+        with pytest.raises(TypeError, match="F32"):
+            mod.F32(OutputRef(nid, "out"), g)
+        with pytest.raises(TypeError, match="F32"):
+            event_scalar(g, nid, "alert", mod.F32, value_type=f32)
+        call = g.nodes[nid]
+        assert isinstance(call, NodeCall)
+        # A bad declaration must neither add an earlier port nor change a later one.
+        for bad in ({"extra": f32, "out": f64, "alert": f32}, {"out": f64}):
+            with pytest.raises(TypeError, match="conflicting concrete output types"):
+                g._add_generated_call(call, MappingProxyType(bad))
+        with pytest.raises(TypeError, match="unknown output port 'extra'"):
+            mod.F32(OutputRef(nid, "extra"), g)
+        assert mod.Split(x).node_id == nid
+        assert parts.out.value_type == parts.alert.value_type == f64
+
+        pair = mod.Pair(x)
+        spec = TensorSpec(ref=OutputRef(pair.node_id, "block"), shape=(2,))
+        with pytest.raises(TypeError, match="F32"):
+            Tensor(mod.F32, g, spec=spec)
+        assert pair.block.spec == spec
+        assert pair.block.element_value_type == f64
+
+        scaled = mod.Scale(x=x, n=3)
+        with pytest.raises(TypeError, match="F32"):
+            mod.F32(scaled.ref, g)
+        with pytest.raises(TypeError, match="unknown output port 'x'"):
+            mod.F64(OutputRef(scaled.ref.node_id, "x"), g)
+        assert mod.Scale(x=x, n=3).ref == scaled.ref
+        clock = mod.F32.external("clock")
+        linked = EventRef(trigger=ExternalRef("clock"), data=scaled.ref)
+        assert mod.F64(linked, g).value_type == f64
+        with pytest.raises(TypeError, match="F32"):
+            mod.F32(linked, g)
+        g.add_output("scaled", scaled.trigger_like(clock))
+        g.add_output("z", z)
+        g.add_output("alert", ev)
+        g.add_output("t", t)
+        g.add_output("u", u)
+        g.add_output("part", parts.alert)
+        g.add_output("block", pair.block)
+
+    registry = index_registry(schema)
+    live = prepare_graph(g, registry, require_contracts=True)
+    wire = prepare_graph(load_graph_json(g.to_json()), registry, require_contracts=True)
+    assert live.validated.node_output_types == wire.validated.node_output_types
+    assert live.validated.resolved_nttp_args == wire.validated.resolved_nttp_args
 
 
 def test_output_scalar_and_event_scalar_recover_specialized_value_types(tmp_path: Path) -> None:
@@ -3725,6 +3879,7 @@ def test_ordinary_views_normalize_triggers_while_preserving_event_ports_and_raw_
 
 def test_direct_scalar_rewrap_and_conflicting_explicit_type_rejection(tmp_path: Path) -> None:
     """Direct constructors recover known concrete types and conflicting rewraps never overwrite."""
+    from tapeout import Tensor
     from tapeout.codegen.runtime import output_tensor
     from tapeout.ir.refs import OutputRef
     from tapeout.prep import load_registry as load_prep_registry
@@ -3945,8 +4100,6 @@ def test_direct_scalar_rewrap_and_conflicting_explicit_type_rejection(tmp_path: 
             output_scalar(g, v_out.ref.node_id, v_out.ref.port, mod.Vec, value_type=vec5)
         with pytest.raises(TypeError, match="does not match backing graph type"):
             mod.Vec(v_out.ref, g, value_type=vec5)
-        with pytest.raises(TypeError, match="conflicting concrete output type"):
-            g.record_output_type(v_out.ref.node_id, v_out.ref.port, vec5)
         # Subsequent ordinary and explicit Vec<3> rewraps still see Vec<3>.
         assert output_scalar(g, v_out.ref.node_id, v_out.ref.port, mod.Vec).value_type == vec3
         assert (
@@ -3978,9 +4131,12 @@ def test_direct_scalar_rewrap_and_conflicting_explicit_type_rejection(tmp_path: 
             output_tensor(
                 g, vt_out.ref.node_id, vt_out.ref.port, mod.Vec, (2,), element_value_type=vec5
             )
+        with pytest.raises(TypeError, match="does not match backing graph type"):
+            Tensor(mod.Vec, g, spec=vt_out.spec, element_value_type=vec5)
         rewrapped_t = output_tensor(g, vt_out.ref.node_id, vt_out.ref.port, mod.Vec, (2,))
         assert rewrapped_t.element_value_type == vec3
         assert g.output_type(vt_out.ref.node_id, vt_out.ref.port) == vec3
+        assert mod.PassVecTensor(x=vt_in).ref == vt_out.ref
 
         g.add_output("r_ext", mod.RollingVector(x=restored_ext, window=4))
         g.add_output("r_out", mod.RollingVector(x=restored_out, window=4))

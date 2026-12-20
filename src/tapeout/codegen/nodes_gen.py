@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from pprint import pformat
 from textwrap import fill
 from typing import Any
@@ -13,7 +12,6 @@ from tapeout.codegen.registry import (
     ParamBounds,
     RegistrySpec,
     ResolvedNodePorts,
-    TypeSpec,
     docstring_literal,
     require_module_path,
     resolve_node_ports,
@@ -100,7 +98,6 @@ def render_node_block(
     node: NodeSpec,
     ports: ResolvedNodePorts,
     type_py_names: dict[str, str],
-    types_by_name: Mapping[str, TypeSpec],
 ) -> tuple[str, list[str]]:
     """Render a node's factory function (and ``Outputs`` class if multi-output).
 
@@ -118,6 +115,12 @@ def render_node_block(
         f"    _to_NODE_SPEC_{node.name}, _to_TYPE_CONTRACTS\n"
         f")"
     )
+
+    if not use_family:
+        families = _format_literal({p.name: p.type for p in ports.outputs}, indent=4)
+        blocks.append(
+            f"_to_OUTPUT_TYPES_{node.name} = _to_rt.plain_output_types(\n    {families}\n)"
+        )
 
     is_multi = len(ports.outputs) > 1
     if is_multi:
@@ -317,7 +320,7 @@ def render_node_block(
         ]
     )
 
-    fn_lines.append("    _to_nid = _to_g.add_node(")
+    fn_lines.append("    _to_nid = _to_g._add_generated_call(")
     fn_lines.append("        _to.NodeCall(")
     fn_lines.append(f"            definition={node.name!r},")
     if ports.scalar_inputs:
@@ -344,7 +347,19 @@ def render_node_block(
         fn_lines.append("            ),")
     if node.params is not None:
         fn_lines.append("            params=_to_params,")
-    fn_lines.append("        )")
+    fn_lines.append("        ),")
+    if use_family:
+        names = _format_literal(tuple(p.name for p in ports.outputs), indent=12)
+        fn_lines.extend(
+            [
+                "        _to_rt.resolved_output_types(",
+                "            _to_fam,",
+                f"            {names},",
+                "        ),",
+            ]
+        )
+    else:
+        fn_lines.append(f"        _to_OUTPUT_TYPES_{node.name},")
     fn_lines.append("    )")
 
     if len(ports.outputs) == 0:
@@ -355,48 +370,26 @@ def render_node_block(
         if only.kind == "tensor":
             fn_lines.append(f"    _to_shape = _to_fam.port_shapes[{only.name!r}]")
             fn_lines.append("    assert _to_shape is not None")
-            fn_lines.extend(
-                [
-                    "    return _to_rt.output_tensor(",
-                    f"        _to_g, _to_nid, {only.name!r}, {py_t}, _to_shape,",
-                    f"        element_value_type=_to_fam.port_types[{only.name!r}],",
-                    "    )",
-                ]
+            fn_lines.append(
+                f"    return _to_rt.output_tensor(_to_g, _to_nid, {only.name!r}, {py_t}, _to_shape)"
             )
         else:
             helper = "_to.event_scalar" if only.kind == "event" else "_to.output_scalar"
-            if types_by_name[only.type].is_parameterized:
-                fn_lines.extend(
-                    [
-                        f"    return {helper}(",
-                        f"        _to_g, _to_nid, {only.name!r}, {py_t},",
-                        f"        value_type=_to_fam.port_types[{only.name!r}],",
-                        "    )",
-                    ]
-                )
-            else:
-                fn_lines.append(f"    return {helper}(_to_g, _to_nid, {only.name!r}, {py_t})")
+            fn_lines.append(f"    return {helper}(_to_g, _to_nid, {only.name!r}, {py_t})")
+    elif any(out.kind == "tensor" for out in ports.outputs):
+        fn_lines.extend(
+            [
+                f"    return {_outputs_class_name(node.name)}(",
+                "        _to_g,",
+                "        _to_nid,",
+                "        port_shapes={",
+                "            k: v for k, v in _to_fam.port_shapes.items() if v is not None",
+                "        },",
+                "    )",
+            ]
+        )
     else:
-        if use_family:
-            for out in ports.outputs:
-                fn_lines.append(
-                    f"    _to_g.record_output_type("
-                    f"_to_nid, {out.name!r}, _to_fam.port_types[{out.name!r}])"
-                )
-            fn_lines.extend(
-                [
-                    f"    return {_outputs_class_name(node.name)}(",
-                    "        _to_g,",
-                    "        _to_nid,",
-                    "        port_types=_to_fam.port_types,",
-                    "        port_shapes={",
-                    "            k: v for k, v in _to_fam.port_shapes.items() if v is not None",
-                    "        },",
-                    "    )",
-                ]
-            )
-        else:
-            fn_lines.append(f"    return {_outputs_class_name(node.name)}(_to_g, _to_nid)")
+        fn_lines.append(f"    return {_outputs_class_name(node.name)}(_to_g, _to_nid)")
 
     blocks.append("\n".join(fn_lines))
     return "\n\n\n".join(blocks), exports
@@ -414,9 +407,8 @@ def generate_nodes_code(
     if params_module is not None:
         require_module_path(params_module, context="params_module")
 
-    types_by_name = registry.type_map()
-    known_types = set(types_by_name)
     type_py_names = {t.name: t.python_name for t in registry.types}
+    known_types = set(type_py_names)
     resolved = [(node, resolve_node_ports(node, known_types)) for node in registry.nodes]
     has_nodes = bool(resolved)
     needs_data_of = any(bool(ports.scalar_inputs) for _, ports in resolved)
@@ -484,7 +476,7 @@ def generate_nodes_code(
         )
     all_exports = ["REGISTRY_HASH"]
     for node, ports in resolved:
-        code, exports = render_node_block(node, ports, type_py_names, types_by_name)
+        code, exports = render_node_block(node, ports, type_py_names)
         body_blocks.append(code)
         all_exports.extend(exports)
 

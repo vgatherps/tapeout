@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Hashable, Mapping
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -97,6 +98,18 @@ def validate_and_resolve_graph(
     return inferred
 
 
+def plain_output_types(families: Mapping[str, str]) -> MappingProxyType[str, ValueType]:
+    """Build a shared output declaration once per non-template factory."""
+    return MappingProxyType({port: ValueType.plain(family) for port, family in families.items()})
+
+
+def resolved_output_types(
+    call: ResolvedFamilyCall, outputs: tuple[str, ...]
+) -> MappingProxyType[str, ValueType]:
+    """Keep only outputs: the family resolver also returns input types."""
+    return MappingProxyType({port: call.port_types[port] for port in outputs})
+
+
 def output_tensor[S: Scalar[Any]](
     graph: Graph,
     node_id: int,
@@ -107,37 +120,11 @@ def output_tensor[S: Scalar[Any]](
     element_value_type: ValueType | None = None,
 ) -> Tensor[S, Any, Any]:
     """Wrap a node tensor output port as a typed ``Tensor`` handle."""
-    expected_family = element_type.type_name()
-    known = graph.known_value_type(OutputRef(node_id=node_id, port=port))
-    if element_value_type is not None:
-        if element_value_type.family != expected_family:
-            raise TypeError(
-                f"element_value_type {element_value_type.format_display()!r} does not match "
-                f"tensor element family {expected_family!r}"
-            )
-        if known is not None and known != element_value_type:
-            raise TypeError(
-                f"element_value_type {element_value_type.format_display()!r} for node "
-                f"{node_id}.{port} does not match backing graph type {known.format_display()!r}"
-            )
-        vt = element_value_type
-        if known is None:
-            graph.record_output_type(node_id, port, vt)
-    elif known is not None:
-        if known.family != expected_family:
-            raise TypeError(
-                f"recorded output type {known.format_display()!r} for node {node_id}.{port} "
-                f"does not match tensor element family {expected_family!r}"
-            )
-        vt = known
-    else:
-        vt = ValueType.plain(expected_family)
-        graph.record_output_type(node_id, port, vt)
     return Tensor(
         element_type,
         graph,
         spec=TensorSpec(ref=OutputRef(node_id=node_id, port=port), shape=shape),
-        element_value_type=vt,
+        element_value_type=element_value_type,
     )
 
 

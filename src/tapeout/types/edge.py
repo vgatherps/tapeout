@@ -10,12 +10,13 @@ from typing_extensions import TypeVar
 from tapeout.ir.graph import resolve_graph
 from tapeout.ir.refs import EventRef, ExternalRef, Link, data_node_id, data_of
 from tapeout.ir.tags import Tags
+from tapeout.registry.structural import ValueType
 from tapeout.types.links import Event, External, Value
 
 if TYPE_CHECKING:
     from tapeout.ir.graph import Graph
-    from tapeout.registry.structural import ValueType
     from tapeout.types.scalar import EventScalarFactory, Scalar, ScalarFactory
+    from tapeout.types.tensor import Tensor
 
 L = TypeVar("L", covariant=True, bound=Value, default=Value)
 
@@ -41,6 +42,21 @@ def ensure_same_graph(*edges: Edge[Value]) -> Graph:
         if edge.graph is not g:
             raise ValueError("cannot combine edges from different Graph instances")
     return g
+
+
+def _resolve_value_type(
+    graph: Graph, ref: Link | None, family: str, explicit: ValueType | None
+) -> ValueType:
+    """Resolve a scalar or tensor element against its payload before attaching tags."""
+    known = graph.known_value_type(ref) if ref is not None else None
+    if known is not None and explicit is not None and known != explicit:
+        raise TypeError(
+            f"value_type {str(explicit)!r} does not match backing graph type {str(known)!r}"
+        )
+    resolved = known or explicit or ValueType.plain(family)
+    if resolved.family != family:
+        raise TypeError(f"value type {str(resolved)!r} does not match scalar family {family!r}")
+    return resolved
 
 
 def make_linked_event_ref(target: Edge[Value], event_source: Edge[Event]) -> EventRef:
@@ -173,7 +189,6 @@ class NodeOutputs:
         graph: Graph,
         node_id: int,
         *,
-        port_types: dict[str, ValueType] | None = None,
         port_shapes: dict[str, tuple[int, ...]] | None = None,
     ) -> None:
         resolve_graph(graph)
@@ -182,7 +197,6 @@ class NodeOutputs:
         ns_tags = graph.current_namespace_tags()
         self._tags: Tags = graph.node_state(node_id).tag_set.new_tags(ns_tags)
         self._port_cache: dict[str, Any] = {}
-        self._port_types: dict[str, ValueType] = port_types or {}
         self._port_shapes: dict[str, tuple[int, ...]] = port_shapes or {}
 
     def __bool__(self) -> NoReturn:
@@ -208,14 +222,8 @@ class NodeOutputs:
             return cached
         from tapeout.ir.refs import OutputRef
 
-        concrete = self._port_types.get(port)
         ref = OutputRef(node_id=self._node_id, port=port)
-        if concrete is None:
-            handle = scalar_type._make_value(ref, self._graph, tags=self._tags)
-        else:
-            handle = scalar_type._make_value(
-                ref, self._graph, tags=self._tags, value_type=concrete
-            )
+        handle = scalar_type._make_value(ref, self._graph, tags=self._tags)
         self._port_cache[port] = handle
         return handle
 
@@ -229,20 +237,14 @@ class NodeOutputs:
 
         out_ref = OutputRef(node_id=self._node_id, port=port)
         ev_ref = EventRef(trigger=out_ref, data=out_ref)
-        concrete = self._port_types.get(port)
-        if concrete is None:
-            handle = scalar_type._make_event(ev_ref, self._graph, tags=self._tags)
-        else:
-            handle = scalar_type._make_event(
-                ev_ref, self._graph, tags=self._tags, value_type=concrete
-            )
+        handle = scalar_type._make_event(ev_ref, self._graph, tags=self._tags)
         self._port_cache[port] = handle
         return handle
 
     def _cached_tensor[S: Scalar[Value]](
         self, port: str, element_type: ScalarFactory[S]
-    ) -> Any:
-        cached = self._port_cache.get(port)
+    ) -> Tensor[S]:
+        cached: Tensor[S] | None = self._port_cache.get(port)
         if cached is not None:
             return cached
         from tapeout.ir.nodes import TensorSpec
@@ -255,7 +257,6 @@ class NodeOutputs:
             self._graph,
             spec=TensorSpec(ref=OutputRef(node_id=self._node_id, port=port), shape=shape),
             tags=self._tags,
-            element_value_type=self._port_types.get(port),
         )
         self._port_cache[port] = handle
         return handle
