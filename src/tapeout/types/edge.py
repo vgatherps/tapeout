@@ -9,7 +9,7 @@ from typing_extensions import TypeVar
 
 from tapeout.ir.graph import resolve_graph
 from tapeout.ir.refs import Endpoint, EventRef, Link, data_node_id
-from tapeout.ir.tags import Tags
+from tapeout.ir.tags import Tags, TagSet
 from tapeout.registry.structural import ValueType
 from tapeout.types.links import Event, External, Value
 
@@ -67,22 +67,22 @@ class Edge(ABC, Generic[L]):
     """
 
     def __init__(
-        self, binding: L, graph: Graph, data: Endpoint | None, *, tags: Tags | None = None
+        self, binding: L, graph: Graph, data: Endpoint | TagSet, *, tags: Tags | None = None
     ) -> None:
         resolve_graph(graph)
         self._binding: Final[L] = binding
         self._graph: Graph = graph
         if tags is not None:
             self._tags: Tags = tags
-        elif data is not None:
+        elif isinstance(data, TagSet):
+            self._tags = data.new_tags(graph.current_namespace_tags())
+        else:
             node_id = data_node_id(data)
             if node_id is not None:
                 ns_tags = graph.current_namespace_tags()
                 self._tags = graph.node_state(node_id).tag_set.new_tags(ns_tags)
             else:
                 self._tags = Tags()
-        else:
-            self._tags = Tags(graph.current_namespace_tags())
 
     def __bool__(self) -> NoReturn:
         raise TypeError(EDGE_HAS_NO_TRUTH_VALUE)

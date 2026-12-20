@@ -1356,6 +1356,63 @@ def test_concrete_parameterized_type_preserved_through_tensor_operations(tmp_pat
     assert live_prep.validated.external_types["ext_t2"] == vec3
 
 
+def test_dense_inverse_keeps_specialization(tmp_path: Path) -> None:
+    from tapeout.ir.nodes import TensorReshape, TensorTranspose
+    from tapeout.ir.refs import data_of
+    from tapeout.prep import load_registry as load_prep_registry
+    from tapeout.prep import prepare_graph
+
+    raw = _family_registry_payload()
+    port = {
+        "kind": "tensor", "type": "Vec", "type_args": [{"kind": "parameter", "value": "n"}],
+        "ndim": 2, "dims": [None, None],
+    }
+    raw["nodes"].append({
+        "name": "PassMatrix", "cpp_type": "app::PassMatrix", "cpp_header": "nodes/vec.hpp",
+        "nttp_params": [
+            {"name": "n", "type": "u64", "cpp_type": "std::size_t", "source": "inferred"},
+        ],
+        "methods": [{
+            "kind": "compute", "name": "compute", "static": True,
+            "ports": [
+                {**port, "name": "x", "access": "read"},
+                {**port, "name": "out", "access": "write", "dims": [2, 3]},
+            ],
+        }],
+    })
+    mod = _import_code(tmp_path, "matrix_bundle", generate_bundle(raw))
+    vec3 = ValueType("Vec", (("n", StructuralScalar("u64", 3)),))
+    with Graph() as g:
+        external = mod.Vec.external_tensor("m", (2, 3), n=3)
+        generated = mod.PassMatrix(x=external)
+        for name, m in (("external", external), ("generated", generated)):
+            linked = m.trigger_like(external)
+            before = g.node_count
+            t = linked.T.tag("transpose")
+            assert isinstance(g.nodes[before], TensorTranspose)
+            first = mod.PassMatrix(x=t)
+            after_first = g.node_count
+            restored = t.T
+            assert restored.ref == data_of(m.ref) and not restored.is_event
+            assert restored.element_value_type == vec3 and t.element_value_type == vec3
+            assert restored.get_tags() == set() and g.node_count == after_first
+            assert linked.reshape(2, 3).ref == restored.ref
+            flat = linked.reshape(6)
+            assert isinstance(g.nodes[after_first], TensorReshape)
+            assert flat.reshape(2, 3).ref == restored.ref and g.node_count == after_first + 1
+            assert mod.PassMatrix(x=t).ref == first.ref
+            second = mod.PassMatrix(x=restored)
+            assert second.ref == mod.PassMatrix(x=m).ref and second.ref != first.ref
+            g.add_output(name + "_transpose", first)
+            g.add_output(name + "_original", second)
+            g.add_output(name + "_flat", flat)
+
+    registry = load_prep_registry(raw)
+    live = prepare_graph(g, registry)
+    wire = prepare_graph(load_graph_json(g.to_json()), registry)
+    assert live.validated.node_output_types == wire.validated.node_output_types
+
+
 def test_aggregate_tensor_symbolic_dims_enforced_across_all_members() -> None:
     """Aggregate tensor port with dims=['n', None] checks 'n' on every member, not just [0]."""
     from tapeout.ir.nodes import TensorSpec

@@ -16,6 +16,10 @@ A generated factory declares the concrete type of every output when it adds the 
 
 An ordinary port reads the payload of an event. `Add(a=x.trigger_like(clock), b=y)` shares a node with `Add(a=x, b=y)`. An event port such as `EventLogger(x.trigger_like(clock))` samples `x` when `clock` fires. Relinking replaces the trigger. Only the original external can join a trigger group. Its `split()` keeps the trigger and gets independent tags. Tensor views such as `m.T.T` return plain data, even when they refer to external storage. See the [handle tests](../../../tests/test_type_hierarchy.py).
 
+`Tensor.from_1d([price.trigger_like(a)]).trigger_like(b)[0]` gives you the plain price. Indexing still reads the original scalar after a tensor consumer gathers it. Splitting or relinking a [tensor](../types/tensor.py) shares the gather and keeps each handle's tags separate. Transposing a symbolic matrix just swaps its axes. `m.T.T` and reshaping back to the original shape reuse the original data. See the [tensor tests](../../../tests/test_tensor_and_bag.py).
+
+If one row contains only externals and another contains events, mypy can infer `list[object]` for the nested lists. Both rows work at runtime. Tuple rows let mypy infer the scalar family: `Tensor.from_2d([(x,), (x.trigger_like(clock),)])`.
+
 For a commutative operator, convert literals first, then call `a, b = tapeout.order(lhs, rhs)` in the handwritten function before `Add(a=a, b=b)`. It compares payloads only, so `a + b` and `b + a` can share a node regardless of triggers. `commutative=True` controls reflected dispatch only.
 
 [Codegen tests](../../../tests/test_codegen.py) cover the [C++ dump](../../../cpp/tests/golden/basic_registry.json), hand-written registries and generated factories. [Magic method tests](../../../tests/test_magic_spec.py) show how to add operators.

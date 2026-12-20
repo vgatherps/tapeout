@@ -511,6 +511,19 @@ assert_type(sampled.split(), Tensor2D[F64, Event])
 assert_type(Pack(x).T.T, Tensor2D[F64, Value])
 assert_type(Pair(x).block.T.T, Tensor2D[F64, Value])
 assert_type(Pair(x).row, Tensor1D[F64, Value])
+assert_type(Tensor.from_1d([x]), Tensor1D[F64[Value], Value])
+assert_type(Tensor.from_1d([on_clock])[0], F64[Value])
+assert_type(Tensor.from_2d([[on_clock, split]]), Tensor2D[F64[Value], Value])
+mixed = Tensor.from_2d([[x, on_clock, total], [total, split, x]])
+assert_type(mixed, Tensor2D[F64[Value], Value])
+assert_type(Tensor.from_2d([(x, on_clock), (total, split)]), Tensor2D[F64[Value], Value])
+assert_type(Tensor.from_2d([[x], [x]]), Tensor2D[F64[Value], Value])
+assert_type(mixed.trigger_like(clock).T[0, 1], F64[Value])
+assert Add(a=mixed[0, 1], b=x).ref == Add(a=x, b=x).ref
+vec = Vec.external("price", n=5, graph=g)
+prices = Tensor.from_1d([vec, vec.trigger_like(x)])
+assert_type(prices.trigger_like(clock)[0], Vec[Value])
+assert prices[1].value_type == vec.value_type
 v = Vec.external_tensor("vec", (2, 3), n=5, graph=g)
 assert_type(v.T.T, Tensor2D[Vec, Value])
 assert_type(v.split(), Tensor2D[Vec, Event])
@@ -520,6 +533,8 @@ g.add_trigger_group("originals", [x, m, v])
     invalid = [
         ("EventLogger(total.split())", "arg-type"),
         ("EventLogger(bare)", "arg-type"),
+        ("EventLogger(mixed.trigger_like(clock)[0, 1])", "arg-type"),
+        ("x.trigger_like(prices[0])", "arg-type"),
         ("x.trigger_like(plain)", "arg-type"),
         ("m.trigger_like(bare)", "arg-type"),
         *((f'g.add_trigger_group("bad", [{member}])', "list-item") for member in (

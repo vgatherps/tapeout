@@ -10,9 +10,12 @@ class Tags:
 
     def __init__(self, initial: frozenset[str] | set[str] = frozenset()) -> None:
         self._tags: set[str] = set(initial)
+        self._owner: TagSet | None = None
 
     def add(self, tag: str) -> None:
         self._tags.add(tag)
+        if self._owner is not None:
+            self._owner._tags.add(tag)
 
     def has(self, tag: str) -> bool:
         return tag in self._tags
@@ -22,26 +25,27 @@ class Tags:
 
 
 class TagSet:
-    """Collection of all Tags references attached to a single graph node."""
+    """Append-only union of handle tags. The node need not retain the handles."""
 
     def __init__(self) -> None:
-        self._refs: list[Tags] = []
+        self._tags: set[str] = set()
 
     def new_tags(self, initial: frozenset[str] = frozenset()) -> Tags:
         tags = Tags(initial)
-        self._refs.append(tags)
+        self.attach(tags)
         return tags
 
     def attach(self, tags: Tags) -> None:
-        """Attach an existing Tags instance (e.g. when a LazyBag materializes)."""
-        if tags not in self._refs:
-            self._refs.append(tags)
+        self._tags.update(tags._tags)
+        tags._owner = self
+
+    def _bind_to(self, node: TagSet) -> None:
+        """Publish pending tags once and direct later writes to the same node."""
+        node._tags.update(self._tags)
+        self._tags = node._tags
 
     def all_tags(self) -> frozenset[str]:
-        out: set[str] = set()
-        for ref in self._refs:
-            out.update(ref.snapshot())
-        return frozenset(out)
+        return frozenset(self._tags)
 
 
 @dataclass
