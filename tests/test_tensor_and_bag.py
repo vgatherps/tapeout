@@ -9,7 +9,7 @@ import pytest
 
 from tapeout import Event, EventRef, ExternalRef, Graph, LazyBag, Tensor, Tensor1D, Tensor2D, Value
 from tapeout.ir import Tags
-from tapeout.ir.nodes import TensorGather, TensorTranspose
+from tapeout.ir.nodes import EventTensorSpec, TensorGather, TensorTranspose
 from tapeout.ir.refs import OutputRef, data_of
 from tests._sample_types import Price, Tick
 
@@ -118,6 +118,16 @@ def test_bag_uses_only_scalar_data() -> None:
     assert vec[0].ref == ExternalRef("x") and not vec[0].is_event
     assert linked.ref == EventRef(ExternalRef("a"), ExternalRef("x"))
     assert g.node_count == 2
+
+
+def test_dense_tensor_rejects_event_spec() -> None:
+    g = Graph()
+    m = g.add_external_tensor("m", Price, (2,))
+    ref = m.ref
+    assert isinstance(ref, EventRef)
+    event = EventTensorSpec(ref, m.shape)
+    with pytest.raises(TypeError, match="requires a TensorSpec"):
+        Tensor(Price, g, spec=event)  # type: ignore[call-overload]
 
 
 def test_explicit_bag_cannot_substitute_an_unrelated_spec() -> None:

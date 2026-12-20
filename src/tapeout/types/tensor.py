@@ -16,8 +16,9 @@ from tapeout.ir.nodes import (
     TensorSlice,
     TensorSpec,
     TensorTranspose,
+    _require_tensor_spec,
 )
-from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, OutputRef, data_of
+from tapeout.ir.refs import Endpoint, ExternalRef, OutputRef
 from tapeout.ir.tags import Tags
 from tapeout.registry.structural import ValueType
 from tapeout.types.edge import Edge, _resolve_value_type, ensure_same_graph
@@ -139,11 +140,10 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
             cls_obj: object = element_type
             if not (isinstance(cls_obj, type) and issubclass(cls_obj, Scalar)):
                 raise TypeError(f"Tensor requires a Scalar subclass, got {element_type!r}")
+            _require_tensor_spec(spec, "Tensor")
             if len(spec.shape) not in (1, 2):
                 raise ValueError(f"Tensor supports positive 1D/2D shapes, got {spec.shape}")
             shape = tuple(_check_positive_int_dim(d, context="Tensor") for d in spec.shape)
-            if isinstance(spec.ref, EventRef):
-                raise TypeError("TensorSpec requires a data endpoint, not an EventRef")
             value_type = _resolve_value_type(
                 graph, spec.ref, element_type.type_name(), element_value_type
             )
@@ -155,7 +155,7 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
             super().__init__(_binding, data.graph, data._tags, tags=tags)
         else:
             assert data._spec is not None
-            super().__init__(_binding, data.graph, data_of(data._spec.ref), tags=tags)
+            super().__init__(_binding, data.graph, data._spec.ref, tags=tags)
 
     @staticmethod
     def _declare_external[E: Scalar[Value], D: tuple[int, ...]](
@@ -209,7 +209,7 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
 
     @property
     def _to_data(self) -> Endpoint:
-        return data_of(self.materialize().ref)
+        return self.materialize().ref
 
     @property
     def view(self) -> ViewAccessor[Elem, Shape]:
