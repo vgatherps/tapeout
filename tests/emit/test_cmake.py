@@ -51,8 +51,10 @@ TAPEOUT_TYPE(Scale, "scale.hpp");
 """)
     (tmp_path / "scale.cpp").write_text("""\
 #include "scale.hpp"
+#include <stdexcept>
 Scale Scale::init(tapeout::Param<double, "factor"> p) { return {*p}; }
 void Scale::compute(tapeout::In<double, "x"> x, tapeout::Out<double, "y"> y) {
+    if (*x < 0) throw std::runtime_error("negative input");
     y.set(*x * factor);
 }
 """)
@@ -88,6 +90,7 @@ endif()
         instances={9: Instance("Scale", {"x": Ref(ExternalRef("x"))})},
         externals={"x": "F64"}, buffers={}, calls={compute: Method(9, "compute")}, events={},
         outputs={"y": Ref(OutputRef(9, "y"))}, propagation=main,
+        output_events={"y": ExternalRef("x")},
         entries={"all": Entry(main, ("x",)), "repeat": Entry(main, ("x",))},
     )
 
@@ -106,58 +109,88 @@ endif()
         generate(name, shared=False)
     (tmp_path / "catalog.cpp").write_text(emit_catalog(static))
     (tmp_path / "main.cpp").write_text("""\
-#include <host.hpp>
-#include <dlfcn.h>
+#include <tapeout/board.hpp>
+#include <cassert>
+#include <cmath>
+#include <exception>
+#include <string_view>
 
-static void check(const tapeout_descriptor& descriptor) {
-    Host host(descriptor, R"([{"node_id":9,"value":3}])");
-    auto x = host.input("x");
-    auto y = host.output("y");
-    *static_cast<double*>(x.data) = 4;
-    tapeout_mark(x);
-    host.run();
-    assert(value(y) == 12);
-    *static_cast<double*>(x.data) = 5;
-    tapeout_mark(x);
-    host.run("repeat");
-    assert(value(y) == 15);
+using tapeout::Board;
+
+static void rejects(auto operation, std::string_view reason) {
+    try {
+        operation();
+    } catch (const std::exception& error) {
+        assert(std::string_view(error.what()).find(reason) != std::string_view::npos);
+        return;
+    }
+    assert(false);
+}
+
+static void check(Board board) {
+    auto x = board.input<double>("x");
+    auto y = board.event<double>("y");
+    Board::Output<double> value = y;
+    auto run = board.group("all");
+    assert(!value.valid_ref() && std::isnan(*y) && !y.fired());
+    x.set(4);
+    run();
+    assert(y.fired() && value.valid_ref() && *value.valid_ref() == 12);
+    x.set(5);
+    board.group("repeat")();
+    assert(*y == 15);
+    x.set(-1);
+    rejects(run, "negative input");
+    assert(y.fired() && *y == 15);
+    board.cleanup();
+    assert(!y.fired() && *value == 15);
+    rejects([&] { board.output<double>("y"); }, "is an event");
+    rejects([&] { board.input<float>("x"); }, "F64");
+    rejects([&] { board.output<float>("y"); }, "F64");
+    rejects([&] { board.input_buffer<double>("x"); }, "scalar");
+    rejects([&] { board.output_buffer<double>("y"); }, "scalar");
+    rejects([&] { board.input<double>("y"); }, "y");
+    rejects([&] { board.output<double>("x"); }, "x");
+    rejects([&] { board.group("absent"); }, "absent");
 }
 
 int main(int argc, char** argv) {
-    assert(argc == 2 && tapeout_board_count == 2);
-    check(lookup("bid"));
-    check(lookup("ask"));
-    auto library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-    assert(library);
-    auto d = static_cast<const tapeout_descriptor*>(dlsym(library, "tapeout_board_v1"));
-    assert(d && named(d->name, "live, board"));
-    check(*d);
-    assert(dlclose(library) == 0);
+    assert(argc == 3 && tapeout_boards.size() == 2);
+    constexpr auto params = R"([{"node_id":9,"value":3}])";
+    rejects([] { Board::linked("absent"); }, "absent");
+    rejects([] { Board::linked("bid"); }, "missing parameter for node 9");
+    rejects([&] { Board::load(argv[2]); }, "tapeout_board_v2");
+    check(Board::linked("bid", params));
+    check(Board::linked("ask", params));
+    check(Board::load(argv[1], params));
 }
 """)
     (tmp_path / "boards.cmake").write_text("""\
+target_compile_definitions(tapeout_host PRIVATE BOOST_DLL_USE_STD_FS=1)
 tapeout_add_board(plugin DIRECTORY "live, board" NODES scale)
 target_compile_options(plugin PRIVATE -Werror)
 tapeout_add_board(bid DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/bid" NODES scale)
 tapeout_add_board(ask DIRECTORY ask NODES scale)
+add_library(provider SHARED scale.cpp)
+target_link_libraries(provider PRIVATE tapeout_headers)
 add_executable(host main.cpp catalog.cpp)
-target_include_directories(host PRIVATE "${TAPEOUT_SOURCE_DIR}/tests/emit")
 target_compile_options(host PRIVATE -UNDEBUG)
-target_link_libraries(host PRIVATE tapeout_headers bid ask ${CMAKE_DL_LIBS})
+target_link_libraries(host PRIVATE tapeout_host bid ask)
 file(GENERATE OUTPUT plugin.path CONTENT "$<TARGET_FILE:plugin>")
+file(GENERATE OUTPUT provider.path CONTENT "$<TARGET_FILE:provider>")
 """)
     subprocess.run([*configure, "-DBUILD_BOARDS=ON"], check=True)
 
     def build_and_run() -> None:
         subprocess.run([
-            "cmake", "--build", build, "--parallel", "4", "--target", "plugin", "host",
+            "cmake", "--build", build, "--parallel", "4", "--target", "plugin", "provider", "host",
         ], check=True)
         library = (build / "plugin.path").read_text()
-        subprocess.run([build / "host", library], check=True)
+        subprocess.run([build / "host", library, (build / "provider.path").read_text()], check=True)
         darwin = sys.platform == "darwin"
         flags = ["-gUj"] if darwin else ["-D", "--defined-only", "-j"]
         symbols = subprocess.check_output(["nm", *flags, library], text=True)
-        assert symbols.split() == ["_tapeout_board_v1" if darwin else "tapeout_board_v1"]
+        assert symbols.split() == ["_tapeout_board_v2" if darwin else "tapeout_board_v2"]
 
     build_and_run()
     # Regroup both entries into one file. Compiling the stale second file would define repeat twice.
