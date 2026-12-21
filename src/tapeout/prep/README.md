@@ -44,6 +44,10 @@ The single entry point `prepare_graph(graph, registry)` runs all four stages in 
   required-port wiring, storage checks for all writes including `cleanup`, presence-only
   `params` checking, and chained `FieldAccess` flattening). Works on both pre- and post-DCE
   `GraphSnapshot`s.
+  Before DCE, each input must match its producer's scalar or tensor kind and exact
+  shape. The [family resolver](../registry/family.py) checks port types, rank and
+  dimensions across all inputs, including every aggregate member. See the
+  [validation tests](../../../tests/prep/test_validator_and_dce.py).
 - **`dce.py`**: Visibility-root dead code elimination: drops nodes unreachable from
   `outputs`, `always_live` nodes, and `extra_roots` without modifying surviving nodes or
   altering node IDs, returning a `ValidatedGraph` with `snapshot.dead_params` populated.
