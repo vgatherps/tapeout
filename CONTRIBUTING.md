@@ -125,6 +125,7 @@ takes a remainder modulo `Window`. Python accepts zero as an unsigned argument, 
 If the default registration probes don't compile, give two distinct, finite examples.
 For an `FFT<N>` that requires powers of two, use `tapeout::Nttp<std::size_t, "n", 8, 16>`.
 For a struct use `tapeout::Nttp<Cfg, "cfg", Cfg{1, 10}, Cfg{1, 20}>`.
+The compiler rejects non-finite scalar examples. The registry dumper checks struct fields.
 Registration uses the examples to infer port types. They don't restrict graph arguments:
 `FFT<32>` still works.
 

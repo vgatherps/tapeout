@@ -1,11 +1,11 @@
 # Run a board from C++
 
-[Build a board](../src/tapeout/emit/README.md#compile-and-link) with its node libraries. Link your application to `tapeout_host`. It doesn't need the registry or Python.
+[Build a linked board](../src/tapeout/emit/README.md#compile-and-link) with its node libraries. Compile the generated `catalog.cpp` into your application and link `tapeout_host` and the board target. Building the host requires Boost 1.88+ headers. Running it needs neither the registry nor Python.
 
 ```cpp
 #include <tapeout/board.hpp>
 
-auto board = tapeout::Board::load(path, params_json);
+auto board = tapeout::Board::linked("prices", params);
 auto px = board.input<double>("px");
 auto alert = board.event<double>("alert");
 auto update = board.group("all");
@@ -15,9 +15,11 @@ update();
 if (alert.fired()) consume(*alert);
 ```
 
-`load` takes a shared library path. For an ordinary link, compile the generated catalog into the application, link the board targets and use `Board::linked("prices", params_json)` instead. Pass the [parameter array](../src/tapeout/prep/README.md#runtime-parameter-identity) as JSON text, or omit it for `[]`. Each call creates independent state. The board keeps the library loaded until it destroys that state.
+Pass the [parameter array](../src/tapeout/prep/README.md#runtime-parameter-identity) as JSON text, or omit it for `[]`. Each call creates independent state, so you can run the same board with different parameters. For a shared board, use `Board::load(path, params)` instead. It needs no catalog and keeps the library loaded until it destroys the instance.
 
 Bind once. Handles borrow the board and refer to live storage. Never run an instance concurrently.
+
+A group propagates its selected inputs, not every pending mark. For example, running `{x, a}` leaves a mark on `b` pending. Writes change input storage immediately, so groups don't provide snapshot isolation. Include all inputs whose updates you need for a consistent result, or run `all`.
 
 The host checks scalar versus buffer and compares C++ RTTI names, so `Vec<5>` cannot bind a `Vec<3>` port. Names do not verify layout or guarantee compatibility across builds. Use the same value definitions and a compatible compiler ABI on both sides. Regenerate and rebuild boards and catalogs for `tapeout_board_v2`.
 

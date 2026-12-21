@@ -1701,6 +1701,15 @@ TAPEOUT_TEMPLATE(arity_test::CfgVal, "cfg.hpp",
 
 namespace arity_test {{
 
+struct RuntimeCfg {{
+    static RuntimeCfg init(tapeout::Param<Cfg, "options"> options,
+                           tapeout::Out<double, "out"> out) {{
+        out.set(static_cast<double>(options->window));
+        return {{}};
+    }}
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, RuntimeCfg, init)>;
+}};
+
 template <Cfg C>
 struct UseCfg {{
     static void compute(tapeout::In<double, "x"> x, tapeout::Out<double, "out"> out) {{
@@ -1719,6 +1728,7 @@ struct ReadCfgVal {{
 
 }}  // namespace arity_test
 
+TAPEOUT_TYPE(arity_test::RuntimeCfg, "cfg.hpp");
 TAPEOUT_TEMPLATE(arity_test::UseCfg, "cfg.hpp",
                  tapeout::Nttp<arity_test::Cfg, "cfg">);
 TAPEOUT_TEMPLATE(arity_test::ReadCfgVal, "cfg.hpp",
@@ -1735,6 +1745,7 @@ TAPEOUT_TEMPLATE(arity_test::ReadCfgVal, "cfg.hpp",
 #include "cfg.hpp"
 #include <tapeout/registry.hpp>
 #include <iostream>
+static const tapeout::Register<arity_test::RuntimeCfg> r_runtime{};
 static const tapeout::RegisterFamily<arity_test::UseCfg> r_node{};
 static const tapeout::RegisterFamily<arity_test::ReadCfgVal> r_val{};
 int main() { return tapeout::dump_registry(std::cout, std::cerr); }
@@ -1757,6 +1768,19 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
     # Positive controls: matching header compiles cleanly with -Wall -Wextra -Wpedantic -Werror.
     _compile_init_expect_success(orig_dir, bundle_node)
     _compile_init_expect_success(orig_dir, bundle_val)
+
+    # Checking arity for a runtime parameter first must not skip template field checks.
+    with Graph() as shared:
+        seed = mod.RuntimeCfg(options=mod.Cfg(window=3))
+        shared.add_output("out", mod.UseCfg(x=seed, cfg=mod.Cfg(window=4)))
+    bundle_shared = compile_board(shared, registry, shared=False)
+    _compile_init_expect_success(orig_dir, bundle_shared)
+    changed = _cfg_header(extra_defaulted=False).replace(
+        "std::uint64_t window", "std::int64_t window"
+    )
+    (tmp_path / "cfg.hpp").write_text(changed, encoding="utf-8")
+    stderr = _compile_init_expect_failure(tmp_path, bundle_shared)
+    assert "NTTP struct field type does not match registry" in stderr
 
     # Stale header adding `bool normalize = true;` must fail compile-time arity verification.
     for label, bundle in (("node", bundle_node), ("val", bundle_val)):

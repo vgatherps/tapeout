@@ -1,12 +1,17 @@
 """Build emitted bundles from a separate CMake project with an existing node library."""
 
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
+from tapeout import Graph
+from tapeout.codegen import generate_bundle
+from tapeout.compile import compile_board, export_params_json
 from tapeout.emit import BoardSpec, Entry, Instance, Method, Ref, emit_board, emit_catalog
 from tapeout.ir.refs import ExternalRef, OutputRef
 from tapeout.registry import load_registry_schema
@@ -82,6 +87,26 @@ endif()
     subprocess.run(configure, check=True, env={"CXX": "clang++", **os.environ})
     subprocess.run(["cmake", "--build", build, "--target", "scale_generate"], check=True)
     registry = load_registry_schema(build / "scale.json")
+
+    def write_board(name: str, files: dict[str, str]) -> None:
+        directory = tmp_path / name
+        directory.mkdir(exist_ok=True)
+        for filename, text in files.items():
+            path = directory / filename
+            if not path.exists() or path.read_text() != text:
+                path.write_text(text)
+
+    scale = ModuleType("scale")
+    exec(generate_bundle(registry), vars(scale))
+    with Graph() as prices:
+        x = scale.F64.external("x")
+        y = scale.Scale(x=x, factor=3.0)
+        prices.add_output("y", y.trigger_like(x))
+        prices.add_trigger_group("repeat", [x])
+    write_board("prices", compile_board(prices, registry, name="prices", shared=False))
+    params = export_params_json(prices)
+    override = json.dumps([{"node_id": y.ref.node_id, "value": 7}])
+
     compute = NodeId(0)
     graph = ExecutionGraph()
     graph.add_node(compute)
@@ -94,20 +119,13 @@ endif()
         entries={"all": Entry(main, ("x",)), "repeat": Entry(main, ("x",))},
     )
 
-    def generate(name: str, *, shared: bool, chunks_per_tu: int = 16) -> None:
-        directory = tmp_path / name
-        directory.mkdir(exist_ok=True)
-        files = emit_board(registry, spec, name=name, shared=shared, chunks_per_tu=chunks_per_tu)
-        for filename, text in files.items():
-            path = directory / filename
-            if not path.exists() or path.read_text() != text:
-                path.write_text(text)
+    def generate_plugin(chunks_per_tu: int = 16) -> None:
+        name = "live, board"
+        write_board(name, emit_board(registry, spec, name=name, chunks_per_tu=chunks_per_tu))
 
-    generate("live, board", shared=True, chunks_per_tu=1)
-    static = ["bid", "ask"]
-    for name in static:
-        generate(name, shared=False)
-    (tmp_path / "catalog.cpp").write_text(emit_catalog(static))
+    generate_plugin(chunks_per_tu=1)
+    write_board("ask", emit_board(registry, spec, name="ask", shared=False))
+    (tmp_path / "catalog.cpp").write_text(emit_catalog(["prices", "ask"]))
     (tmp_path / "main.cpp").write_text("""\
 #include <tapeout/board.hpp>
 #include <cassert>
@@ -155,12 +173,22 @@ static void check(Board board) {
 }
 
 int main(int argc, char** argv) {
-    assert(argc == 3 && tapeout_boards.size() == 2);
-    constexpr auto params = R"([{"node_id":9,"value":3}])";
+    assert(argc == 5 && tapeout_boards.size() == 2);
     rejects([] { Board::linked("absent"); }, "absent");
-    rejects([] { Board::linked("bid"); }, "missing parameter for node 9");
+    rejects([] { Board::linked("ask"); }, "missing parameter for node 9");
     rejects([&] { Board::load(argv[2]); }, "tapeout_board_v2");
-    check(Board::linked("bid", params));
+
+    auto other = Board::linked("prices", argv[4]);
+    auto y = other.event<double>("y");
+    other.input<double>("x").set(2);
+    other.group("all")();
+    check(Board::linked("prices", argv[3]));
+    assert(y.fired() && *y == 14);
+    other.input<double>("x").set(4);
+    other.group("repeat")();
+    assert(y.fired() && *y == 28);
+
+    constexpr auto params = R"([{"node_id":9,"value":3}])";
     check(Board::linked("ask", params));
     check(Board::load(argv[1], params));
 }
@@ -169,13 +197,13 @@ int main(int argc, char** argv) {
 target_compile_definitions(tapeout_host PRIVATE BOOST_DLL_USE_STD_FS=1)
 tapeout_add_board(plugin DIRECTORY "live, board" NODES scale)
 target_compile_options(plugin PRIVATE -Werror)
-tapeout_add_board(bid DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/bid" NODES scale)
+tapeout_add_board(prices DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/prices" NODES scale)
 tapeout_add_board(ask DIRECTORY ask NODES scale)
 add_library(provider SHARED scale.cpp)
 target_link_libraries(provider PRIVATE tapeout_headers)
 add_executable(host main.cpp catalog.cpp)
 target_compile_options(host PRIVATE -UNDEBUG)
-target_link_libraries(host PRIVATE tapeout_host bid ask)
+target_link_libraries(host PRIVATE tapeout_host prices ask)
 file(GENERATE OUTPUT plugin.path CONTENT "$<TARGET_FILE:plugin>")
 file(GENERATE OUTPUT provider.path CONTENT "$<TARGET_FILE:provider>")
 """)
@@ -186,7 +214,8 @@ file(GENERATE OUTPUT provider.path CONTENT "$<TARGET_FILE:provider>")
             "cmake", "--build", build, "--parallel", "4", "--target", "plugin", "provider", "host",
         ], check=True)
         library = (build / "plugin.path").read_text()
-        subprocess.run([build / "host", library, (build / "provider.path").read_text()], check=True)
+        provider = (build / "provider.path").read_text()
+        subprocess.run([build / "host", library, provider, params, override], check=True)
         darwin = sys.platform == "darwin"
         flags = ["-gUj"] if darwin else ["-D", "--defined-only", "-j"]
         symbols = subprocess.check_output(["nm", *flags, library], text=True)
@@ -194,5 +223,5 @@ file(GENERATE OUTPUT provider.path CONTENT "$<TARGET_FILE:provider>")
 
     build_and_run()
     # Regroup both entries into one file. Compiling the stale second file would define repeat twice.
-    generate("live, board", shared=True)
+    generate_plugin()
     build_and_run()

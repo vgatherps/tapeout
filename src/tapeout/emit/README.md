@@ -1,30 +1,43 @@
 # Generate a board
 
-[`emit_board(registry, spec, name="prices")`](board.py) returns a mapping of filenames to C++20 sources, linker export files and a `board.cmake` manifest. Write each board to its own directory. Load the registry with `tapeout.registry.load_registry_schema`. [Binding a board](BINDINGS.md) covers construction order, propagation and runtime groups.
-
-Register `tapeout::RuntimeConstantF32` or `tapeout::RuntimeConstantF64` from `<tapeout/constant.hpp>` for a `value` parameter and an `output` initialized at creation. Register `tapeout::ConstantF32<0.0f>`, `tapeout::ConstantF64<0.0>`, or any templated node declared with `TAPEOUT_TEMPLATE` / `tapeout::Nttp<T, Name>` and `tapeout::ConstOut<T, Name>` to fix values at code generation with no runtime parameter or mutable board storage.
-
 ## Compile and link
 
-Write the bundle before configuring the board target. If the same project [builds the registry](../../../CONTRIBUTING.md#building-a-node-library-in-another-project), configure first with the board targets disabled, build `my_nodes_generate`, emit the board, then reconfigure with the boards enabled. See the [downstream project test](../../../tests/emit/test_cmake.py).
+To link a board into a C++ application, start with the [node library](../../../CONTRIBUTING.md#building-a-node-library-in-another-project) that produced your Python bindings. Keep registration and out-of-line methods in separate `.cpp` files. `tapeout_add_node_library` builds a position-independent static archive. Only the registry dumper links the whole archive. The board links it normally, so it can use the methods without pulling in registration code.
 
-For an existing node target `my_nodes` that publishes its header directories:
+Load the library's JSON with `tapeout.registry.load_registry_schema`. Given that `registry` and your Python `graph`, write the board and catalog before configuring the application:
+
+```python
+from pathlib import Path
+
+from tapeout.compile import compile_board, export_params_json
+from tapeout.emit import emit_catalog
+
+directory = Path("generated/prices")
+directory.mkdir(parents=True, exist_ok=True)
+files = compile_board(graph, registry, name="prices", shared=False)
+for filename, text in files.items():
+    (directory / filename).write_text(text)
+Path("catalog.cpp").write_text(emit_catalog(["prices"]))
+params = export_params_json(graph)
+```
+
+After `add_subdirectory(tapeout)` and the definition of `my_nodes`, link the application as follows. Building `tapeout_host` requires Boost 1.88+ headers.
 
 ```cmake
-add_subdirectory(tapeout)
 tapeout_add_board(prices DIRECTORY generated/prices NODES my_nodes)
-```
-
-`DIRECTORY` is absolute or relative to the caller's source directory. Omit `NODES` if the board needs no node libraries. Use position-independent code for static node libraries linked into a shared board. CMake reads the library type and source list from `board.cmake`. After regenerating a board, rebuild as usual. Old chunk files in the directory are ignored.
-
-For static boards, pass `shared=False` to `emit_board` and give each board a distinct name. For example, write `emit_catalog(["bid", "ask"])` to `catalog.cpp` and compile it once in the host:
-
-```cmake
-tapeout_add_board(bid DIRECTORY generated/bid NODES my_nodes)
-tapeout_add_board(ask DIRECTORY generated/ask NODES my_nodes)
 add_executable(host main.cpp catalog.cpp)
-target_link_libraries(host PRIVATE tapeout_headers bid ask)
+target_link_libraries(host PRIVATE tapeout_host prices)
 ```
+
+Pass the JSON text `params` to [`tapeout::Board::linked("prices", params)`](../../../cpp/README.md). For several boards, give each a distinct name and directory, list all names in one catalog and link all board targets. To load a shared library instead, omit `shared=False` (the default is shared) and use `Board::load(path, params)` without a catalog.
+
+If the same project builds the registry, configure first with the board targets disabled, build `my_nodes_generate`, emit the board, then reconfigure with the boards enabled. For incremental builds, write only files whose contents changed, as in the [downstream project test](../../../tests/emit/test_cmake.py).
+
+`DIRECTORY` is absolute or relative to the caller's source directory. Omit `NODES` if the board needs no node libraries. CMake reads the library type and source list from `board.cmake`. After regenerating a board, rebuild as usual. Old chunk files in the directory are ignored.
+
+If you already have a `BoardSpec`, [`emit_board(registry, spec, name="prices")`](board.py) returns the same kind of bundle: C++20 sources, linker export files and a `board.cmake` manifest. [Binding a board](BINDINGS.md) covers construction order, propagation and runtime groups.
+
+Register `tapeout::RuntimeConstantF32` or `tapeout::RuntimeConstantF64` from `<tapeout/constant.hpp>` for a `value` parameter and an `output` initialized at creation. Register `tapeout::ConstantF32<0.0f>`, `tapeout::ConstantF64<0.0>`, or any templated node declared with `TAPEOUT_TEMPLATE` / `tapeout::Nttp<T, Name>` and `tapeout::ConstOut<T, Name>` to fix values at code generation with no runtime parameter or mutable board storage.
 
 ### Manual builds
 
