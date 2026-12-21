@@ -472,7 +472,7 @@ def generate_nodes_code(
             for name in roots
             for spec in _transitive_type_contracts(name, specs)
         }
-        expected = {spec.python_name: _semantic_wire(spec) for spec in declarations.values()}
+        expected = {name: _semantic_wire(spec) for name, spec in declarations.items()}
         body_blocks.append("\n".join([
             "_to_TYPE_CONTRACTS = {",
             *(f"    {name!r}: {type_py_names[name]}._to_contracts," for name in roots),

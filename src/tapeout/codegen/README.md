@@ -8,7 +8,7 @@
 
 A graph records only the declarations it uses, including nested field types. If `MakePair()` conflicts with a `Pair` already in the graph, the call records nothing. Preparation checks the same declarations on live and saved graphs. If a mismatch points to `nttp_params[0].name`, for example, regenerate the bindings against the compiler’s registry and rebuild the graph. See the [contract tests](../../../tests/test_structural_contracts.py).
 
-`generate_nodes_code(..., types_module="shared")` can import value classes from a generated package or its `types` module. On import, the factories check the declarations they use, including nested fields. Regenerate both modules if those declarations change.
+`generate_nodes_code(..., types_module="shared")` can import value classes from a generated package or its `types` module. On import, the factories check that each name exports the expected family, then compare its declaration and nested fields. Regenerate both modules if those declarations change.
 
 Keep methods in declaration order: their positions select the registered C++ function pointers. Only static `init` can take a parameter. An event method can omit `event_port` because its sole `event_payload` input identifies the trigger. Methods may share ordinary ports, but only one method may write an `ephemeral` output.
 

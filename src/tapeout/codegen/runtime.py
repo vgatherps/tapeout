@@ -287,12 +287,18 @@ def bind_split_types(
 ) -> dict[str, TypeSpec]:
     """A separately generated factory must agree with the types it imports."""
     types: dict[str, TypeSpec] = {}
-    for batch in contracts.values():
+    for name, batch in contracts.items():
+        root = batch[0]
+        if root.name != name:
+            raise ValueError(
+                f"conflicting generated bindings for value family {name!r}: "
+                f"{name}.name: expected {name!r}, found {root.name!r}; "
+                "check the types module exports"
+            )
         for spec in batch:
             if types.get(spec.name) is spec:
                 continue
-            origin = expected[spec.python_name]
-            if diff := _first_difference(origin, _semantic_wire(spec), spec.name):
+            if diff := _first_difference(expected[spec.name], _semantic_wire(spec), spec.name):
                 raise ValueError(
                     f"conflicting generated bindings for value family {spec.name!r}: {diff}; "
                     "regenerate nodes and types from one registry"

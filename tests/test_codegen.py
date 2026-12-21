@@ -636,6 +636,14 @@ def test_split_factories_check_nested_declarations_from_package_root(
         for source in (graph, load_graph_json(graph.to_json())):
             prepare_graph(source, registry, require_contracts=True)
 
+        # BBO and its nested F64 have both been checked before the F64 export.
+        for alias in ("BBO", "Point2D"):
+            with monkeypatch.context() as patch:
+                shared = sys.modules[package]
+                patch.setattr(shared, "F64", getattr(shared, alias))
+                with pytest.raises(ValueError, match=f"expected 'F64', found '{alias}'"):
+                    factories("_aliased_prices")
+
         # A factory with only a struct port doesn't otherwise depend on F64.
         raw["nodes"][0]["methods"][0]["ports"] = [
             {"name": "book", "access": "write", "type": "BBO", "kind": "scalar"}
