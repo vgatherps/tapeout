@@ -351,41 +351,7 @@ def test_lower_schedule_gather_copies_and_init_copy_boundaries() -> None:
 
 
 def test_literal_is_copied_into_gather_before_its_consumer_is_constructed() -> None:
-    base_reg = load_registry(REGISTRY_PATH).spec
-    const_node = load_registry(
-        {
-            "schema_version": 2,
-            "types": [{"name": "F64", "cpp_type": "double", "kind": "builtin"}],
-            "nodes": [
-                {
-                    "name": "ConstantF64",
-                    "cpp_type": "tapeout::ConstantF64",
-                    "cpp_header": "tapeout/constant.hpp",
-                    "has_state": False,
-                    "nttp_params": [
-                        {"name": "value", "cpp_type": "double", "type": "f64"},
-                    ],
-                    "methods": [
-                        {
-                            "kind": "init",
-                            "name": "init",
-                            "is_static": True,
-                            "ports": [
-                                {
-                                    "name": "output",
-                                    "access": "write",
-                                    "kind": "scalar",
-                                    "type": "F64",
-                                    "immutable": True,
-                                },
-                            ],
-                        }
-                    ],
-                }
-            ],
-        }
-    ).spec.nodes[0]
-    reg = index_registry(base_reg.model_copy(update={"nodes": (*base_reg.nodes, const_node)}))
+    reg = _registry_with_constant_f64()
     source = OutputRef(7, "output")
     element = OutputRef(1, "element")
     snapshot = GraphSnapshot(
