@@ -63,12 +63,33 @@ class _TensorData(Generic[E]):
         return self._element_value_type
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True, eq=False)
 class _Sources:
-    """Validated endpoints. A transpose changes their layout, not the tuple."""
+    """One flat order, shared by every reshape. Only a gather needs it as a tuple."""
 
     endpoints: tuple[Endpoint, ...]
-    transposed: bool = False
+    stride: int = 1
+
+    def transpose(self, rows: int, cols: int) -> _Sources:
+        if rows == 1 or cols == 1:
+            return self
+        # In column-major order (r, c) moves from r + rows*c to c + cols*r.
+        # Multiplying the new index by rows recovers the old one modulo N-1.
+        # The last element stays last, distinct from index zero.
+        return _Sources(self.endpoints, self.stride * rows % (rows * cols - 1))
+
+    def select(self, indices: Iterable[int]) -> tuple[Endpoint, ...]:
+        endpoints, stride = self.endpoints, self.stride
+        if stride == 1:
+            return tuple(endpoints[i] for i in indices)
+        last = len(endpoints) - 1
+        return tuple(endpoints[i * stride % last if i != last else last] for i in indices)
+
+    def column_major(self) -> tuple[Endpoint, ...]:
+        if self.stride != 1:
+            self.endpoints = self.select(range(len(self.endpoints)))
+            self.stride = 1
+        return self.endpoints
 
 
 def _positions(dim: DimSpec) -> range:
@@ -141,9 +162,11 @@ class LazyBag(_TensorData[E]):
         return LazyBag(factory, shape, elements, first.graph, first.value_type)
 
     def _at(self, row: int, col: int = 0) -> Endpoint:
-        if self._sources.transposed:
-            return self._sources.endpoints[row * self.shape[1] + col]
-        return self._sources.endpoints[col * self.shape[0] + row]
+        index = col * self.shape[0] + row
+        sources = self._sources
+        if sources.stride != 1 and index != len(sources.endpoints) - 1:
+            index = index * sources.stride % (len(sources.endpoints) - 1)
+        return sources.endpoints[index]
 
     def at(self, *indices: int) -> E:
         if len(indices) != len(self.shape):
@@ -157,21 +180,13 @@ class LazyBag(_TensorData[E]):
         ref = self._at(*(d.index for d in dims if isinstance(d, DimIndex)))
         return self.element_type._make_value(ref, self.graph, value_type=self.element_value_type)
 
-    def _select(self, rows: range, cols: range) -> tuple[Endpoint, ...]:
-        return tuple(self._at(row, col) for col in cols for row in rows)
-
-    def _column_major(self) -> _Sources:
-        # Gather and all reshapes of this orientation share one ordered tuple.
-        if self._sources.transposed:
-            self._sources = _Sources(self._select(range(self.shape[0]), range(self.shape[1])))
-        return self._sources
-
     def slice_by_dims(self, dims: tuple[DimSpec, ...]) -> E | LazyBag[E]:
         shape = compute_output_shape(dims)
         if not shape:
             return self._value_at(dims)
         cols = _positions(dims[1]) if len(dims) == 2 else range(1)
-        selected = self._select(_positions(dims[0]), cols)
+        rows, height = _positions(dims[0]), self.shape[0]
+        selected = self._sources.select(col * height + row for col in cols for row in rows)
         return LazyBag(
             self.element_type, shape, _Sources(selected), self.graph, self.element_value_type
         )
@@ -179,7 +194,7 @@ class LazyBag(_TensorData[E]):
     def transpose(self) -> LazyBag[E]:
         if len(self.shape) != 2:
             raise ValueError(f"transpose requires a 2D LazyBag, got shape {self.shape}")
-        sources = _Sources(self._sources.endpoints, not self._sources.transposed)
+        sources = self._sources.transpose(self.shape[0], self.shape[1])
         return LazyBag(
             self.element_type, self.shape[::-1], sources, self.graph, self.element_value_type
         )
@@ -189,13 +204,13 @@ class LazyBag(_TensorData[E]):
         if prod(new_shape) != len(self._sources.endpoints):
             raise ValueError(f"cannot reshape LazyBag of shape {self.shape} to {new_shape}")
         return LazyBag(
-            self.element_type, new_shape, self._column_major(), self.graph, self.element_value_type
+            self.element_type, new_shape, self._sources, self.graph, self.element_value_type
         )
 
     def materialize(self) -> TensorSpec:
         if self._spec is None:
             node = TensorGather(
-                sources=self._column_major().endpoints,
+                sources=self._sources.column_major(),
                 shape=self.shape,
                 element_type=self.element_value_type,
             )

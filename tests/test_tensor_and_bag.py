@@ -254,6 +254,42 @@ def test_inverse_recovers_realized_rectangular_bag(materialize_first: bool) -> N
     assert g.node_count == 3
 
 
+@pytest.mark.parametrize("shape", [(1, 1), (1, 6), (2, 3), (3, 4)])
+def test_alternating_lazy_views_keep_column_major_order(shape: tuple[int, int]) -> None:
+    g = Graph()
+    indices = np.arange(np.prod(shape)).reshape(shape)
+    rows = [[g.add_external(f"x{i}", Price) for i in row] for row in indices]
+    view = Tensor.from_2d(rows)
+    for _ in range(3):
+        view = view.T.reshape(shape)
+        indices = indices.T.reshape(shape, order="F")
+        assert [[view[r, c].ref for c in range(shape[1])] for r in range(shape[0])] == [
+            [ExternalRef(f"x{i}") for i in row] for row in indices
+        ]
+    assert g.node_count == 0
+    flat = view.reshape(indices.size)
+    expected = tuple(ExternalRef(f"x{i}") for i in indices.ravel(order="F"))
+    assert _gather(flat).sources == expected
+    assert _gather(view).sources == expected
+    assert _gather(view.T).sources == tuple(ExternalRef(f"x{i}") for i in indices.flat)
+
+
+def test_recreated_views_keep_their_exports_and_pending_tags() -> None:
+    g = Graph()
+    a, b, c, d, e, f = (g.add_external(x, Price) for x in "abcdef")
+    m = Tensor.from_2d([[a, b, c], [d, e, f]])
+    m.T.reshape(6).tag("pending")
+    g.add_output("transposed", m.T.tag("first"))
+    assert g.output_name_for(m.T) == "transposed"
+    assert g.output_name_for(m.T.T) is None and g.node_count == 1
+    m.T.tag("late")
+    assert _gather(m.T.reshape(6)).sources == tuple(ExternalRef(x) for x in "abcdef")
+    assert _gather(m.T.T).sources == tuple(ExternalRef(x) for x in "adbecf")
+    assert g.node_state(0).tag_set.all_tags() == {"first", "late"}
+    assert g.node_state(1).tag_set.all_tags() == {"pending"}
+    assert not g.node_state(2).tag_set.all_tags()
+
+
 def test_transposed_order_across_consumers() -> None:
     g = Graph()
     a, b, c, d, e, f = (g.add_external(x, Price) for x in "abcdef")
