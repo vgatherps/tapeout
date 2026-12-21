@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from math import prod
-from typing import TYPE_CHECKING, Generic, Protocol
+from typing import Generic, Protocol
 
 from typing_extensions import TypeVar
 
+from tapeout.ir.graph import Graph, resolve_graph
 from tapeout.ir.nodes import DimIndex, DimSpec, TensorGather, TensorSpec, _validate_positive_shape
 from tapeout.ir.refs import Endpoint, OutputRef
 from tapeout.ir.tags import TagSet
@@ -16,9 +17,6 @@ from tapeout.registry.structural import ValueType
 from tapeout.types.links import Value
 from tapeout.types.scalar import Scalar, ScalarFactory
 from tapeout.types.slice_utils import compute_output_shape, normalize_indices
-
-if TYPE_CHECKING:
-    from tapeout.ir.graph import Graph
 
 E = TypeVar("E", covariant=True, bound=Scalar[Value])
 
@@ -85,12 +83,6 @@ class _Sources:
         last = len(endpoints) - 1
         return tuple(endpoints[i * stride % last if i != last else last] for i in indices)
 
-    def column_major(self) -> tuple[Endpoint, ...]:
-        if self.stride != 1:
-            self.endpoints = self.select(range(len(self.endpoints)))
-            self.stride = 1
-        return self.endpoints
-
 
 def _positions(dim: DimSpec) -> range:
     if isinstance(dim, DimIndex):
@@ -115,6 +107,7 @@ class LazyBag(_TensorData[E]):
             assert element_value_type is not None
             sources = elements
         else:
+            resolve_graph(graph)
             _validate_positive_shape(shape, context="LazyBag")
             value_type = element_value_type
 
@@ -159,7 +152,7 @@ class LazyBag(_TensorData[E]):
         factory = element_type if element_type is not None else type(first)
         if not isinstance(first, Scalar):
             raise TypeError(f"expected Scalar edges, got {type(first).__name__}")
-        return LazyBag(factory, shape, elements, first.graph, first.value_type)
+        return LazyBag(factory, shape, elements, first.graph)
 
     def _at(self, row: int, col: int = 0) -> Endpoint:
         index = col * self.shape[0] + row
@@ -209,12 +202,16 @@ class LazyBag(_TensorData[E]):
 
     def materialize(self) -> TensorSpec:
         if self._spec is None:
-            node = TensorGather(
-                sources=self._sources.column_major(),
-                shape=self.shape,
-                element_type=self.element_value_type,
-            )
+            order = self._sources
+            endpoints = order.endpoints
+            if order.stride != 1:
+                endpoints = order.select(range(len(endpoints)))
+            node = TensorGather(endpoints, self.shape, self.element_value_type)
             node_id = self.graph.add_node(node)
+            # Share a new gather's tuple across reshapes. Don't retain a discarded duplicate.
+            if order.stride != 1 and self.graph.nodes[node_id] is node:
+                order.endpoints = endpoints
+                order.stride = 1
             self._spec = TensorSpec(ref=OutputRef(node_id=node_id, port="value"), shape=self.shape)
             self._tags._bind_to(self.graph.node_state(node_id).tag_set)
         return self._spec
