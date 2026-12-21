@@ -1356,6 +1356,12 @@ def test_concrete_parameterized_type_preserved_through_tensor_operations(tmp_pat
     assert live_prep.validated.external_types["ext_t1"] == vec3
     assert live_prep.validated.external_types["ext_t2"] == vec3
 
+    with Graph():
+        with pytest.raises(ValueError, match="ambient"):
+            Tensor.from_1d([v3_a, v5])
+        with pytest.raises(ValueError, match="ambient"):
+            Tensor.from_2d([[v3_a, v5]])
+
 
 @pytest.mark.parametrize("direct_first", [False, True])
 def test_dense_inverse_keeps_specialization(tmp_path: Path, direct_first: bool) -> None:

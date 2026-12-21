@@ -303,6 +303,22 @@ def test_alternating_lazy_views_keep_column_major_order(shape: tuple[int, int]) 
     assert _gather(view.T).sources == tuple(ExternalRef(f"x{i}") for i in indices.flat)
 
 
+def test_duplicate_gather_preserves_symbolic_order_and_tags() -> None:
+    g = Graph()
+    a, b, c, d, e, f = (g.add_external(name, Price) for name in "abcdef")
+    original = Tensor.from_2d([[a, b, c], [d, e, f]])
+    g.add_output("flat", Tensor.from_1d([a, b, c, d, e, f]))
+    transposed = original.T
+    flat = transposed.reshape(6).tag("early")
+    flat.materialize()
+    flat.tag("late")
+    assert g.output_name_for(flat) == "flat" and g.node_count == 1
+    assert g.node_state(0).tag_set.all_tags() == {"early", "late"}
+    assert flat[1].ref == transposed[1, 0].ref == ExternalRef("b")
+    assert _gather(transposed).sources == tuple(ExternalRef(x) for x in "abcdef")
+    assert _gather(original).sources == tuple(ExternalRef(x) for x in "adbecf")
+
+
 def test_recreated_views_keep_their_exports_and_pending_tags() -> None:
     g = Graph()
     a, b, c, d, e, f = (g.add_external(x, Price) for x in "abcdef")
