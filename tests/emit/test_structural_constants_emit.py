@@ -29,7 +29,12 @@ from tapeout.registry import (
     load_registry_schema,
 )
 from tapeout.sort.types import ExecutionPlan
-from tests.emit import compile_cpp, dump_registry
+from tests.emit import (
+    _compile_init_expect_failure,
+    _compile_init_expect_success,
+    compile_cpp,
+    dump_registry,
+)
 from tests.emit.server import build_server
 
 _CUSTOM_HEADER = """\
@@ -895,37 +900,6 @@ def test_rolling_vector_from_external_tensor_over_stdio(
     assert run(commands) == expected
 
 
-def _compile_init_expect_failure(tmp_path: Path, bundle: dict[str, str]) -> str:
-    """Compile generated init.cpp directly and return stderr after asserting compile failure."""
-    from tests.emit import _CPP, _compiler
-
-    board_dir = tmp_path / "board"
-    board_dir.mkdir(exist_ok=True)
-    for filename, text in bundle.items():
-        (board_dir / filename).write_text(text, encoding="utf-8")
-    proc = subprocess.run(
-        [
-            *_compiler(),
-            "-Wall",
-            "-Wextra",
-            "-Wpedantic",
-            "-Werror",
-            "-iquote",
-            str(board_dir),
-            f"-I{tmp_path}",
-            f"-I{_CPP / 'include'}",
-            "-c",
-            str(board_dir / "init.cpp"),
-            "-o",
-            str(board_dir / "init.o"),
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode != 0, "expected init.cpp compilation to fail loudly"
-    return proc.stderr
-
-
 def test_rolling_vector_accepts_non_probe_window_and_changed_probes(
     tmp_path: Path, structural_fixture: tuple[Path, Any, Any]
 ) -> None:
@@ -1226,36 +1200,6 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
     bundle3 = compile_board(g3, reg_u64, name="stale_sign", shared=False)
     stderr3 = _compile_init_expect_failure(case3_dir, bundle3)
     assert "scalar NTTP type does not match registry" in stderr3
-
-
-def _compile_init_expect_success(tmp_path: Path, bundle: dict[str, str]) -> None:
-    """Compile generated init.cpp directly and assert zero errors."""
-    from tests.emit import _CPP, _compiler
-
-    board_dir = tmp_path / "board_ok"
-    board_dir.mkdir(exist_ok=True)
-    for filename, text in bundle.items():
-        (board_dir / filename).write_text(text, encoding="utf-8")
-    proc = subprocess.run(
-        [
-            *_compiler(),
-            "-Wall",
-            "-Wextra",
-            "-Wpedantic",
-            "-Werror",
-            "-iquote",
-            str(board_dir),
-            f"-I{tmp_path}",
-            f"-I{_CPP / 'include'}",
-            "-c",
-            str(board_dir / "init.cpp"),
-            "-o",
-            str(board_dir / "init.o"),
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0, f"expected init.cpp to compile cleanly:\n{proc.stderr}"
 
 
 def test_swapped_same_typed_nttp_params_fail_compilation_with_positive_control(
@@ -1662,6 +1606,47 @@ def test_stale_bindings_against_matching_reordered_registry_and_headers_caught_i
         assert "nttp_params[0].name: expected 'rows', found 'cols'" in msg
 
 
+def test_stale_header_added_defaulted_runtime_param_field(tmp_path: Path) -> None:
+    header = """\
+#pragma once
+#include <string>
+#include <tapeout/node.hpp>
+
+struct Config {
+    double scale;
+    std::string label;
+};
+TAPEOUT_TYPE(Config, "config.hpp");
+
+struct Configured {
+    static Configured init(tapeout::Param<Config, "cfg"> cfg, tapeout::Out<double, "out"> out) {
+        out.set(cfg->scale);
+        return {};
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, Configured, init)>;
+};
+TAPEOUT_TYPE(Configured, "config.hpp");
+"""
+    path = tmp_path / "config.hpp"
+    path.write_text(header, encoding="utf-8")
+    registry = load_registry_schema(dump_registry(tmp_path, """\
+#include "config.hpp"
+#include <tapeout/registry.hpp>
+#include <iostream>
+static const tapeout::Register<Configured> r{};
+int main() { return tapeout::dump_registry(std::cout, std::cerr); }
+"""))
+    mod = _import_generated(tmp_path, "runtime_arity_bindings", generate_bundle(registry))
+    with Graph() as g:
+        g.add_output("out", mod.Configured(cfg=mod.Config(scale=2.0, label="price")))
+    bundle = compile_board(g, registry, shared=False)
+    _compile_init_expect_success(tmp_path, bundle)
+
+    path.write_text(header.replace("std::string label;", "std::string label; bool flip = false;"))
+    stderr = _compile_init_expect_failure(tmp_path, bundle)
+    assert "parameter struct has extra/defaulted fields not present in registry" in stderr
+
+
 def test_stale_header_added_defaulted_nttp_struct_field_fails_compilation_with_positive_control(
     tmp_path: Path,
 ) -> None:
@@ -1779,7 +1764,7 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
         stale_dir.mkdir()
         (stale_dir / "cfg.hpp").write_text(_cfg_header(extra_defaulted=True), encoding="utf-8")
         stderr = _compile_init_expect_failure(stale_dir, bundle)
-        assert "NTTP struct has extra/defaulted fields not present in registry" in stderr
+        assert "parameter struct has extra/defaulted fields not present in registry" in stderr
 
 
 def test_borrowed_static_tapeout_methods_alias_fails_compilation_with_positive_control(

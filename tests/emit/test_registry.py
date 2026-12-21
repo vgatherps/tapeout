@@ -5,11 +5,11 @@ from typing import Any
 
 import pytest
 
-from tapeout.emit import BoardSpec, Entry, Instance, Ref, emit_board
+from tapeout.emit import BoardSpec, Buffer, BufferRef, Copy, Entry, Instance, Ref, emit_board
 from tapeout.ir.refs import ExternalRef
 from tapeout.registry import load_registry_schema
-from tapeout.sort.types import ExecutionPlan
-from tests.emit import compile_cpp
+from tapeout.sort.types import ExecutionPlan, NodeId, NodeItem, PlainNode
+from tests.emit import _compile_init_expect_failure, _compile_init_expect_success, compile_cpp
 
 _EMPTY = ExecutionPlan((), {}, {}, frozenset())
 _READ = BoardSpec(
@@ -120,6 +120,67 @@ def test_exported_field_needs_an_identifier_and_value_provider(
         del registry["types"][0]["cpp_header"]
     with pytest.raises(ValueError, match=error):
         emit_board(load_registry_schema(registry), spec)
+
+
+@pytest.mark.parametrize("copy", [False, True], ids=["export", "copy"])
+def test_projected_field_requires_exact_cpp_type(
+    tmp_path: Path, registry: dict[str, Any], copy: bool
+) -> None:
+    registry["types"].extend([
+        {
+            "name": "Level", "cpp_type": "Level", "kind": "struct",
+            "fields": [{"name": "price", "type": "Price"}, {"name": "size", "type": "Price"}],
+        },
+        {
+            "name": "Book", "cpp_type": "Book", "kind": "struct", "cpp_header": "book.hpp",
+            "fields": [{"name": "bid", "type": "Level"}],
+        },
+    ])
+    price = Ref(ExternalRef("books"), 1, ("bid", "price"))
+    prices = BufferRef(0)
+    call = NodeId(0)
+    plan = (
+        ExecutionPlan((NodeItem(call),), {call: PlainNode()}, {}, frozenset()) if copy else _EMPTY
+    )
+    spec = BoardSpec(
+        instances={}, externals={"books": Buffer("Book", 2)}, events={},
+        buffers={prices: Buffer("Price", 1)} if copy else {},
+        calls={call: Copy(price, Ref(prices, 0))} if copy else {},
+        outputs={"price": Ref(prices, 0) if copy else price},
+        entries={"all": Entry(plan, ("books",))}, propagation=plan,
+    )
+    bundle = emit_board(load_registry_schema(registry), spec, shared=False)
+    header = """\
+#pragma once
+#include <tapeout/value.hpp>
+struct Level { double price; double size; };
+struct Book { Level bid; };
+template<> struct tapeout::ValueSpec<Book> {
+    static Book invalid() noexcept { return {}; }
+    static void invalidate(Book& b) noexcept { b = {}; }
+    static bool is_valid(const Book& b) noexcept { return b.bid.price > 0; }
+};
+"""
+    path = tmp_path / "book.hpp"
+    path.write_text(header)
+    compile_cpp(tmp_path, """\
+#include <book.hpp>
+#include <host.hpp>
+int main() {
+    Host host(lookup("board"));
+    auto books = host.input("books");
+    static_cast<Book*>(books.data)[1].bid.price = 17.25;
+    books.mark();
+    host.run();
+    assert(value(host.output("price")) == 17.25);
+}
+""", board=bundle)
+
+    path.write_text(header.replace("double size", "float size"))
+    _compile_init_expect_success(tmp_path, bundle)
+    path.write_text(header.replace("double price", "float price"))
+    stderr = _compile_init_expect_failure(tmp_path, bundle)
+    assert "projected field Book.bid.price type does not match registry" in stderr
 
 
 def test_external_values_use_public_spellings_and_only_their_providers(tmp_path: Path) -> None:

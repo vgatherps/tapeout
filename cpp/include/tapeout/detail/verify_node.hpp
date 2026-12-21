@@ -189,12 +189,12 @@ consteval bool brace_constructible_with(std::index_sequence<I...>) {
 }
 
 template <class StructT, std::size_t ExpectedFieldCount>
-consteval bool verify_nttp_struct_arity() {
-    static_assert(std::is_aggregate_v<StructT>, "tapeout: NTTP struct must be an aggregate");
+consteval bool verify_param_struct_arity() {
+    static_assert(std::is_aggregate_v<StructT>, "tapeout: parameter struct must be an aggregate");
     static_assert(brace_constructible_with<StructT>(std::make_index_sequence<ExpectedFieldCount>{}),
-                  "tapeout: NTTP struct field count is smaller than registry (possible stale header)");
+                  "tapeout: parameter struct field count is smaller than registry (possible stale header)");
     static_assert(!brace_constructible_with<StructT>(std::make_index_sequence<ExpectedFieldCount + 1>{}),
-                  "tapeout: NTTP struct has extra/defaulted fields not present in registry (possible stale header)");
+                  "tapeout: parameter struct has extra/defaulted fields not present in registry (possible stale header)");
     return true;
 }
 
