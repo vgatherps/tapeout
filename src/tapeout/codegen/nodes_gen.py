@@ -9,7 +9,6 @@ from typing import Any
 from tapeout.codegen.params_gen import PARAM_PYTHON_TYPE
 from tapeout.codegen.registry import (
     NodeSpec,
-    ParamBounds,
     RegistrySpec,
     ResolvedNodePorts,
     docstring_literal,
@@ -34,12 +33,6 @@ def _format_literal(obj: Any, *, indent: int = 0) -> str:
 
 def _outputs_class_name(node_name: str) -> str:
     return f"{node_name}Outputs"
-
-
-def _bounds_dict(bounds: ParamBounds | None) -> dict[str, Any] | None:
-    if bounds is None:
-        return None
-    return bounds.model_dump(mode="python", exclude_none=True)
 
 
 def node_needs_family_resolution(node: NodeSpec, ports: ResolvedNodePorts) -> bool:
@@ -248,24 +241,10 @@ def render_node_block(
                 ]
             )
         else:
-            bdict = _bounds_dict(np_spec.bounds)
-            if bdict is not None:
-                formatted_bounds = _format_literal(bdict, indent=8)
-                fn_lines.extend(
-                    [
-                        f"    _to_nttp_{idx} = _to_rt.validate_nttp_param(",
-                        f"        {np_spec.name!r},",
-                        f"        {np_spec.name},",
-                        f"        {np_spec.type!r},",
-                        f"        bounds={formatted_bounds},",
-                        "    )",
-                    ]
-                )
-            else:
-                fn_lines.append(
-                    f"    _to_nttp_{idx} = _to_rt.validate_nttp_param("
-                    f"{np_spec.name!r}, {np_spec.name}, {np_spec.type!r})"
-                )
+            fn_lines.append(
+                f"    _to_nttp_{idx} = _to_rt.validate_nttp_param("
+                f"{np_spec.name!r}, {np_spec.name}, {np_spec.type!r})"
+            )
 
     if use_family:
         explicit_entries = [

@@ -93,22 +93,10 @@ Json to_tagged_json(const NttpValueDesc& val) {
     return Json{{"kind", "struct"}, {"value", std::move(obj)}};
 }
 
-Json to_json(const ParamBoundsDesc& bounds) {
-    Json obj = Json::object();
-    if (bounds.min_inc) obj["min_inc"] = scalar_payload_json(*bounds.min_inc);
-    if (bounds.min_exc) obj["min_exc"] = scalar_payload_json(*bounds.min_exc);
-    if (bounds.max_inc) obj["max_inc"] = scalar_payload_json(*bounds.max_inc);
-    if (bounds.max_exc) obj["max_exc"] = scalar_payload_json(*bounds.max_exc);
-    return obj;
-}
-
 Json to_json(const NttpParamDesc& param, bool include_source) {
     Json obj{{"name", param.name}, {"cpp_type", param.schema.cpp_type}, {"type", param.schema.type}};
     if (include_source) {
         obj["source"] = param.source;
-    }
-    if (param.bounds) {
-        obj["bounds"] = to_json(*param.bounds);
     }
     if (param.schema.type == "struct") {
         obj["cpp_header"] = param.schema.cpp_header;

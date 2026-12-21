@@ -14,7 +14,6 @@ from tapeout.registry import (
     MethodSpec,
     NodeSpec,
     NttpParamSpec,
-    ParamBounds,
     ParamFieldSpec,
     ParamsSpec,
     PortSpec,
@@ -337,7 +336,7 @@ def _claim_symbol(symbols: dict[str, str], name: str, owner: str) -> None:
 
 
 def _param_struct_signature(spec: ParamsSpec) -> tuple[Any, ...]:
-    return (spec.cpp_type, spec.cpp_header, spec.type, spec.fields, spec.bounds)
+    return (spec.cpp_type, spec.cpp_header, spec.type, spec.fields)
 
 
 def _register_param_struct(
@@ -453,7 +452,6 @@ __all__ = [
     "MethodSpec",
     "NodeSpec",
     "NttpParamSpec",
-    "ParamBounds",
     "ParamFieldSpec",
     "ParamsSpec",
     "PortSpec",

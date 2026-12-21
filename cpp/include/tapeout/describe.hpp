@@ -9,10 +9,11 @@
 #include <rfl/to_view.hpp>
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -71,15 +72,6 @@ struct PortTypeArgParam {
 
 using PortTypeArgDesc = std::variant<PortTypeArgParam, NttpValueDesc>;
 
-struct ParamBoundsDesc {
-    std::optional<NttpScalarVal> min_inc{};
-    std::optional<NttpScalarVal> min_exc{};
-    std::optional<NttpScalarVal> max_inc{};
-    std::optional<NttpScalarVal> max_exc{};
-
-    friend bool operator==(const ParamBoundsDesc&, const ParamBoundsDesc&) = default;
-};
-
 struct PortDesc {
     std::string name;
     PortAccess access;
@@ -119,7 +111,6 @@ struct NttpParamDesc {
     std::string name;
     ParamsDesc schema;
     std::string source = "explicit";
-    std::optional<ParamBoundsDesc> bounds{};
 
     friend bool operator==(const NttpParamDesc&, const NttpParamDesc&) = default;
 };
@@ -193,21 +184,6 @@ NttpValueDesc to_nttp_value_desc(const T& v) {
 }
 
 template <class T>
-std::optional<ParamBoundsDesc> to_bounds_desc(const NttpBounds<T>& b) {
-    if (b.empty()) {
-        return std::nullopt;
-    }
-    ParamBoundsDesc desc{};
-    if constexpr (!nttp_scalar<T>().name.empty() && !std::is_same_v<T, bool>) {
-        if (b.has_min_inc) desc.min_inc = to_nttp_scalar_val(b.min_inc);
-        if (b.has_min_exc) desc.min_exc = to_nttp_scalar_val(b.min_exc);
-        if (b.has_max_inc) desc.max_inc = to_nttp_scalar_val(b.max_inc);
-        if (b.has_max_exc) desc.max_exc = to_nttp_scalar_val(b.max_exc);
-    }
-    return desc;
-}
-
-template <class T>
 ParamsDesc params_desc() {
     constexpr auto scalar = param_scalar<T>();
     if constexpr (!scalar.name.empty()) {
@@ -241,9 +217,7 @@ template <class... Params>
 std::vector<NttpParamDesc> build_nttp_params(std::tuple<Params...>*) {
     std::vector<NttpParamDesc> out;
     out.reserve(sizeof...(Params));
-    (out.push_back({std::string(Params::name), nttp_params_desc<typename Params::type>(), "explicit",
-                    to_bounds_desc(Params::bounds)}),
-     ...);
+    (out.push_back({std::string(Params::name), nttp_params_desc<typename Params::type>()}), ...);
     return out;
 }
 
@@ -347,9 +321,9 @@ NodeDesc describe_concrete() {
     }
 }
 
-// Compute two distinct legal probe values (Pass 0 = base, Pass 1 = alternate) for one NTTP parameter.
+// Pass 0 is the base specialization; pass 1 varies this argument alone.
 template <class T, int Pass>
-consteval T probe_unbounded_scalar() {
+consteval T default_scalar_probe() {
     if constexpr (std::is_same_v<T, bool>) {
         return Pass != 0;
     } else if constexpr (std::is_floating_point_v<T>) {
@@ -361,173 +335,19 @@ consteval T probe_unbounded_scalar() {
 
 template <class S, int Pass, class... FieldTs>
 consteval S probe_struct_fields(rfl::Tuple<FieldTs*...>*) {
-    return S{probe_unbounded_scalar<FieldTs, Pass>()...};
-}
-
-template <class T>
-struct ProbePair {
-    bool valid = false;
-    T first{};
-    T second{};
-};
-
-template <class T>
-consteval T next_float_up(T x) noexcept {
-    using U = std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint64_t>;
-    if (x == T{0}) {
-        return std::numeric_limits<T>::denorm_min();
-    }
-    U bits = std::bit_cast<U>(x);
-    if (x > T{0}) {
-        ++bits;
-    } else {
-        --bits;
-    }
-    return std::bit_cast<T>(bits);
-}
-
-template <class T>
-consteval T next_float_down(T x) noexcept {
-    return -next_float_up(-x);
-}
-
-template <class T>
-consteval bool scalar_nttp_equal(T a, T b) noexcept {
-    if constexpr (std::is_floating_point_v<T>) {
-        using U = std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint64_t>;
-        return std::bit_cast<U>(a) == std::bit_cast<U>(b);
-    } else {
-        return a == b;
-    }
-}
-
-template <class T>
-consteval bool in_nttp_bounds(T x, const NttpBounds<T>& b) noexcept {
-    if constexpr (std::is_floating_point_v<T>) {
-        if (!is_finite_nttp_float(x)) return false;
-    }
-    if constexpr (std::is_arithmetic_v<T> && !std::is_same_v<T, bool>) {
-        if (b.has_min_inc && x < b.min_inc) return false;
-        if (b.has_min_exc && x <= b.min_exc) return false;
-        if (b.has_max_inc && x > b.max_inc) return false;
-        if (b.has_max_exc && x >= b.max_exc) return false;
-    }
-    return true;
-}
-
-template <class Param>
-consteval ProbePair<typename Param::type> select_probe_pair() {
-    using T = typename Param::type;
-    constexpr auto b = Param::bounds;
-
-    if constexpr (b.has_probes) {
-        if constexpr (std::is_same_v<T, bool> || std::is_arithmetic_v<T>) {
-            const bool ok = !scalar_nttp_equal(b.probe0, b.probe1) && in_nttp_bounds(b.probe0, b) &&
-                            in_nttp_bounds(b.probe1, b);
-            return {ok, b.probe0, b.probe1};
-        } else {
-            return {true, b.probe0, b.probe1};
-        }
-    } else if constexpr (std::is_same_v<T, bool>) {
-        return {true, false, true};
-    } else if constexpr (std::is_integral_v<T>) {
-        constexpr T min_lim = std::numeric_limits<T>::min();
-        constexpr T max_lim = std::numeric_limits<T>::max();
-        if constexpr (b.has_min_exc) {
-            if (b.min_exc == max_lim) return {false, T{}, T{}};
-        }
-        if constexpr (b.has_max_exc) {
-            if (b.max_exc == min_lim) return {false, T{}, T{}};
-        }
-        T lo = min_lim;
-        if (b.has_min_inc && b.min_inc > lo) lo = b.min_inc;
-        if (b.has_min_exc && static_cast<T>(b.min_exc + T{1}) > lo) lo = static_cast<T>(b.min_exc + T{1});
-        T hi = max_lim;
-        if (b.has_max_inc && b.max_inc < hi) hi = b.max_inc;
-        if (b.has_max_exc && static_cast<T>(b.max_exc - T{1}) < hi) hi = static_cast<T>(b.max_exc - T{1});
-        if (lo >= hi) return {false, T{}, T{}};
-        if (lo <= T{2} && hi >= T{3}) {
-            return {true, T{2}, T{3}};
-        }
-        return {true, lo, static_cast<T>(lo + T{1})};
-    } else if constexpr (std::is_floating_point_v<T>) {
-        constexpr bool has_lo = b.has_min_inc || b.has_min_exc;
-        constexpr bool has_hi = b.has_max_inc || b.has_max_exc;
-        constexpr T default_a = T{1.25};
-        constexpr T default_b = T{2.75};
-        if (in_nttp_bounds(default_a, b) && in_nttp_bounds(default_b, b)) {
-            return {true, default_a, default_b};
-        }
-        auto try_pair = [&](T a, T c) -> ProbePair<T> {
-            if (!scalar_nttp_equal(a, c) && in_nttp_bounds(a, b) && in_nttp_bounds(c, b)) {
-                return {true, a, c};
-            }
-            return {false, T{}, T{}};
-        };
-        if constexpr (has_lo && has_hi) {
-            T lo = b.has_min_inc ? b.min_inc : b.min_exc;
-            if (b.has_min_inc && b.has_min_exc && b.min_exc > lo) lo = b.min_exc;
-            T hi = b.has_max_inc ? b.max_inc : b.max_exc;
-            if (b.has_max_inc && b.has_max_exc && b.max_exc < hi) hi = b.max_exc;
-            if (lo >= hi) return {false, T{}, T{}};
-            // Scale-safe convex combinations avoid overflow when lo < 0 and hi > 0.
-            T q1 = static_cast<T>(lo * T{0.75} + hi * T{0.25});
-            T q3 = static_cast<T>(lo * T{0.25} + hi * T{0.75});
-            if (auto r = try_pair(q1, q3); r.valid) return r;
-            T first = in_nttp_bounds(lo, b) ? lo : next_float_up(lo);
-            T second = next_float_up(first);
-            return try_pair(first, second);
-        } else if constexpr (has_lo) {
-            T lo = b.has_min_inc ? b.min_inc : b.min_exc;
-            if (b.has_min_inc && b.has_min_exc && b.min_exc > lo) lo = b.min_exc;
-            T mag = lo < T{0} ? -lo : lo;
-            T step = mag * T{0.25};
-            if (step < T{1.25}) step = T{1.25};
-            if (lo <= std::numeric_limits<T>::max() - step * T{2}) {
-                if (auto r = try_pair(static_cast<T>(lo + step), static_cast<T>(lo + step * T{2})); r.valid) {
-                    return r;
-                }
-            }
-            if (!in_nttp_bounds(lo, b) && lo >= std::numeric_limits<T>::max()) {
-                return {false, T{}, T{}};
-            }
-            T first = in_nttp_bounds(lo, b) ? lo : next_float_up(lo);
-            if (!is_finite_nttp_float(first) || first >= std::numeric_limits<T>::max()) {
-                return {false, T{}, T{}};
-            }
-            T second = next_float_up(first);
-            return try_pair(first, second);
-        } else {
-            T hi = b.has_max_inc ? b.max_inc : b.max_exc;
-            if (b.has_max_inc && b.has_max_exc && b.max_exc < hi) hi = b.max_exc;
-            T mag = hi < T{0} ? -hi : hi;
-            T step = mag * T{0.25};
-            if (step < T{1.25}) step = T{1.25};
-            if (hi >= std::numeric_limits<T>::lowest() + step * T{2}) {
-                if (auto r = try_pair(static_cast<T>(hi - step * T{2}), static_cast<T>(hi - step)); r.valid) {
-                    return r;
-                }
-            }
-            if (!in_nttp_bounds(hi, b) && hi <= std::numeric_limits<T>::lowest()) {
-                return {false, T{}, T{}};
-            }
-            T second = in_nttp_bounds(hi, b) ? hi : next_float_down(hi);
-            if (!is_finite_nttp_float(second) || second <= std::numeric_limits<T>::lowest()) {
-                return {false, T{}, T{}};
-            }
-            T first = next_float_down(second);
-            return try_pair(first, second);
-        }
-    } else {
-        return {true, probe_struct_fields<T, 0>(static_cast<rfl::internal::ptr_tuple_t<T>*>(nullptr)),
-                probe_struct_fields<T, 1>(static_cast<rfl::internal::ptr_tuple_t<T>*>(nullptr))};
-    }
+    return S{default_scalar_probe<FieldTs, Pass>()...};
 }
 
 template <class Param, int Pass>
 consteval typename Param::type probe_nttp_param() {
-    constexpr auto pair = select_probe_pair<Param>();
-    return Pass == 0 ? pair.first : pair.second;
+    using T = typename Param::type;
+    if constexpr (!Param::probes.empty()) {
+        return Param::probes[Pass];
+    } else if constexpr (std::is_arithmetic_v<T>) {
+        return default_scalar_probe<T, Pass>();
+    } else {
+        return probe_struct_fields<T, Pass>(static_cast<rfl::internal::ptr_tuple_t<T>*>(nullptr));
+    }
 }
 
 template <template <auto...> class Template, class ParamsTuple, std::size_t VaryIndex, std::size_t... I>
@@ -596,119 +416,97 @@ NodeDesc describe_family_impl(std::tuple<Params...>*) {
     constexpr std::size_t K = sizeof...(Params);
     static_assert(check_nttp_types(static_cast<ParamsTuple*>(nullptr)));
 
-    constexpr std::array<bool, K> probe_ok{select_probe_pair<Params>().valid...};
-    constexpr bool all_probes_valid = (select_probe_pair<Params>().valid && ...);
-    if constexpr (!all_probes_valid) {
-        constexpr std::array<std::string_view, K> names{Params::name...};
-        std::string_view bad_name;
+    using BaseInst = decltype(instantiate_probe<Template, ParamsTuple, K>(std::make_index_sequence<K>{}));
+    constexpr bool base_matches = probe_matches_family<Template, BaseInst>();
+    constexpr bool alts_match = [&]<std::size_t... I>(std::index_sequence<I...>) {
+        return (probe_matches_family<Template, decltype(instantiate_probe<Template, ParamsTuple, I>(
+                                                   std::make_index_sequence<K>{}))>() &&
+                ...);
+    }(std::make_index_sequence<K>{});
+    if constexpr (!base_matches || !alts_match) {
+        return {};
+    } else {
+        NodeDesc base = describe_concrete<BaseInst>();
+        const std::array base_vals{to_nttp_value_desc(probe_nttp_param<Params, 0>())...};
+        const std::array alt_vals{to_nttp_value_desc(probe_nttp_param<Params, 1>())...};
         for (std::size_t k = 0; k < K; ++k) {
-            if (!probe_ok[k]) {
-                bad_name = names[k];
-                break;
+            const auto finite_fields = [](const NttpValueDesc& probe) {
+                return std::ranges::all_of(probe.fields, [](const auto& field) {
+                    return std::isfinite(field.second.f32_val) && std::isfinite(field.second.f64_val);
+                });
+            };
+            if (!finite_fields(base_vals[k]) || !finite_fields(alt_vals[k])) {
+                base.error = "Node '" + base.name + "': template parameter '" + base.nttp_params[k].name +
+                             "' requires finite reflection probes.";
+                return base;
+            }
+            if (base_vals[k] == alt_vals[k]) {
+                base.error = "Node '" + base.name + "': template parameter '" + base.nttp_params[k].name +
+                             "' produced identical reflection probes; supply two distinct examples.";
+                return base;
             }
         }
-        NodeDesc err_desc{};
-        err_desc.name = std::string(unqualified(CppTemplate<Template>::name));
-        err_desc.cpp_type = std::string(CppTemplate<Template>::name);
-        err_desc.cpp_header = std::string(CppTemplate<Template>::header);
-        err_desc.error = "Node '" + err_desc.name + "': template parameter '" + std::string(bad_name) +
-                         "' could not produce two distinct in-bounds reflection probes; widen bounds or "
-                         "supply distinct in-bounds probes with with_probes(a, b).";
-        return err_desc;
-    } else {
-        using BaseInst = decltype(instantiate_probe<Template, ParamsTuple, K>(std::make_index_sequence<K>{}));
-        constexpr bool base_matches = probe_matches_family<Template, BaseInst>();
-        constexpr bool alts_match = [&]<std::size_t... I>(std::index_sequence<I...>) {
-            return (probe_matches_family<Template, decltype(instantiate_probe<Template, ParamsTuple, I>(
-                                                       std::make_index_sequence<K>{}))>() &&
-                    ...);
+
+        const auto probes = [&]<std::size_t... I>(std::index_sequence<I...>) {
+            return std::array{describe_concrete<decltype(instantiate_probe<Template, ParamsTuple, I>(
+                std::make_index_sequence<K>{}))>()...};
         }(std::make_index_sequence<K>{});
-        if constexpr (!base_matches || !alts_match) {
-            return {};
-        } else {
-            NodeDesc base = describe_concrete<BaseInst>();
-
-            std::vector<NttpValueDesc> base_vals;
-            std::vector<NttpValueDesc> alt_vals;
-            base_vals.reserve(K);
-            alt_vals.reserve(K);
-            (base_vals.push_back(to_nttp_value_desc(probe_nttp_param<Params, 0>())), ...);
-            (alt_vals.push_back(to_nttp_value_desc(probe_nttp_param<Params, 1>())), ...);
-
-            for (std::size_t k = 0; k < K; ++k) {
-                if (base_vals[k] == alt_vals[k]) {
-                    base.error = "Node '" + base.name + "': template parameter '" + base.nttp_params[k].name +
-                                 "' produced identical reflection probes; supply two distinct in-bounds probes.";
-                    return base;
-                }
+        for (std::size_t k = 0; k < K; ++k) {
+            if (std::string err = verify_probe_structure(base, probes[k], base.nttp_params[k].name); !err.empty()) {
+                base.error = std::move(err);
+                return base;
             }
+        }
 
-            std::vector<NodeDesc> probes;
-            probes.reserve(K);
-            [&]<std::size_t... I>(std::index_sequence<I...>) {
-                (probes.push_back(
-                     describe_concrete<decltype(instantiate_probe<Template, ParamsTuple, I>(
-                         std::make_index_sequence<K>{}))>()),
-                 ...);
-            }(std::make_index_sequence<K>{});
-
-            for (std::size_t k = 0; k < K; ++k) {
-                if (std::string err = verify_probe_structure(base, probes[k], base.nttp_params[k].name); !err.empty()) {
-                    base.error = std::move(err);
-                    return base;
-                }
-            }
-
-            // Resolve each port's parameterized value type arguments across the 1 + K probes.
-            // Supported relationships are direct parameter references (e.g. Vec<N>) and fixed
-            // literals (e.g. Vec<4>). Reflection probes cannot prove that an arbitrary C++
-            // expression is constant across all inputs: for example, Vec<N / 2 + 1> evaluates to
-            // Vec<2> for both default probes N=2 and N=3, so registration would advertise fixed
-            // Vec<2> and any later mismatch (e.g. N=32 -> Vec<17>) is caught only when compiling
-            // the specialization's static signature assertion. Derived expressions are unsupported
-            // by automatic probe inference and require explicit family declarations.
-            std::vector<bool> bound_by_input(K, false);
-            for (std::size_t m = 0; m < base.methods.size(); ++m) {
-                auto& bm = base.methods[m];
-                for (std::size_t p = 0; p < bm.ports.size(); ++p) {
-                    auto& bp = bm.ports[p];
-                    for (std::size_t j = 0; j < bp.type_args.size(); ++j) {
-                        const auto& v_base = std::get<NttpValueDesc>(bp.type_args[j]);
-                        std::vector<std::size_t> varied_by;
-                        for (std::size_t k = 0; k < K; ++k) {
-                            const auto& v_k = std::get<NttpValueDesc>(probes[k].methods[m].ports[p].type_args[j]);
-                            if (!(v_k == v_base)) {
-                                varied_by.push_back(k);
-                            }
+        // Resolve each port's parameterized value type arguments across the 1 + K probes.
+        // Supported relationships are direct parameter references (e.g. Vec<N>) and fixed
+        // literals (e.g. Vec<4>). Reflection probes cannot prove that an arbitrary C++
+        // expression is constant across all inputs: for example, Vec<N / 2 + 1> evaluates to
+        // Vec<2> for both default probes N=2 and N=3, so registration would advertise fixed
+        // Vec<2> and any later mismatch (e.g. N=32 -> Vec<17>) is caught only when compiling
+        // the specialization's static signature assertion. Derived expressions are unsupported
+        // by automatic probe inference and require explicit family declarations.
+        std::array<bool, K> bound_by_input{};
+        for (std::size_t m = 0; m < base.methods.size(); ++m) {
+            auto& method = base.methods[m];
+            for (std::size_t p = 0; p < method.ports.size(); ++p) {
+                auto& bp = method.ports[p];
+                for (std::size_t j = 0; j < bp.type_args.size(); ++j) {
+                    const auto& v_base = std::get<NttpValueDesc>(bp.type_args[j]);
+                    std::vector<std::size_t> varied_by;
+                    for (std::size_t k = 0; k < K; ++k) {
+                        const auto& v_k = std::get<NttpValueDesc>(probes[k].methods[m].ports[p].type_args[j]);
+                        if (!(v_k == v_base)) {
+                            varied_by.push_back(k);
                         }
-                        if (varied_by.empty()) {
-                            // Invariant across all probes; recorded as a fixed literal argument.
+                    }
+                    if (varied_by.empty()) {
+                        // Invariant across all probes; recorded as a fixed literal argument.
+                        continue;
+                    }
+                    if (varied_by.size() == 1) {
+                        const std::size_t k = varied_by[0];
+                        const auto& v_k = std::get<NttpValueDesc>(probes[k].methods[m].ports[p].type_args[j]);
+                        if (v_base == base_vals[k] && v_k == alt_vals[k]) {
+                            bp.type_args[j] = PortTypeArgParam{base.nttp_params[k].name};
+                            if (bp.access == PortAccess::read) {
+                                bound_by_input[k] = true;
+                            }
                             continue;
                         }
-                        if (varied_by.size() == 1) {
-                            const std::size_t k = varied_by[0];
-                            const auto& v_k = std::get<NttpValueDesc>(probes[k].methods[m].ports[p].type_args[j]);
-                            if (v_base == base_vals[k] && v_k == alt_vals[k]) {
-                                bp.type_args[j] = PortTypeArgParam{base.nttp_params[k].name};
-                                if (bp.access == PortAccess::read) {
-                                    bound_by_input[k] = true;
-                                }
-                                continue;
-                            }
-                        }
-                        base.error = "Node '" + base.name + "': port '" + bp.name + "' type argument " +
-                                     std::to_string(j) + " of '" + bp.type +
-                                     "' has an unrepresentable dependency on template parameters.";
-                        return base;
                     }
+                    base.error = "Node '" + base.name + "': port '" + bp.name + "' type argument " +
+                                 std::to_string(j) + " of '" + bp.type +
+                                 "' has an unrepresentable dependency on template parameters.";
+                    return base;
                 }
             }
-
-            for (std::size_t k = 0; k < K; ++k) {
-                base.nttp_params[k].source = bound_by_input[k] ? "inferred" : "explicit";
-            }
-            return base;
         }
+
+        for (std::size_t k = 0; k < K; ++k) {
+            base.nttp_params[k].source = bound_by_input[k] ? "inferred" : "explicit";
+        }
+        return base;
     }
 }
 

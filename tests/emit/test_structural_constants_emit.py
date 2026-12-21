@@ -232,13 +232,13 @@ TAPEOUT_TEMPLATE(struct_test::AffineStructConst, "custom_structural.hpp",
 TAPEOUT_TEMPLATE(struct_test::ScaleAndBias, "custom_structural.hpp",
                  tapeout::Nttp<double, "scale">);
 TAPEOUT_TEMPLATE(struct_test::WindowSum, "custom_structural.hpp",
-                 tapeout::Nttp<std::uint64_t, "window",
-                               tapeout::min_inc<std::uint64_t>(1)>);
+                 tapeout::Nttp<std::uint64_t, "window">);
 
 namespace struct_test {
 
 template <std::size_t N>
 struct Vec {
+    static_assert(N > 0, "Vec requires N > 0");
     std::array<double, N> data{};
 };
 
@@ -263,8 +263,7 @@ template <std::size_t N>
 struct tapeout::AlwaysLoadable<struct_test::Vec<N>> : std::true_type {};
 
 TAPEOUT_TEMPLATE(struct_test::Vec, "custom_structural.hpp",
-                 tapeout::Nttp<std::size_t, "n",
-                               tapeout::min_inc<std::size_t>(1)>);
+                 tapeout::Nttp<std::size_t, "n", 8, 16>);
 
 namespace struct_test {
 
@@ -286,6 +285,7 @@ struct FillVec {
 
 template <std::size_t N, std::size_t Window>
 struct RollingVector {
+    static_assert(Window > 0, "RollingVector requires Window > 0");
     std::array<double, N * Window> ring{};
     std::array<double, N> acc{};
     std::size_t pos = 0;
@@ -339,16 +339,12 @@ struct DotVec {
 }  // namespace struct_test
 
 TAPEOUT_TEMPLATE(struct_test::FillVec, "custom_structural.hpp",
-                 tapeout::Nttp<std::size_t, "n",
-                               tapeout::min_inc<std::size_t>(1)>);
+                 tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(struct_test::RollingVector, "custom_structural.hpp",
-                 tapeout::Nttp<std::size_t, "n",
-                               tapeout::min_inc<std::size_t>(1)>,
-                 tapeout::Nttp<std::size_t, "window",
-                               tapeout::min_inc<std::size_t>(1)>);
+                 tapeout::Nttp<std::size_t, "n", 8, 16>,
+                 tapeout::Nttp<std::size_t, "window", 8, 16>);
 TAPEOUT_TEMPLATE(struct_test::DotVec, "custom_structural.hpp",
-                 tapeout::Nttp<std::size_t, "n",
-                               tapeout::min_inc<std::size_t>(1)>);
+                 tapeout::Nttp<std::size_t, "n">);
 """
 
 _DUMP_MAIN = """\
@@ -414,8 +410,8 @@ def test_end_to_end_templated_nttp_nodes_compile_and_run(
         c32_small = m.ConstantF32(exact_f32_small)
         c32_neg = m.ConstantF32(-0.0)
         pt = m.ConstantPoint(x=3.5, y=-4.25)
-        immov = m.ConstImmovable(x=9.5, tag=42)
-        immov_pair = m.ConstImmovablePair(x=-6.25, tag=7, extra=11.5)
+        immov = m.ConstImmovable(x=9.5, tag=-(1 << 63))
+        immov_pair = m.ConstImmovablePair(x=-6.25, tag=(1 << 63) - 1, extra=11.5)
         pair = m.ConstPair(a=10.5, b=2.25)
 
         scaled = m.ScaleConst(x=x, factor=2.5)
@@ -577,10 +573,10 @@ def test_end_to_end_templated_nttp_nodes_compile_and_run(
                 // Noncopyable/nonmovable ValueType in both single- and multi-output ConstOut.
                 const auto& immov =
                     *static_cast<const struct_test::ImmovableVal*>(h.output("immov").data);
-                assert(immov.x == 9.5 && immov.tag == 42);
+                assert(immov.x == 9.5 && immov.tag == INT64_MIN);
                 const auto& immov_first =
                     *static_cast<const struct_test::ImmovableVal*>(h.output("immov_first").data);
-                assert(immov_first.x == -6.25 && immov_first.tag == 7);
+                assert(immov_first.x == -6.25 && immov_first.tag == INT64_MAX);
                 assert(value(h.output("immov_second")) == 11.5);
                 assert(*static_cast<const float*>(h.output("pair_second").data) == 2.25f);
 
@@ -930,6 +926,72 @@ def _compile_init_expect_failure(tmp_path: Path, bundle: dict[str, str]) -> str:
     return proc.stderr
 
 
+def test_rolling_vector_accepts_non_probe_window_and_changed_probes(
+    tmp_path: Path, structural_fixture: tuple[Path, Any, Any]
+) -> None:
+    root, registry, m = structural_fixture
+    with Graph() as g:
+        x = m.Vec.external("x", n=32)
+        g.add_output("rolled", m.RollingVector(x=x, window=32))
+    bundle = compile_board(load_graph_json(g.to_json()), registry, name="rolling", shared=False)
+
+    # The registry used 8 and 16. Neither those examples nor a header-only change to
+    # them should constrain the specialization compiled into this board.
+    header = (root / "custom_structural.hpp").read_text(encoding="utf-8")
+    (tmp_path / "custom_structural.hpp").write_text(
+        header.replace(", 8, 16>", ", 4, 8>"), encoding="utf-8"
+    )
+    compile_cpp(
+        tmp_path,
+        """
+        #include <host.hpp>
+        #include "custom_structural.hpp"
+        #include <cassert>
+
+        int main() {
+            Host h(lookup("rolling"));
+            auto x = h.input("x");
+            auto& v = *static_cast<struct_test::Vec<32>*>(x.data);
+            v.data.fill(1.0);
+            for (int i = 0; i < 33; ++i) {
+                x.mark();
+                h.run();
+            }
+            const auto& rolled = *static_cast<const struct_test::Vec<32>*>(h.output("rolled").data);
+            assert(rolled.data[31] == 32.0);
+        }
+        """,
+        rolling=bundle,
+    )
+
+
+@pytest.mark.parametrize(
+    ("node", "diagnostic"),
+    [
+        ("WindowSum", "WindowSum requires Window > 0"),
+        ("RollingVector", "RollingVector requires Window > 0"),
+        ("FillVec", "Vec requires N > 0"),
+    ],
+)
+def test_zero_template_argument_reaches_cpp_domain_assertion(
+    tmp_path: Path, structural_fixture: tuple[Path, Any, Any], node: str, diagnostic: str
+) -> None:
+    root, registry, m = structural_fixture
+    (tmp_path / "custom_structural.hpp").write_text(
+        (root / "custom_structural.hpp").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    with Graph() as g:
+        if node == "RollingVector":
+            y = m.RollingVector(x=m.Vec.external("v", n=3), window=0)
+        elif node == "WindowSum":
+            y = m.WindowSum(x=m.F64.external("x"), window=0)
+        else:
+            y = m.FillVec(x=m.F64.external("x"), n=0)
+        g.add_output("result", y)
+    bundle = compile_board(g, registry, name="invalid", shared=False)
+    assert diagnostic in _compile_init_expect_failure(tmp_path, bundle)
+
+
 def test_specialization_drift_fails_compilation(tmp_path: Path) -> None:
     """Specialization adding init() beyond the family contract fails at compile time."""
     (tmp_path / "drift.hpp").write_text(
@@ -965,8 +1027,7 @@ struct Drifting<5> {
 }  // namespace drift_test
 
 TAPEOUT_TEMPLATE(drift_test::Drifting, "drift.hpp",
-                 tapeout::Nttp<std::size_t, "n",
-                               tapeout::min_inc<std::size_t>(1)>);
+                 tapeout::Nttp<std::size_t, "n">);
 """,
         encoding="utf-8",
     )
@@ -1220,8 +1281,7 @@ struct MovingAveragePair {
 }  // namespace swap_test
 
 TAPEOUT_TEMPLATE(swap_test::MovingAveragePair, "swap.hpp",
-                 tapeout::Nttp<std::size_t, "fast", tapeout::min_inc<std::size_t>(1)>,
-                 tapeout::Nttp<std::size_t, "slow", tapeout::min_inc<std::size_t>(1)>);
+                 tapeout::Nttp<std::size_t, "fast">, tapeout::Nttp<std::size_t, "slow">);
 """
     (tmp_path / "swap.hpp").write_text(header_orig, encoding="utf-8")
     reg_path = dump_registry(
@@ -1261,10 +1321,8 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
         "template <std::size_t Fast, std::size_t Slow>",
         "template <std::size_t Slow, std::size_t Fast>",
     ).replace(
-        'tapeout::Nttp<std::size_t, "fast", tapeout::min_inc<std::size_t>(1)>,\n'
-        '                 tapeout::Nttp<std::size_t, "slow", tapeout::min_inc<std::size_t>(1)>',
-        'tapeout::Nttp<std::size_t, "slow", tapeout::min_inc<std::size_t>(1)>,\n'
-        '                 tapeout::Nttp<std::size_t, "fast", tapeout::min_inc<std::size_t>(1)>',
+        'tapeout::Nttp<std::size_t, "fast">, tapeout::Nttp<std::size_t, "slow">',
+        'tapeout::Nttp<std::size_t, "slow">, tapeout::Nttp<std::size_t, "fast">',
     )
     (swapped_dir / "swap.hpp").write_text(header_swapped, encoding="utf-8")
     stderr = _compile_init_expect_failure(swapped_dir, bundle)
@@ -1297,7 +1355,7 @@ struct MaybeThrowDtor {
 }  // namespace dtor_test
 
 TAPEOUT_TEMPLATE(dtor_test::MaybeThrowDtor, "dtor.hpp",
-                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>);
+                 tapeout::Nttp<std::size_t, "n">);
 """,
         encoding="utf-8",
     )
@@ -1387,17 +1445,11 @@ def _import_generated(tmp_path: Path, name: str, code: str) -> Any:
 def _matrix_header(*, swapped: bool) -> str:
     if not swapped:
         mat_tpl = "template <std::size_t Rows, std::size_t Cols>"
-        mat_nttp = (
-            'tapeout::Nttp<std::size_t, "rows", tapeout::min_inc<std::size_t>(1)>,\n'
-            '                 tapeout::Nttp<std::size_t, "cols", tapeout::min_inc<std::size_t>(1)>'
-        )
+        mat_nttp = 'tapeout::Nttp<std::size_t, "rows">, tapeout::Nttp<std::size_t, "cols">'
         mat_use = "Matrix<Rows, Cols>"
     else:
         mat_tpl = "template <std::size_t Cols, std::size_t Rows>"
-        mat_nttp = (
-            'tapeout::Nttp<std::size_t, "cols", tapeout::min_inc<std::size_t>(1)>,\n'
-            '                 tapeout::Nttp<std::size_t, "rows", tapeout::min_inc<std::size_t>(1)>'
-        )
+        mat_nttp = 'tapeout::Nttp<std::size_t, "cols">, tapeout::Nttp<std::size_t, "rows">'
         mat_use = "Matrix<Cols, Rows>"
     return f"""\
 #pragma once
@@ -1410,6 +1462,7 @@ namespace mat_test {{
 
 {mat_tpl}
 struct Matrix {{
+    static_assert(Rows > 0 && Cols > 0);
     std::array<double, Rows * Cols> data{{}};
 }};
 
@@ -1451,8 +1504,7 @@ struct MatSum {{
 }}  // namespace mat_test
 
 TAPEOUT_TEMPLATE(mat_test::MatSum, "mat.hpp",
-                 tapeout::Nttp<std::size_t, "rows", tapeout::min_inc<std::size_t>(1)>,
-                 tapeout::Nttp<std::size_t, "cols", tapeout::min_inc<std::size_t>(1)>);
+                 tapeout::Nttp<std::size_t, "rows">, tapeout::Nttp<std::size_t, "cols">);
 """
 
 
@@ -1730,135 +1782,6 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
         assert "NTTP struct has extra/defaulted fields not present in registry" in stderr
 
 
-def test_stale_header_nttp_bounds_change_fails_compilation_with_positive_control(
-    tmp_path: Path,
-) -> None:
-    """Tightening declared NttpBounds fails compilation; probe-only changes still pass."""
-
-    def _bounds_header(*, min_val: int, probes: tuple[int, int]) -> str:
-        p0, p1 = probes
-        return f"""\
-#pragma once
-#include <cstddef>
-#include <limits>
-#include <tapeout/node.hpp>
-#include <tapeout/value.hpp>
-
-namespace bounds_test {{
-
-template <std::size_t N>
-struct BoundedVal {{
-    double v = static_cast<double>(N);
-}};
-
-}}  // namespace bounds_test
-
-template <std::size_t N>
-struct tapeout::ValueSpec<bounds_test::BoundedVal<N>> {{
-    static constexpr bounds_test::BoundedVal<N> invalid() noexcept {{
-        return bounds_test::BoundedVal<N>{{std::numeric_limits<double>::quiet_NaN()}};
-    }}
-    static constexpr void invalidate(bounds_test::BoundedVal<N>& x) noexcept {{
-        x.v = std::numeric_limits<double>::quiet_NaN();
-    }}
-    static constexpr bool is_valid(const bounds_test::BoundedVal<N>& x) noexcept {{
-        return x.v == x.v;
-    }}
-}};
-
-template <std::size_t N>
-struct tapeout::AlwaysLoadable<bounds_test::BoundedVal<N>> : std::true_type {{}};
-
-TAPEOUT_TEMPLATE(
-    bounds_test::BoundedVal, "bounds.hpp",
-    tapeout::Nttp<std::size_t, "n",
-                  tapeout::min_inc<std::size_t>({min_val}).with_probes({p0}, {p1})>);
-
-namespace bounds_test {{
-
-template <std::size_t N>
-struct BoundedNode {{
-    static void compute(tapeout::In<double, "x"> x, tapeout::Out<double, "out"> out) {{
-        out.set(*x + static_cast<double>(N));
-    }}
-    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, BoundedNode, compute)>;
-}};
-
-template <std::size_t N>
-struct ReadBoundedVal {{
-    static void compute(tapeout::In<BoundedVal<N>, "v"> v, tapeout::Out<double, "out"> out) {{
-        out.set((*v).v + static_cast<double>(N));
-    }}
-    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ReadBoundedVal, compute)>;
-}};
-
-}}  // namespace bounds_test
-
-TAPEOUT_TEMPLATE(
-    bounds_test::BoundedNode, "bounds.hpp",
-    tapeout::Nttp<std::size_t, "n",
-                  tapeout::min_inc<std::size_t>({min_val}).with_probes({p0}, {p1})>);
-TAPEOUT_TEMPLATE(
-    bounds_test::ReadBoundedVal, "bounds.hpp",
-    tapeout::Nttp<std::size_t, "n",
-                  tapeout::min_inc<std::size_t>({min_val}).with_probes({p0}, {p1})>);
-"""
-
-    orig_dir = tmp_path / "orig"
-    orig_dir.mkdir()
-    (orig_dir / "bounds.hpp").write_text(
-        _bounds_header(min_val=1, probes=(1, 2)), encoding="utf-8"
-    )
-    registry = load_registry_schema(
-        dump_registry(
-            orig_dir,
-            """\
-#include "bounds.hpp"
-#include <tapeout/registry.hpp>
-#include <iostream>
-static const tapeout::RegisterFamily<bounds_test::BoundedNode> r_node{};
-static const tapeout::RegisterFamily<bounds_test::ReadBoundedVal> r_val{};
-int main() { return tapeout::dump_registry(std::cout, std::cerr); }
-""",
-        )
-    )
-    mod = _import_generated(tmp_path, "bounds_check_bindings", generate_bundle(registry))
-
-    with Graph() as g_node:
-        x = mod.F64.external("x")
-        y = mod.BoundedNode(x=x, n=4)
-        g_node.add_output("out", y)
-    bundle_node = compile_board(g_node, registry, name="bounds_node_board", shared=False)
-
-    with Graph() as g_val:
-        v = mod.BoundedVal.external("v", n=4)
-        g_val.add_output("v_out", v)
-    bundle_val = compile_board(g_val, registry, name="bounds_val_board", shared=False)
-
-    # Positive controls: matching header and probe-only header changes compile cleanly.
-    _compile_init_expect_success(orig_dir, bundle_node)
-    _compile_init_expect_success(orig_dir, bundle_val)
-
-    probes_dir = tmp_path / "probes_only"
-    probes_dir.mkdir()
-    (probes_dir / "bounds.hpp").write_text(
-        _bounds_header(min_val=1, probes=(2, 5)), encoding="utf-8"
-    )
-    _compile_init_expect_success(probes_dir, bundle_node)
-    _compile_init_expect_success(probes_dir, bundle_val)
-
-    # Stale header tightening min_inc(1) -> min_inc(8) must fail compile-time bounds verification
-    # for both node and value families even though n=4 has no duplicate static_assert.
-    for label, bundle in (("node", bundle_node), ("val", bundle_val)):
-        stale_dir = tmp_path / f"stale_{label}"
-        stale_dir.mkdir()
-        (stale_dir / "bounds.hpp").write_text(
-            _bounds_header(min_val=8, probes=(8, 9)), encoding="utf-8"
-        )
-        stderr = _compile_init_expect_failure(stale_dir, bundle)
-        assert "specialization NTTP bounds do not match registry" in stderr
-
-
 def test_borrowed_static_tapeout_methods_alias_fails_compilation_with_positive_control(
     tmp_path: Path,
 ) -> None:
@@ -1897,7 +1820,7 @@ struct Scale<5> {{
 }}  // namespace alias_dispatch_test
 
 TAPEOUT_TEMPLATE(alias_dispatch_test::Scale, "scale_alias.hpp",
-                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>);
+                 tapeout::Nttp<std::size_t, "n">);
 """
 
     good_dir = tmp_path / "good"
@@ -1968,6 +1891,7 @@ namespace auto_nttp_test {
 
 template <auto N>
 struct AutoVec {
+    static_assert(N > 0);
     static_assert(std::is_same_v<decltype(N), std::size_t>,
                   "AutoVec<N> must deduce exact std::size_t");
     std::array<double, N> data{};
@@ -1994,7 +1918,7 @@ template <auto N>
 struct tapeout::AlwaysLoadable<auto_nttp_test::AutoVec<N>> : std::true_type {};
 
 TAPEOUT_TEMPLATE(auto_nttp_test::AutoVec, "auto_nttp.hpp",
-                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>);
+                 tapeout::Nttp<std::size_t, "n">);
 
 namespace auto_nttp_test {
 
@@ -2031,11 +1955,11 @@ struct FixedScale {
 }  // namespace auto_nttp_test
 
 TAPEOUT_TEMPLATE(auto_nttp_test::AutoScale, "auto_nttp.hpp",
-                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>);
+                 tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(auto_nttp_test::AutoSignedOffset, "auto_nttp.hpp",
                  tapeout::Nttp<std::int64_t, "delta">);
 TAPEOUT_TEMPLATE(auto_nttp_test::FixedScale, "auto_nttp.hpp",
-                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>);
+                 tapeout::Nttp<std::size_t, "n">);
 """,
         encoding="utf-8",
     )
@@ -2063,6 +1987,7 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
         c = mod.FixedScale(v=v)
         g.add_output("scaled_offset", b)
         g.add_output("vec_scaled", c)
+        g.add_output("zero", mod.AutoScale(x=x, n=0))
 
     bundle = compile_board(g, registry, name="auto_nttp_board", shared=False)
     compile_cpp(
@@ -2087,6 +2012,7 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
             h.run();
             assert(value(h.output("scaled_offset")) == 43.0);
             assert(value(h.output("vec_scaled")) == 18.0);
+            assert(value(h.output("zero")) == 0.0);
         }
         """,
         auto_nttp_board=bundle,
@@ -2133,6 +2059,7 @@ using DistinctU64 = std::conditional_t<
 
 template <std::size_t N>
 struct Vec {
+    static_assert(N > 0, "Vec requires N > 0");
     std::array<double, N> data{};
 };
 
@@ -2157,7 +2084,7 @@ template <std::size_t N>
 struct tapeout::AlwaysLoadable<stale_u64_id::Vec<N>> : std::true_type {};
 
 TAPEOUT_TEMPLATE(stale_u64_id::Vec, "stale_u64_id.hpp",
-                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>);
+                 tapeout::Nttp<std::size_t, "n">);
 
 namespace stale_u64_id {
 
@@ -2195,13 +2122,12 @@ struct Filter {
 
 TAPEOUT_TYPE(stale_u64_id::Config, "stale_u64_id.hpp");
 TAPEOUT_TEMPLATE(stale_u64_id::Scale, "stale_u64_id.hpp",
-                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>);
+                 tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(stale_u64_id::SumVec, "stale_u64_id.hpp",
-                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>);
+                 tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(stale_u64_id::Filter, "stale_u64_id.hpp",
                  tapeout::Nttp<stale_u64_id::Config, "cfg",
-                               tapeout::probes(stale_u64_id::Config{1},
-                                               stale_u64_id::Config{2})>);
+                               stale_u64_id::Config{1}, stale_u64_id::Config{2}>);
 """
 
     good_dir = tmp_path / "good"
@@ -2298,10 +2224,9 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
             "template <std::uint64_t N>\nstruct Scale",
         ).replace(
             'TAPEOUT_TEMPLATE(stale_u64_id::Scale, "stale_u64_id.hpp",\n'
-            '                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>);',
+            '                 tapeout::Nttp<std::size_t, "n">);',
             'TAPEOUT_TEMPLATE(stale_u64_id::Scale, "stale_u64_id.hpp",\n'
-            '                 tapeout::Nttp<std::uint64_t, "n",'
-            " tapeout::min_inc<std::uint64_t>(1)>);",
+            '                 tapeout::Nttp<std::uint64_t, "n">);',
         ),
         encoding="utf-8",
     )
@@ -2452,11 +2377,13 @@ struct WindowCfg {
 
 template <std::size_t N>
 struct Vec {
+    static_assert(N > 0, "Vec requires N > 0");
     std::array<double, N> data{};
 };
 
 template <WindowCfg Cfg>
 struct CfgBuf {
+    static_assert(Cfg.window > 0);
     std::array<double, Cfg.window> data{};
 };
 
@@ -2481,7 +2408,7 @@ struct tapeout::ValueSpec<port_lit::Vec<N>> {
 template <std::size_t N>
 struct tapeout::AlwaysLoadable<port_lit::Vec<N>> : std::true_type {};
 TAPEOUT_TEMPLATE(port_lit::Vec, "port_literals.hpp",
-                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>);
+                 tapeout::Nttp<std::size_t, "n">);
 
 template <port_lit::WindowCfg Cfg>
 struct tapeout::ValueSpec<port_lit::CfgBuf<Cfg>> {
@@ -2501,8 +2428,7 @@ template <port_lit::WindowCfg Cfg>
 struct tapeout::AlwaysLoadable<port_lit::CfgBuf<Cfg>> : std::true_type {};
 TAPEOUT_TEMPLATE(port_lit::CfgBuf, "port_literals.hpp",
                  tapeout::Nttp<port_lit::WindowCfg, "cfg",
-                               tapeout::probes(port_lit::WindowCfg{1, 1.0},
-                                               port_lit::WindowCfg{2, 2.0})>);
+                               port_lit::WindowCfg{1, 1.0}, port_lit::WindowCfg{2, 2.0}>);
 
 namespace port_lit {
 
@@ -2524,7 +2450,7 @@ struct Combine {
 }  // namespace port_lit
 
 TAPEOUT_TEMPLATE(port_lit::Combine, "port_literals.hpp",
-                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>);
+                 tapeout::Nttp<std::size_t, "n">);
 """,
         encoding="utf-8",
     )

@@ -31,8 +31,8 @@ def _matrix_and_rolling_registry(
     *, swap_matrix: bool = False, extra_node: bool = False
 ) -> dict[str, Any]:
     matrix_params = [
-        {"name": "rows", "cpp_type": "std::size_t", "type": "u64", "bounds": {"min_inc": 1}},
-        {"name": "cols", "cpp_type": "std::size_t", "type": "u64", "bounds": {"min_inc": 1}},
+        {"name": "rows", "cpp_type": "std::size_t", "type": "u64"},
+        {"name": "cols", "cpp_type": "std::size_t", "type": "u64"},
     ]
     if swap_matrix:
         matrix_params = list(reversed(matrix_params))
@@ -50,14 +50,12 @@ def _matrix_and_rolling_registry(
                     "cpp_type": "std::size_t",
                     "type": "u64",
                     "source": "inferred",
-                    "bounds": {"min_inc": 1},
                 },
                 {
                     "name": "window",
                     "cpp_type": "std::size_t",
                     "type": "u64",
                     "source": "explicit",
-                    "bounds": {"min_inc": 1},
                 },
             ],
             "methods": [
@@ -95,7 +93,6 @@ def _matrix_and_rolling_registry(
                     "cpp_type": "std::size_t",
                     "type": "u64",
                     "source": "inferred",
-                    "bounds": {"min_inc": 1},
                 }
             ],
             "methods": [
@@ -134,7 +131,6 @@ def _matrix_and_rolling_registry(
                     "cpp_type": "std::size_t",
                     "type": "u64",
                     "source": "inferred",
-                    "bounds": {"min_inc": 1},
                 }
             ],
             "methods": [
@@ -197,7 +193,6 @@ def _matrix_and_rolling_registry(
                         "name": "n",
                         "cpp_type": "std::size_t",
                         "type": "u64",
-                        "bounds": {"min_inc": 1},
                     }
                 ],
             },
@@ -665,122 +660,6 @@ def test_strict_tagged_structural_wire_codec_and_mismatch_preservation() -> None
             value_type_from_wire(bad_vt, context="bad_vt")
 
 
-def test_float_allowed_values_normalizes_exact_ints_and_rejects_lossy_ints() -> None:
-    """Float bounds allowed_values=[1] retains (1.0,), accepts 1 & 1.0, rejects lossy ints."""
-    from tapeout.registry import RegistryError, coerce_structural_scalar
-    from tapeout.registry.schema import ParamBounds
-
-    reg = load_registry_schema(
-        {
-            "schema_version": 2,
-            "types": [{"name": "F64", "cpp_type": "double", "kind": "builtin"}],
-            "nodes": [
-                {
-                    "name": "Gain64",
-                    "cpp_type": "app::Gain64",
-                    "has_state": False,
-                    "nttp_params": [
-                        {
-                            "name": "g",
-                            "cpp_type": "double",
-                            "type": "f64",
-                            "bounds": {"allowed_values": [1, 2.5]},
-                        },
-                        {
-                            "name": "g32",
-                            "cpp_type": "float",
-                            "type": "f32",
-                            "bounds": {"allowed_values": [1]},
-                        },
-                    ],
-                    "methods": [
-                        {
-                            "kind": "compute",
-                            "name": "compute",
-                            "static": True,
-                            "ports": [
-                                {"name": "x", "access": "read", "kind": "scalar", "type": "F64"},
-                                {"name": "out", "access": "write", "kind": "scalar", "type": "F64"},
-                            ],
-                        }
-                    ],
-                }
-            ],
-        }
-    )
-    node = reg.nodes[0]
-    g_bounds = node.nttp_params[0].bounds
-    assert g_bounds is not None and g_bounds.allowed_values == (1.0, 2.5)
-    assert all(type(v) is float for v in g_bounds.allowed_values)
-    g32_bounds = node.nttp_params[1].bounds
-    assert g32_bounds is not None and g32_bounds.allowed_values == (1.0,)
-    assert type(g32_bounds.allowed_values[0]) is float
-
-    types = reg.type_map()
-    r1 = resolve_node_family(node, {"g": 1, "g32": 1}, {"x": ValueType.plain("F64")}, {}, types)
-    r2 = resolve_node_family(node, {"g": 1.0, "g32": 1.0}, {"x": ValueType.plain("F64")}, {}, types)
-    assert r1.nttp_args == r2.nttp_args
-    assert r1.nttp_args["g"] == StructuralScalar("f64", 1.0)
-    assert r1.nttp_args["g32"] == StructuralScalar("f32", 1.0)
-
-    with pytest.raises(ValueError, match="allowed_values"):
-        resolve_node_family(node, {"g": 2.0, "g32": 1.0}, {"x": ValueType.plain("F64")}, {}, types)
-
-    # Standalone coerce_structural_scalar also normalizes unvalidated ParamBounds.
-    assert coerce_structural_scalar(
-        1, "f64", bounds=ParamBounds(allowed_values=(1,)), context="standalone"
-    ) == StructuralScalar("f64", 1.0)
-
-    # Lossy integer conversions in allowed_values are rejected for both f64 and f32.
-    for kind, cpp_t, lossy in (
-        ("f64", "double", (1 << 53) + 1),
-        ("f32", "float", (1 << 24) + 1),
-    ):
-        with pytest.raises(RegistryError, match="cannot be represented exactly"):
-            load_registry_schema(
-                {
-                    "schema_version": 2,
-                    "types": [{"name": "F64", "cpp_type": "double", "kind": "builtin"}],
-                    "nodes": [
-                        {
-                            "name": "BadAllowed",
-                            "cpp_type": "app::BadAllowed",
-                            "has_state": False,
-                            "nttp_params": [
-                                {
-                                    "name": "g",
-                                    "cpp_type": cpp_t,
-                                    "type": kind,
-                                    "bounds": {"allowed_values": [lossy]},
-                                }
-                            ],
-                            "methods": [
-                                {
-                                    "kind": "compute",
-                                    "name": "compute",
-                                    "static": True,
-                                    "ports": [
-                                        {
-                                            "name": "x",
-                                            "access": "read",
-                                            "kind": "scalar",
-                                            "type": "F64",
-                                        },
-                                        {
-                                            "name": "out",
-                                            "access": "write",
-                                            "kind": "scalar",
-                                            "type": "F64",
-                                        },
-                                    ],
-                                }
-                            ],
-                        }
-                    ],
-                }
-            )
-
-
 def test_contract_extraction_preserves_literal_struct_fields_named_doc_and_cpp_header() -> None:
     """Changing literal struct fields named 'doc'/'cpp_header' fails verification; docs pass."""
 
@@ -998,7 +877,6 @@ def test_discriminated_type_args_and_struct_field_cpp_type_contracts() -> None:
                                 "name": "n",
                                 "cpp_type": "std::size_t",
                                 "type": "u64",
-                                "bounds": {"min_inc": 1},
                             }
                         ],
                     },
@@ -1037,7 +915,6 @@ def test_discriminated_type_args_and_struct_field_cpp_type_contracts() -> None:
                                 "cpp_type": "std::size_t",
                                 "type": "u64",
                                 "source": "inferred",
-                                "bounds": {"min_inc": 1},
                             }
                         ],
                         "methods": [

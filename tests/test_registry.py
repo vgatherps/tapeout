@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
@@ -10,10 +9,8 @@ import pytest
 
 from tapeout.codegen import load_registry as load_codegen_registry
 from tapeout.registry import (
-    F32_MAX,
     MethodSpec,
     NodeSpec,
-    ParamBounds,
     ParamFieldSpec,
     ParamsSpec,
     PortSpec,
@@ -146,138 +143,6 @@ def test_empty_param_struct_rejected_by_both_neutral_and_codegen() -> None:
         load_registry_schema(payload)
     with pytest.raises(RegistryError, match="non-empty list"):
         load_codegen_registry(payload)
-
-
-def test_huge_integer_in_float_bounds_and_allowed_values_raises_contextual_registry_error() -> None:
-    huge_int = 10**400
-
-    for bound_key, bound_val in (
-        ("min_inc", huge_int),
-        ("max_exc", huge_int),
-        ("allowed_values", [1.0, huge_int]),
-    ):
-        # Top-level scalar param
-        scalar_payload = _base_registry(
-            nodes=[
-                _minimal_node(
-                    "HugeScalarNode",
-                    params={
-                        "cpp_type": "double",
-                        "type": "f64",
-                        "bounds": {bound_key: bound_val},
-                    },
-                    methods=[
-                        {
-                            "kind": "init",
-                            "name": "init",
-                            "static": True,
-                            "ports": [
-                                {"name": "p", "access": "read", "kind": "param", "type": "f64"}
-                            ],
-                        }
-                    ],
-                )
-            ]
-        )
-        raw_json = json.dumps(scalar_payload)
-        with pytest.raises(RegistryError, match=r"HugeScalarNode.*overflows finite float"):
-            load_registry_schema(raw_json)
-
-        # Struct field param
-        struct_payload = _base_registry(
-            nodes=[
-                _minimal_node(
-                    "HugeStructNode",
-                    params={
-                        "cpp_type": "app::Cfg",
-                        "type": "struct",
-                        "fields": [
-                            {
-                                "name": "gain",
-                                "type": "f64",
-                                "cpp_type": "double",
-                                "bounds": {bound_key: bound_val},
-                            }
-                        ],
-                    },
-                    methods=[
-                        {
-                            "kind": "init",
-                            "name": "init",
-                            "static": True,
-                            "ports": [
-                                {"name": "cfg", "access": "read", "kind": "param", "type": "struct"}
-                            ],
-                        }
-                    ],
-                )
-            ]
-        )
-        with pytest.raises(RegistryError, match=r"HugeStructNode.*gain.*overflows finite float"):
-            load_registry_schema(struct_payload)
-
-
-def test_param_bounds_typed_dataclass_and_f32_limits() -> None:
-    payload = _base_registry(
-        nodes=[
-            _minimal_node(
-                "Bounded",
-                params={
-                    "cpp_type": "app::BoundedCfg",
-                    "type": "struct",
-                    "fields": [
-                        {
-                            "name": "scale",
-                            "type": "f32",
-                            "cpp_type": "float",
-                            "bounds": {"min_inc": 0.0, "max_inc": F32_MAX},
-                        },
-                        {
-                            "name": "mode",
-                            "type": "string",
-                            "cpp_type": "std::string",
-                            "bounds": {"non_empty": True, "allowed_values": ["fast", "safe"]},
-                        },
-                    ],
-                },
-                methods=[
-                    {
-                        "kind": "init",
-                        "name": "init",
-                        "static": True,
-                        "ports": [
-                            {"name": "cfg", "access": "read", "kind": "param", "type": "struct"}
-                        ],
-                    }
-                ],
-            )
-        ]
-    )
-    spec = load_registry_schema(payload)
-    params = spec.nodes[0].params
-    assert params is not None
-    assert params.fields[0].bounds == ParamBounds(min_inc=0.0, max_inc=F32_MAX)
-    assert params.fields[1].bounds == ParamBounds(non_empty=True, allowed_values=("fast", "safe"))
-
-    # f32 bound overflow rejected
-    overflow_payload = _base_registry(
-        nodes=[
-            _minimal_node(
-                "F32Overflow",
-                params={"cpp_type": "float", "type": "f32", "bounds": {"max_inc": 1e100}},
-                methods=[
-                    {
-                        "kind": "init",
-                        "name": "init",
-                        "static": True,
-                        "ports": [{"name": "x", "access": "read", "kind": "param", "type": "f32"}],
-                    }
-                ],
-            )
-        ]
-    )
-    with pytest.raises(RegistryError, match=r"F32Overflow.*overflows target float"):
-        load_registry_schema(overflow_payload)
 
 
 def test_value_type_uniqueness_and_struct_acyclicity() -> None:
@@ -956,7 +821,6 @@ def test_template_family_contract_schema() -> None:
                 "name": "n",
                 "cpp_type": "std::size_t",
                 "type": "u64",
-                "bounds": {"min_inc": 1},
             }
         ],
     }
@@ -975,14 +839,12 @@ def test_template_family_contract_schema() -> None:
                         "cpp_type": "std::size_t",
                         "type": "u64",
                         "source": "inferred",
-                        "bounds": {"min_inc": 1},
                     },
                     {
                         "name": "window",
                         "cpp_type": "std::size_t",
                         "type": "u64",
                         "source": "explicit",
-                        "bounds": {"min_inc": 1},
                     },
                 ],
                 methods=[
@@ -1018,7 +880,6 @@ def test_template_family_contract_schema() -> None:
                         "name": "window",
                         "cpp_type": "std::size_t",
                         "type": "u64",
-                        "bounds": {"min_inc": 1},
                     },
                 ],
                 methods=[
@@ -1051,10 +912,12 @@ def test_template_family_contract_schema() -> None:
     )
     spec = load_registry_schema(payload)
     assert spec.types[1].is_parameterized
+    assert spec.types[1].nttp_params[0].source == "explicit"
     rv = spec.nodes[0]
     assert [p.name for p in rv.inferred_nttp_params()] == ["n"]
     assert [p.name for p in rv.explicit_nttp_params()] == ["window"]
     rt = spec.nodes[1]
+    assert [p.source for p in rt.nttp_params] == ["inferred", "explicit"]
     assert [p.name for p in rt.inferred_nttp_params()] == ["n"]
     assert [p.name for p in rt.explicit_nttp_params()] == ["window"]
 
