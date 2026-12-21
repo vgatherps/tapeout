@@ -62,14 +62,12 @@ def _resolve_value_type(
 class Edge(ABC, Generic[L]):
     """Unified base class for every typed edge in a Tapeout graph.
 
-    Shared by ``Scalar[L]``, ``StructValue[L]``, and ``Tensor[Elem, Shape, L]`` with zero
-    duplication of tagging, unique naming, splitting, or ambient-graph validation.
+    Scalar and tensor constructors validate the graph and payload before attaching tags here.
     """
 
     def __init__(
         self, binding: L, graph: Graph, data: Endpoint | TagSet, *, tags: Tags | None = None
     ) -> None:
-        resolve_graph(graph)
         self._binding: Final[L] = binding
         self._graph: Graph = graph
         if tags is not None:
@@ -204,7 +202,7 @@ class NodeOutputs:
         ns_tags = graph.current_namespace_tags()
         self._tags: Tags = graph.node_state(node_id).tag_set.new_tags(ns_tags)
         self._port_cache: dict[str, Any] = {}
-        self._port_shapes: dict[str, tuple[int, ...]] = port_shapes or {}
+        self._port_shapes = port_shapes
 
     def __bool__(self) -> NoReturn:
         raise TypeError(EDGE_HAS_NO_TRUTH_VALUE)

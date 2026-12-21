@@ -24,6 +24,7 @@ from tapeout.ir.refs import ExternalRef
 from tapeout.prep import (
     GraphLoadError,
     GraphValidationError,
+    NodeRegistry,
     build_access_table_and_call_graph,
     index_registry,
     load_graph_json,
@@ -3249,29 +3250,30 @@ def test_nodecall_requires_structural_value_and_dedups_with_factory(tmp_path: Pa
     assert p_live.validated.resolved_nttp_args == p_wire.validated.resolved_nttp_args
 
 
-@pytest.mark.parametrize("split", [False, True], ids=["bundle", "split"])
-def test_generated_output_types_before_access(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, split: bool
-) -> None:
+@pytest.fixture(params=["bundle", "split"])
+def generated_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> tuple[Any, NodeRegistry]:
     import importlib
-    from types import MappingProxyType
 
-    from tapeout import EventRef, OutputRef, Tensor, event_scalar, output_scalar
     from tapeout.codegen import generate_types_code
-    from tapeout.codegen.runtime import output_tensor
-    from tapeout.ir.nodes import TensorSpec
-    from tapeout.prep import prepare_graph
 
     x_port = {"name": "x", "access": "read", "kind": "scalar", "type": "F64"}
     out = {"name": "out", "access": "write", "kind": "scalar", "type": "F64"}
     alert = {**out, "name": "alert", "kind": "event"}
     block = {**out, "name": "block", "kind": "tensor", "ndim": 1, "dims": [2]}
 
-    def compute(name: str, *outputs: dict[str, Any]) -> dict[str, Any]:
+    n = {"name": "n", "type": "u64", "cpp_type": "std::size_t"}
+    vec = {"type": "Vec", "type_args": [{"kind": "parameter", "value": "n"}]}
+    matrix = {**block, **vec, "name": "x", "access": "read", "ndim": 2, "dims": [2, 3]}
+    flat = {**block, **vec, "name": "flat", "dims": ["n"]}
+    grid = {**block, "name": "grid", "ndim": 2, "dims": [3, 2]}
+
+    def compute(name: str, *ports: dict[str, Any]) -> dict[str, Any]:
         return {
             "name": name,
             "cpp_type": name,
-            "methods": [{"kind": "compute", "name": "run", "ports": [x_port, *outputs]}],
+            "methods": [{"kind": "compute", "name": "run", "ports": ports}],
         }
 
     schema = load_registry(
@@ -3280,21 +3282,24 @@ def test_generated_output_types_before_access(
             "types": [
                 {"name": "F64", "cpp_type": "double", "kind": "builtin"},
                 {"name": "F32", "cpp_type": "float", "kind": "builtin"},
+                {"name": "Vec", "cpp_type": "Vec", "kind": "opaque", "nttp_params": [n]},
             ],
             "nodes": [
-                compute("Pass", out),
-                compute("Emit", alert),
-                compute("Split", out, alert),
-                compute("Pack", block),
-                compute("Pair", out, block),
+                compute("Sink", x_port),
+                compute("Pass", x_port, out),
+                compute("Emit", x_port, alert),
+                compute("Split", x_port, out, alert),
+                compute("Pack", x_port, block),
+                compute("Pair", x_port, out, block),
+                {**compute("Scale", x_port, out), "nttp_params": [n]},
                 {
-                    **compute("Scale", out),
-                    "nttp_params": [{"name": "n", "type": "u64", "cpp_type": "std::size_t"}],
+                    **compute("Flatten", matrix, flat, out, grid),
+                    "nttp_params": [{**n, "source": "inferred"}],
                 },
             ],
         }
     )
-    if split:
+    if request.param == "split":
         pkg = tmp_path / "_output_types_split"
         pkg.mkdir()
         (pkg / "types.py").write_text(generate_types_code(schema))
@@ -3308,11 +3313,92 @@ def test_generated_output_types_before_access(
                 sys.modules.pop(pkg.name + suffix, None)
     else:
         mod = _import_code(tmp_path, "_output_types_bundle", generate_bundle(schema))
+    return mod, index_registry(schema)
 
+
+def test_foreign_rewrap_reports_ambient_graph_first(
+    generated_outputs: tuple[Any, NodeRegistry],
+) -> None:
+    from tapeout import EventRef, OutputRef, Tensor
+    from tapeout.ir.nodes import TensorSpec
+
+    mod, _ = generated_outputs
+    with Graph() as foreign:
+        pair = mod.Pair(mod.F64.external("x"))
+        scalar, tensor = pair.out, pair.block
+
+    missing = OutputRef(pair.node_id, "missing")
+    event = EventRef(trigger=ExternalRef("x"), data=missing)
+    bad_spec = TensorSpec(ref=missing, shape=tensor.shape)
+    wrong_port = "unknown output port 'missing'"
+    wrong_family = "does not match scalar family 'F32'"
+    with foreign.namespace("invalid"):
+        for wrap, message in (
+            (lambda: mod.F64(missing, foreign), wrong_port),
+            (lambda: mod.F64(event, foreign), wrong_port),
+            (lambda: Tensor(mod.F64, foreign, spec=bad_spec), wrong_port),
+            (lambda: mod.F32(scalar.ref, foreign), wrong_family),
+            (lambda: Tensor(mod.F32, foreign, spec=tensor.spec), wrong_family),
+        ):
+            with Graph(), pytest.raises(ValueError, match="ambient"):
+                wrap()
+            with pytest.raises(TypeError, match=message):
+                wrap()
+    assert not foreign.node_state(pair.node_id).tag_set.all_tags()
+    assert mod.F64(scalar.ref, foreign).value_type == scalar.value_type
+    restored = Tensor(mod.F64, foreign, spec=tensor.spec)
+    assert restored.element_value_type == tensor.element_value_type
+
+
+@pytest.mark.parametrize("tensor_first", [False, True], ids=["scalar-first", "tensor-first"])
+def test_mixed_output_shapes(
+    generated_outputs: tuple[Any, NodeRegistry], tensor_first: bool
+) -> None:
+    from tapeout.prep import ValueTypeInfo, prepare_graph
+
+    mod, registry = generated_outputs
+    vec6 = ValueType("Vec", (("n", StructuralScalar("u64", 6)),))
+    with Graph() as g:
+        matrix = mod.Vec.external_tensor("matrix", (2, 3), n=6)
+        result = mod.Flatten(matrix)
+        if tensor_first:
+            flat, grid, scalar = result.flat, result.grid, result.out
+        else:
+            scalar, grid, flat = result.out, result.grid, result.flat
+        assert matrix.ndim == 2 and matrix.shape == (2, 3)
+        assert flat.ndim == 1 and flat.shape == (6,)
+        assert grid.ndim == 2 and grid.shape == (3, 2)
+        assert flat.element_value_type == vec6
+        assert grid.element_value_type == scalar.value_type == ValueType.plain("F64")
+        g.add_output("flat", flat)
+        g.add_output("grid", grid)
+        g.add_output("scalar", scalar)
+
+    for source in (g, load_graph_json(g.to_json())):
+        validated = prepare_graph(source, registry, require_contracts=True).validated
+        outputs = validated.node_output_types
+        assert outputs[result.node_id, "flat"] == ValueTypeInfo(vec6, (6,))
+        assert outputs[result.node_id, "grid"] == ValueTypeInfo("F64", (3, 2))
+        assert outputs[result.node_id, "out"] == ValueTypeInfo("F64", None)
+
+
+def test_generated_output_types_before_access(generated_outputs: tuple[Any, NodeRegistry]) -> None:
+    from types import MappingProxyType
+
+    from tapeout import EventRef, OutputRef, Tensor, event_scalar, output_scalar
+    from tapeout.codegen.runtime import output_tensor
+    from tapeout.ir.nodes import TensorSpec
+    from tapeout.prep import prepare_graph
+
+    mod, registry = generated_outputs
     f64 = ValueType.plain("F64")
     f32 = ValueType.plain("F32")
     with Graph() as g:
         x = mod.F64.external("x")
+        sink = mod.Sink(x)
+        with pytest.raises(TypeError, match="unknown output port 'out'"):
+            g.known_value_type(OutputRef(sink.node_id, "out"))
+
         y = mod.Pass(x)
         with g.namespace("invalid"), pytest.raises(TypeError, match="F32"):
             mod.F32(y.ref, g)
@@ -3398,7 +3484,6 @@ def test_generated_output_types_before_access(
         g.add_output("part", parts.alert)
         g.add_output("block", pair.block)
 
-    registry = index_registry(schema)
     live = prepare_graph(g, registry, require_contracts=True)
     wire = prepare_graph(load_graph_json(g.to_json()), registry, require_contracts=True)
     assert live.validated.node_output_types == wire.validated.node_output_types
