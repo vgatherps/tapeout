@@ -62,6 +62,10 @@ form. Live IR construction and [wire decoding](snapshot.py) reject the wrong kin
 Validation and dead code elimination follow both endpoints of an event, even if
 only an export uses it.
 
+Tensor dimensions, indices, slice coordinates and transpose axes must be integers
+in both [raw IR](../ir/nodes.py) and JSON. Neither accepts `True` or `1.5` as `1`.
+Typed indexing (`x[i]`) also accepts NumPy integers.
+
 `EventLogger(x.trigger_like(tick))` samples `x` when `tick` fires. An ordinary reader
 of `x` waits for `x`, not `tick`. A reader of the logger's `last` waits for the handler
 that writes it. See the [call graph tests](../../../tests/prep/test_access_table_and_call_graph.py).

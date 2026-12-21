@@ -41,6 +41,7 @@ class TensorSpec:
 
     def __post_init__(self) -> None:
         _require_endpoint(self.ref, "TensorSpec.ref")
+        _validate_positive_shape(self.shape, context="TensorSpec")
 
 
 def _require_tensor_spec(source: object, context: str) -> None:
@@ -60,6 +61,12 @@ class EventTensorSpec:
             raise TypeError(
                 f"EventTensorSpec.ref requires an EventRef, got {type(self.ref).__name__}"
             )
+        _validate_positive_shape(self.shape, context="EventTensorSpec")
+
+
+def _require_coordinate(value: int, context: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{context} must be an int (not bool), got {type(value).__name__}")
 
 
 @dataclass(frozen=True)
@@ -67,6 +74,9 @@ class DimIndex:
     """Selects a single index along an axis (removes that axis)."""
 
     index: int
+
+    def __post_init__(self) -> None:
+        _require_coordinate(self.index, "DimIndex.index")
 
 
 @dataclass(frozen=True)
@@ -76,6 +86,11 @@ class DimRange:
     start: int
     stop: int
     step: int = 1
+
+    def __post_init__(self) -> None:
+        _require_coordinate(self.start, "DimRange.start")
+        _require_coordinate(self.stop, "DimRange.stop")
+        _require_coordinate(self.step, "DimRange.step")
 
     @property
     def length(self) -> int:
@@ -134,6 +149,8 @@ class OutputDecl:
         if not isinstance(ref, EventRef):
             _require_endpoint(ref, "OutputDecl.ref")
         vt = coerce_value_type_input(type_name, context=f"output {name!r}")
+        if shape is not None:
+            _validate_positive_shape(shape, context=f"output {name!r}")
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "ref", ref)
         object.__setattr__(self, "value_type", vt)
@@ -356,7 +373,8 @@ class TensorIndex:
                 f"TensorIndex expected {len(source.shape)} indices, got {len(indices)}"
             )
         for axis, (idx, dim) in enumerate(zip(indices, source.shape, strict=True)):
-            if isinstance(idx, bool) or not (0 <= idx < dim):
+            _require_coordinate(idx, "TensorIndex index")
+            if not (0 <= idx < dim):
                 raise IndexError(f"TensorIndex {idx} out of bounds for axis {axis} (size {dim})")
         vt = coerce_value_type_input(element_type, context="TensorIndex.element_type")
         object.__setattr__(self, "source", source)
@@ -381,6 +399,7 @@ class TensorSlice:
         element_type: ValueType | str,
     ) -> None:
         _require_tensor_spec(source, "TensorSlice.source")
+        _validate_positive_shape(output_shape, context="TensorSlice output")
         vt = coerce_value_type_input(element_type, context="TensorSlice.element_type")
         object.__setattr__(self, "source", source)
         object.__setattr__(self, "dims", dims)
@@ -461,8 +480,11 @@ class TensorTranspose:
             raise ValueError(
                 f"TensorTranspose requires a 2D source tensor, got shape {source.shape}"
             )
+        for axis in axes:
+            _require_coordinate(axis, "TensorTranspose axis")
         if axes != (1, 0):
             raise ValueError(f"TensorTranspose axes must be (1, 0), got {axes}")
+        _validate_positive_shape(output_shape, context="TensorTranspose output")
         vt = coerce_value_type_input(element_type, context="TensorTranspose.element_type")
         object.__setattr__(self, "source", source)
         object.__setattr__(self, "axes", axes)

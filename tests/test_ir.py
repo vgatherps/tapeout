@@ -10,6 +10,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from tapeout.ir import (
+    DimIndex,
     DimRange,
     EventRef,
     EventTensorSpec,
@@ -153,6 +154,34 @@ def test_raw_tensor_reads_require_data_specs() -> None:
         TensorTranspose(event, (1, 0), (3, 2), "F64")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="TensorSlice.source"):
         TensorSlice(event, (DimRange(0, 1), DimRange(1, 3)), (1, 2), "F64")  # type: ignore[arg-type]
+
+
+def test_raw_tensor_shapes_reject_lossy_dimensions() -> None:
+    x = ExternalRef("x")
+    with pytest.raises(TypeError, match="TensorSpec dimensions"):
+        TensorSpec(x, (1.5,))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="EventTensorSpec dimensions"):
+        EventTensorSpec(EventRef(x, x), (True,))
+    with pytest.raises(TypeError, match="output 'y' dimensions"):
+        OutputDecl("y", x, "F64", (True,))
+
+    m = TensorSpec(x, (2, 1))
+    with pytest.raises(TypeError, match="TensorSlice output dimensions"):
+        TensorSlice(m, (DimIndex(0), DimRange(0, 1)), (True,), "F64")
+    with pytest.raises(TypeError, match="TensorTranspose output dimensions"):
+        TensorTranspose(m, (1, 0), (True, 2), "F64")
+
+
+def test_raw_tensor_coordinates_require_integers() -> None:
+    m = TensorSpec(ExternalRef("m"), (2, 3))
+    with pytest.raises(TypeError, match="TensorIndex"):
+        TensorIndex(m, (0.5, 2), "F64")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="DimIndex"):
+        DimIndex(False)
+    with pytest.raises(TypeError, match="DimRange.start"):
+        DimRange(0.5, 2)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="TensorTranspose axis"):
+        TensorTranspose(m, (True, 0), (3, 2), "F64")
 
 
 def test_square_transpose_rejects_identity_axes() -> None:

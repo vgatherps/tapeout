@@ -106,19 +106,15 @@ def _ser_link(ref: Link) -> dict[str, Any]:
     return _ser_event(ref) if isinstance(ref, EventRef) else _ser_endpoint(ref)
 
 
-def _ser_tensor_spec(spec: TensorSpec) -> dict[str, Any]:
-    return {"ref": _ser_endpoint(spec.ref), "shape": [int(d) for d in spec.shape]}
-
-
-def _ser_event_tensor_spec(spec: EventTensorSpec) -> dict[str, Any]:
-    return {"ref": _ser_event(spec.ref), "shape": [int(d) for d in spec.shape]}
+def _ser_tensor_spec(spec: TensorSpec | EventTensorSpec) -> dict[str, Any]:
+    return {"ref": _ser_link(spec.ref), "shape": list(spec.shape)}
 
 
 def _ser_dim(dim: DimSpec) -> dict[str, Any]:
     if isinstance(dim, DimIndex):
-        return {"index": int(dim.index)}
+        return {"index": dim.index}
     if isinstance(dim, DimRange):
-        return {"start": int(dim.start), "stop": int(dim.stop), "step": int(dim.step)}
+        return {"start": dim.start, "stop": dim.stop, "step": dim.step}
     raise TypeError(f"unsupported DimSpec: {dim!r}")
 
 
@@ -143,9 +139,7 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
                 for k, vs in node.aggregate_tensor_inputs
             },
             "events": {k: _ser_event(v) for k, v in node.events},
-            "tensor_events": {
-                k: _ser_event_tensor_spec(v) for k, v in node.tensor_events
-            },
+            "tensor_events": {k: _ser_tensor_spec(v) for k, v in node.tensor_events},
         }
         if node.nttp_args:
             payload["nttp_args"] = {k: v.to_wire() for k, v in node.nttp_args}
@@ -169,7 +163,7 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
         return {
             "kind": "TensorIndex",
             "source": _ser_tensor_spec(node.source),
-            "indices": [int(i) for i in node.indices],
+            "indices": list(node.indices),
             "element_type": _ser_value_type(node.element_type),
             **meta,
         }
@@ -179,7 +173,7 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             "kind": "TensorSlice",
             "source": _ser_tensor_spec(node.source),
             "dims": [_ser_dim(d) for d in node.dims],
-            "output_shape": [int(d) for d in node.output_shape],
+            "output_shape": list(node.output_shape),
             "element_type": _ser_value_type(node.element_type),
             **meta,
         }
@@ -188,7 +182,7 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
         return {
             "kind": "TensorGather",
             "sources": [_ser_endpoint(s) for s in node.sources],
-            "shape": [int(d) for d in node.shape],
+            "shape": list(node.shape),
             "element_type": _ser_value_type(node.element_type),
             **meta,
         }
@@ -197,7 +191,7 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
         return {
             "kind": "TensorReshape",
             "source": _ser_tensor_spec(node.source),
-            "shape": [int(d) for d in node.shape],
+            "shape": list(node.shape),
             "element_type": _ser_value_type(node.element_type),
             **meta,
         }
@@ -206,8 +200,8 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
         return {
             "kind": "TensorTranspose",
             "source": _ser_tensor_spec(node.source),
-            "axes": [int(a) for a in node.axes],
-            "output_shape": [int(d) for d in node.output_shape],
+            "axes": list(node.axes),
+            "output_shape": list(node.output_shape),
             "element_type": _ser_value_type(node.element_type),
             **meta,
         }
@@ -225,7 +219,7 @@ def serialize_graph(graph: Graph) -> dict[str, Any]:
             "type": _ser_value_type(ext.value_type),
         }
         if ext.shape is not None:
-            entry["shape"] = [int(d) for d in ext.shape]
+            entry["shape"] = list(ext.shape)
         externals.append(entry)
 
     nodes = []
@@ -241,7 +235,7 @@ def serialize_graph(graph: Graph) -> dict[str, Any]:
             "type": _ser_value_type(decl.value_type),
         }
         if decl.shape is not None:
-            out_entry["shape"] = [int(d) for d in decl.shape]
+            out_entry["shape"] = list(decl.shape)
         outputs.append(out_entry)
 
     trigger_groups = [
