@@ -150,6 +150,7 @@ def render_node_block(
                         "",
                         "    @_to_b.property",
                         f"    def {out.name}(self) -> {tensor_type}:",
+                        "        assert self._port_shapes is not None",
                         f"        _to_shape = self._port_shapes[{out.name!r}]",
                         f"        assert _to_b.len(_to_shape) == {len(out.dims)}",
                         f"        return self._cached_tensor({out.name!r}, {py_t}, _to_shape)",
@@ -365,31 +366,34 @@ def render_node_block(
         fn_lines.append(f"        _to_OUTPUT_TYPES_{node.name},")
     fn_lines.append("    )")
 
+    tensor_outputs = [p.name for p in ports.outputs if p.is_tensor]
+    for i, name in enumerate(tensor_outputs):
+        fn_lines.append(f"    _to_shape_{i} = _to_fam.port_shapes[{name!r}]")
+        fn_lines.append(f"    assert _to_shape_{i} is not None")
+
     if len(ports.outputs) == 0:
         fn_lines.append("    return _to.NodeOutputs(_to_g, _to_nid)")
     elif len(ports.outputs) == 1:
         only = ports.outputs[0]
         py_t = type_py_names[only.type]
         if only.kind == "tensor":
-            fn_lines.append(f"    _to_shape = _to_fam.port_shapes[{only.name!r}]")
             assert only.dims is not None
+            fn_lines.append(f"    assert _to_b.len(_to_shape_0) == {len(only.dims)}")
             fn_lines.append(
-                f"    assert _to_shape is not None and _to_b.len(_to_shape) == {len(only.dims)}"
-            )
-            fn_lines.append(
-                f"    return _to_rt.output_tensor(_to_g, _to_nid, {only.name!r}, {py_t}, _to_shape)"
+                f"    return _to_rt.output_tensor(_to_g, _to_nid, {only.name!r}, {py_t}, "
+                "_to_shape_0)"
             )
         else:
             helper = "_to.event_scalar" if only.kind == "event" else "_to.output_scalar"
             fn_lines.append(f"    return {helper}(_to_g, _to_nid, {only.name!r}, {py_t})")
-    elif any(out.kind == "tensor" for out in ports.outputs):
+    elif tensor_outputs:
         fn_lines.extend(
             [
                 f"    return {_outputs_class_name(node.name)}(",
                 "        _to_g,",
                 "        _to_nid,",
                 "        port_shapes={",
-                "            k: v for k, v in _to_fam.port_shapes.items() if v is not None",
+                *(f"            {name!r}: _to_shape_{i}," for i, name in enumerate(tensor_outputs)),
                 "        },",
                 "    )",
             ]

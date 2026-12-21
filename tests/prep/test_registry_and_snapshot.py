@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -265,6 +266,17 @@ def test_wire_rejects_wrong_link_kinds() -> None:
     ):
         with pytest.raises(GraphLoadError, match=r"nodes\.0\."):
             load_graph_dict({"schema_version": 2, "externals": [], "nodes": [node], "outputs": []})
+
+
+def test_wire_square_transpose_rejects_identity_axes() -> None:
+    g = Graph()
+    g.declare_tensor_external("m", "F32", (2, 2))
+    square = TensorSpec(ExternalRef("m"), (2, 2))
+    swap = g.add_node(TensorTranspose(square, (1, 0), (2, 2), "F32"))
+    payload = g.to_dict()
+    payload["nodes"][swap]["axes"] = [0, 1]
+    with pytest.raises(GraphLoadError, match="TensorTranspose axes"):
+        load_graph_json(json.dumps(payload))
 
 
 def test_omitted_params_vs_explicit_null_and_strict_wire_errors() -> None:

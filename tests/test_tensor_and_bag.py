@@ -9,7 +9,13 @@ import pytest
 
 from tapeout import Event, EventRef, ExternalRef, Graph, LazyBag, Tensor, Tensor1D, Tensor2D, Value
 from tapeout.ir import Tags
-from tapeout.ir.nodes import EventTensorSpec, TensorGather, TensorTranspose
+from tapeout.ir.nodes import (
+    EventTensorSpec,
+    TensorGather,
+    TensorReshape,
+    TensorSpec,
+    TensorTranspose,
+)
 from tapeout.ir.refs import OutputRef, data_of
 from tests._sample_types import Price, Tick
 
@@ -166,6 +172,19 @@ def test_bag_at_requires_one_integer_per_axis() -> None:
         bag.at(1, slice(None))  # type: ignore[arg-type]
 
 
+def test_foreign_bag_rejection_does_not_subscribe_tags() -> None:
+    foreign = Graph()
+    x = foreign.add_external("x", Price)
+    bag = LazyBag(Price, (1,), [x], foreign)
+    tags = Tags({"before"})
+    with Graph(), pytest.raises(ValueError, match="ambient"):
+        Tensor(Price, foreign, bag=bag, tags=tags)
+    tags.add("after")
+    valid = Tensor(Price, foreign, bag=bag).tag("valid")
+    foreign.add_output("out", valid)
+    assert foreign.node_state(0).tag_set.all_tags() == {"valid"}
+
+
 def test_explicit_tags_keep_both_gathers_up_to_date() -> None:
     g = Graph()
     tags = Tags()
@@ -264,6 +283,42 @@ def test_inverse_recovers_realized_rectangular_bag(materialize_first: bool) -> N
     assert g.node_count == 3
 
 
+@pytest.mark.parametrize("shape", [(1, 1), (1, 6), (2, 3), (3, 4)])
+def test_alternating_lazy_views_keep_column_major_order(shape: tuple[int, int]) -> None:
+    g = Graph()
+    indices = np.arange(np.prod(shape)).reshape(shape)
+    rows = [[g.add_external(f"x{i}", Price) for i in row] for row in indices]
+    view = Tensor.from_2d(rows)
+    for _ in range(3):
+        view = view.T.reshape(shape)
+        indices = indices.T.reshape(shape, order="F")
+        assert [[view[r, c].ref for c in range(shape[1])] for r in range(shape[0])] == [
+            [ExternalRef(f"x{i}") for i in row] for row in indices
+        ]
+    assert g.node_count == 0
+    flat = view.reshape(indices.size)
+    expected = tuple(ExternalRef(f"x{i}") for i in indices.ravel(order="F"))
+    assert _gather(flat).sources == expected
+    assert _gather(view).sources == expected
+    assert _gather(view.T).sources == tuple(ExternalRef(f"x{i}") for i in indices.flat)
+
+
+def test_recreated_views_keep_their_exports_and_pending_tags() -> None:
+    g = Graph()
+    a, b, c, d, e, f = (g.add_external(x, Price) for x in "abcdef")
+    m = Tensor.from_2d([[a, b, c], [d, e, f]])
+    m.T.reshape(6).tag("pending")
+    g.add_output("transposed", m.T.tag("first"))
+    assert g.output_name_for(m.T) == "transposed"
+    assert g.output_name_for(m.T.T) is None and g.node_count == 1
+    m.T.tag("late")
+    assert _gather(m.T.reshape(6)).sources == tuple(ExternalRef(x) for x in "abcdef")
+    assert _gather(m.T.T).sources == tuple(ExternalRef(x) for x in "adbecf")
+    assert g.node_state(0).tag_set.all_tags() == {"first", "late"}
+    assert g.node_state(1).tag_set.all_tags() == {"pending"}
+    assert not g.node_state(2).tag_set.all_tags()
+
+
 def test_transposed_order_across_consumers() -> None:
     g = Graph()
     a, b, c, d, e, f = (g.add_external(x, Price) for x in "abcdef")
@@ -290,6 +345,39 @@ def test_transposed_order_across_consumers() -> None:
         assert _gather(tensor).sources == tuple(ExternalRef(x) for x in order)
     square = Tensor.from_2d([[a, b], [d, e]])
     assert _gather(square.T).sources == tuple(ExternalRef(x) for x in "abde")
+
+
+def test_dense_reshape_boundaries() -> None:
+    g = Graph()
+    m = g.add_external_tensor("m", Price, (2, 3))
+    square = g.add_external_tensor("square", Price, (3, 3))
+    transposed: Tensor2D[Price] = Tensor(Price, g, spec=square.T.spec)
+    assert transposed.ref != data_of(square.ref)
+    assert transposed.T.spec == square.spec and transposed.T.T.spec == transposed.spec
+
+    a, b, c, d, e, f = (g.add_external(x, Price) for x in "abcdef")
+    gathered = Tensor.from_2d([[a, b], [c, d], [e, f]])
+    dense = Tensor(Price, g, spec=gathered.spec)
+    assert m.T.reshape(6).ref != m.reshape(6).ref
+    for view in (m.T, square[:, 1:], dense):
+        flat = view.reshape(6)
+        rewrapped = Tensor(Price, g, spec=flat.spec)
+        assert rewrapped.reshape(3, 2).spec == flat.reshape(3, 2).spec == view.spec
+        for result in (flat, rewrapped.reshape(2, 3)):
+            assert isinstance(result.ref, OutputRef)
+            node = g.nodes[result.ref.node_id]
+            assert isinstance(node, TensorReshape) and node.source == view.spec
+
+
+def test_dense_inverse_rejects_mismatched_shape() -> None:
+    g = Graph()
+    m = g.add_external_tensor("m", Price, (2, 3))
+    bad_flat = Tensor(Price, g, spec=TensorSpec(m.reshape(6).spec.ref, (3, 2)))
+    with pytest.raises(ValueError, match="TensorReshape shape"):
+        bad_flat.reshape(2, 3)
+    bad_swap: Tensor2D[Price] = Tensor(Price, g, spec=TensorSpec(m.T.spec.ref, (2, 3)))
+    with pytest.raises(ValueError, match="TensorTranspose shape"):
+        _ = bad_swap.T
 
 
 def test_realized_tensor_views_reshape_unsqueeze_squeeze_and_stacking() -> None:
@@ -329,6 +417,10 @@ def test_realized_tensor_views_reshape_unsqueeze_squeeze_and_stacking() -> None:
         m.reshape(4.0, 3)  # type: ignore[call-overload]
     with pytest.raises(TypeError, match="ints"):
         m.reshape(True, 12)
+    with pytest.raises(ValueError, match=">= 1"):
+        m.reshape(0, 12)
+    with pytest.raises(ValueError, match="cannot reshape"):
+        m.reshape(13)
 
     # unsqueeze & squeeze
     u0 = r1.unsqueeze(0)

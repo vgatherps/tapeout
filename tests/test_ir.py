@@ -155,6 +155,12 @@ def test_raw_tensor_reads_require_data_specs() -> None:
         TensorSlice(event, (DimRange(0, 1), DimRange(1, 3)), (1, 2), "F64")  # type: ignore[arg-type]
 
 
+def test_square_transpose_rejects_identity_axes() -> None:
+    square = TensorSpec(ExternalRef("m"), (2, 2))
+    with pytest.raises(ValueError, match="TensorTranspose axes"):
+        TensorTranspose(square, (0, 1), (2, 2), "F32")
+
+
 def test_ambient_graph_context_forbids_nesting_and_cross_graph() -> None:
     assert active_graph() is None
     with pytest.raises(RuntimeError, match="no active"):
