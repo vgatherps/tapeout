@@ -9,7 +9,7 @@ import pytest
 
 from tapeout import Event, EventRef, ExternalRef, Graph, LazyBag, Tensor, Tensor1D, Tensor2D, Value
 from tapeout.ir import Tags
-from tapeout.ir.nodes import TensorGather, TensorTranspose
+from tapeout.ir.nodes import TensorGather, TensorReshape, TensorSpec, TensorTranspose
 from tapeout.ir.refs import OutputRef, data_of
 from tests._sample_types import Price, Tick
 
@@ -282,6 +282,39 @@ def test_transposed_order_across_consumers() -> None:
     assert _gather(square.T).sources == tuple(ExternalRef(x) for x in "abde")
 
 
+def test_dense_reshape_boundaries() -> None:
+    g = Graph()
+    m = g.add_external_tensor("m", Price, (2, 3))
+    square = g.add_external_tensor("square", Price, (3, 3))
+    transposed: Tensor2D[Price] = Tensor(Price, g, spec=square.T.spec)
+    assert transposed.ref != data_of(square.ref)
+    assert transposed.T.spec == square.spec and transposed.T.T.spec == transposed.spec
+
+    a, b, c, d, e, f = (g.add_external(x, Price) for x in "abcdef")
+    gathered = Tensor.from_2d([[a, b], [c, d], [e, f]])
+    dense = Tensor(Price, g, spec=gathered.spec)
+    assert m.T.reshape(6).ref != m.reshape(6).ref
+    for view in (m.T, square[:, 1:], dense):
+        flat = view.reshape(6)
+        rewrapped = Tensor(Price, g, spec=flat.spec)
+        assert rewrapped.reshape(3, 2).spec == flat.reshape(3, 2).spec == view.spec
+        for result in (flat, rewrapped.reshape(2, 3)):
+            assert isinstance(result.ref, OutputRef)
+            node = g.nodes[result.ref.node_id]
+            assert isinstance(node, TensorReshape) and node.source == view.spec
+
+
+def test_dense_inverse_rejects_mismatched_shape() -> None:
+    g = Graph()
+    m = g.add_external_tensor("m", Price, (2, 3))
+    bad_flat = Tensor(Price, g, spec=TensorSpec(m.reshape(6).ref, (3, 2)))
+    with pytest.raises(ValueError, match="TensorReshape shape"):
+        bad_flat.reshape(2, 3)
+    bad_swap: Tensor2D[Price] = Tensor(Price, g, spec=TensorSpec(m.T.ref, (2, 3)))
+    with pytest.raises(ValueError, match="TensorTranspose shape"):
+        _ = bad_swap.T
+
+
 def test_realized_tensor_views_reshape_unsqueeze_squeeze_and_stacking() -> None:
     g = Graph()
     m = g.add_external_tensor("m", Price, (4, 3))
@@ -319,6 +352,10 @@ def test_realized_tensor_views_reshape_unsqueeze_squeeze_and_stacking() -> None:
         m.reshape(4.0, 3)  # type: ignore[call-overload]
     with pytest.raises(TypeError, match="ints"):
         m.reshape(True, 12)
+    with pytest.raises(ValueError, match=">= 1"):
+        m.reshape(0, 12)
+    with pytest.raises(ValueError, match="cannot reshape"):
+        m.reshape(13)
 
     # unsqueeze & squeeze
     u0 = r1.unsqueeze(0)

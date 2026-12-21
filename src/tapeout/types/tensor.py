@@ -400,13 +400,16 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
             endpoint, self._graph, value_type=self.element_value_type
         )
 
+    def _dense_data(self, spec: TensorSpec) -> _TensorData[Elem]:
+        return _TensorData(
+            self.element_type, self._graph, spec.shape, self.element_value_type, spec
+        )
+
     def _view_data(
         self, node: TensorSlice | TensorTranspose | TensorReshape, shape: tuple[int, ...]
     ) -> _TensorData[Elem]:
         ref = OutputRef(node_id=self._graph.add_node(node), port="value")
-        return _TensorData(
-            self.element_type, self._graph, shape, self.element_value_type, TensorSpec(ref, shape)
-        )
+        return self._dense_data(TensorSpec(ref, shape))
 
     @overload
     def __getitem__(self: Tensor[Elem, tuple[int], Any], index: SupportsIndex) -> Elem: ...
@@ -442,42 +445,47 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
     def __getitem__(self, index: Any) -> Any:
         return self._slice(index, require_contiguous=False)
 
-    def _dense_ancestor(
-        self, operation: type[TensorTranspose] | type[TensorReshape], shape: tuple[int, ...]
-    ) -> TensorSpec | None:
-        """Rewrapping a spec loses the Python view links, but the IR retains its sources."""
+    def _dense_transpose(self) -> _TensorData[Elem]:
         spec = self.spec
-        while isinstance(spec.ref, OutputRef) and spec.ref.port == "value":
+        shape = (self.shape[1], self.shape[0])
+        if isinstance(spec.ref, OutputRef) and spec.ref.port == "value":
             node = self.graph.nodes[spec.ref.node_id]
-            if not isinstance(node, operation):
-                break
-            spec = node.source
-            if spec.shape == shape:
-                return spec
-        return None
+            if isinstance(node, TensorTranspose):
+                if spec.shape != node.output_shape or shape != node.source.shape:
+                    raise ValueError(
+                        f"inconsistent TensorTranspose shape: {node.source.shape} -> "
+                        f"{node.output_shape}, got {spec.shape}"
+                    )
+                return self._dense_data(node.source)
+        return self._view_data(
+            TensorTranspose(spec, (1, 0), shape, self.element_value_type), shape
+        )
 
     @property
     def T(self: Tensor[Elem, tuple[int, int], Any]) -> Tensor[Elem, tuple[int, int], Value]:
         """Swap axes. The inverse recovers the source data, never its binding or tags."""
         if self.ndim != 2:
             raise ValueError(f"transpose requires a 2D tensor, got shape {self.shape}")
-        if self._data._transpose is not None:
-            return Tensor(_data=self._data._transpose)
-        data: _TensorData[Elem]
-        if isinstance(self._data, LazyBag):
-            data = self._data.transpose()
-        else:
-            shape = (self.shape[1], self.shape[0])
-            if source := self._dense_ancestor(TensorTranspose, shape):
-                return Tensor(self.element_type, self.graph, spec=source)
-            node = TensorTranspose(
-                source=self.spec, axes=(1, 0), output_shape=shape,
-                element_type=self.element_value_type,
-            )
-            data = self._view_data(node, shape)
-        data._transpose = self._data
-        self._data._transpose = data
+        source = self._data
+        data = source._transpose
+        if data is None:
+            data = source.transpose() if isinstance(source, LazyBag) else self._dense_transpose()
+            data._transpose = source
+            source._transpose = data
         return Tensor(_data=data)
+
+    def _dense_reshape(self, shape: tuple[int, ...]) -> _TensorData[Elem]:
+        source = self.spec
+        while isinstance(source.ref, OutputRef) and source.ref.port == "value":
+            node = self.graph.nodes[source.ref.node_id]
+            if not isinstance(node, TensorReshape):
+                break
+            if source.shape != node.shape:
+                raise ValueError(f"expected TensorReshape shape {node.shape}, got {source.shape}")
+            source = node.source
+        if shape == source.shape:
+            return self._dense_data(source)
+        return self._view_data(TensorReshape(source, shape, self.element_value_type), shape)
 
     @overload
     def reshape(self, d0: SupportsIndex, /) -> Tensor[Elem, tuple[int], Value]: ...
@@ -513,16 +521,11 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
         if shapes is not None and new_shape in shapes:
             return Tensor(_data=shapes[new_shape])
 
-        data: _TensorData[Elem]
-        if isinstance(self._data, LazyBag):
-            data = self._data.reshape(new_shape)
-        else:
-            if source := self._dense_ancestor(TensorReshape, new_shape):
-                return Tensor(self.element_type, self.graph, spec=source)
-            node = TensorReshape(
-                source=self.spec, shape=new_shape, element_type=self.element_value_type
-            )
-            data = self._view_data(node, new_shape)
+        data = (
+            self._data.reshape(new_shape)
+            if isinstance(self._data, LazyBag)
+            else self._dense_reshape(new_shape)
+        )
         if shapes is None:
             shapes = {self.shape: self._data}
             self._data._reshapes = shapes

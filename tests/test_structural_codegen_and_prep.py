@@ -1356,7 +1356,9 @@ def test_concrete_parameterized_type_preserved_through_tensor_operations(tmp_pat
     assert live_prep.validated.external_types["ext_t2"] == vec3
 
 
-def test_dense_inverse_keeps_specialization(tmp_path: Path) -> None:
+@pytest.mark.parametrize("direct_first", [False, True])
+def test_dense_inverse_keeps_specialization(tmp_path: Path, direct_first: bool) -> None:
+    from tapeout import Tensor
     from tapeout.ir.nodes import TensorReshape, TensorTranspose
     from tapeout.ir.refs import data_of
     from tapeout.prep import load_registry as load_prep_registry
@@ -1385,7 +1387,12 @@ def test_dense_inverse_keeps_specialization(tmp_path: Path) -> None:
     with Graph() as g:
         external = mod.Vec.external_tensor("m", (2, 3), n=3)
         generated = mod.PassMatrix(x=external)
-        for name, m in (("external", external), ("generated", generated)):
+        for name, m, other in (
+            ("external", external, Tensor(mod.Vec, g, spec=external.spec)),
+            ("generated", generated, mod.PassMatrix(x=external)),
+        ):
+            if direct_first:
+                direct = other.reshape(3, 2)
             linked = m.trigger_like(external)
             before = g.node_count
             t = linked.T.tag("transpose")
@@ -1406,6 +1413,24 @@ def test_dense_inverse_keeps_specialization(tmp_path: Path) -> None:
             g.add_output(name + "_transpose", first)
             g.add_output(name + "_original", second)
             g.add_output(name + "_flat", flat)
+
+            chained = flat.reshape(3, 2)
+            if not direct_first:
+                direct = other.reshape(3, 2)
+            rewrapped = Tensor(mod.Vec, g, spec=flat.spec)
+            recovered = rewrapped.reshape(2, 3)
+            assert recovered.ref == restored.ref and not recovered.is_event
+            assert recovered.element_value_type == vec3
+            for view in (flat, chained):
+                node = g.nodes[view.ref.node_id]
+                assert isinstance(node, TensorReshape) and node.source == m.spec
+            g.add_output(name + "_reshaped", chained)
+            consumer = mod.PassMatrix(x=chained)
+            g.add_output(name + "_consumer", consumer)
+            for view in (direct, rewrapped.reshape(3, 2)):
+                assert view.ref == chained.ref and view.element_value_type == vec3
+                assert g.output_name_for(view) == name + "_reshaped"
+                assert mod.PassMatrix(x=view).ref == consumer.ref
 
     registry = load_prep_registry(raw)
     live = prepare_graph(g, registry)
