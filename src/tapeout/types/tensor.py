@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Generic, Literal, Self, SupportsIndex, overload
+from typing import Any, Generic, Literal, Self, SupportsIndex, overload
 
 import numpy as np
 from typing_extensions import TypeVar
 
+from tapeout.ir.graph import Graph, resolve_graph
 from tapeout.ir.nodes import (
     DimIndex,
     TensorIndex,
@@ -29,9 +30,6 @@ from tapeout.types.slice_utils import (
     is_contiguous_col_major,
     normalize_indices,
 )
-
-if TYPE_CHECKING:
-    from tapeout.ir.graph import Graph
 
 Elem = TypeVar("Elem", covariant=True, bound=Scalar[Value])
 Shape = TypeVar("Shape", covariant=True, bound=tuple[int, ...], default=tuple[int, ...])
@@ -108,6 +106,7 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
         tags: Tags | None = None,
         element_value_type: ValueType | None = None,
     ) -> None:
+        resolve_graph(graph)
         cls_obj: object = element_type
         if not (isinstance(cls_obj, type) and issubclass(cls_obj, Scalar)):
             raise TypeError(f"Tensor element_type must be a Scalar subclass, got {element_type!r}")

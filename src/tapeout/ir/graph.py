@@ -156,7 +156,11 @@ class Graph:
         return GraphContracts(types=self._type_contracts, nodes=self._node_contracts)
 
     def known_value_type(self, ref: Link) -> ValueType | None:
-        """Return the known concrete ``ValueType`` of ``ref``'s data endpoint, if any."""
+        """Return the payload type, or ``None`` when there is no declaration to consult.
+
+        An unknown port on a generated call raises ``TypeError``, even for a call
+        that declares no outputs.
+        """
         ep = data_of(ref)
         if isinstance(ep, ExternalRef):
             ext = self._externals.get(ep.name)

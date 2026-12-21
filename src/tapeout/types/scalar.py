@@ -9,19 +9,17 @@ any generated ``Scalar`` subclass implementing ``_make_value`` / ``_make_event``
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Generic, Protocol, Self
+from typing import Generic, Protocol, Self
 
 from typing_extensions import TypeVar
 
+from tapeout.ir.graph import Graph, resolve_graph
 from tapeout.ir.nodes import FieldAccess
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link, OutputRef, data_of
 from tapeout.ir.tags import Tags
 from tapeout.registry.structural import ValueType
 from tapeout.types.edge import Edge, _resolve_value_type, make_linked_event_ref
 from tapeout.types.links import Event, External, Value
-
-if TYPE_CHECKING:
-    from tapeout.ir.graph import Graph
 
 L = TypeVar("L", covariant=True, bound=Value, default=Value)
 _ValT = TypeVar("_ValT", covariant=True, bound="Scalar[Value]")
@@ -85,6 +83,7 @@ class Scalar(Edge[L], Generic[L]):
         tags: Tags | None = None,
         value_type: ValueType | None = None,
     ) -> None:
+        resolve_graph(graph)
         self._value_type = _resolve_value_type(graph, ref, type(self).type_name(), value_type)
         super().__init__(ref, graph, tags=tags)
 

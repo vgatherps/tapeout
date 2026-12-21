@@ -12,7 +12,7 @@ In a handwritten operator, use a registered `ConstOut` template node such as `Co
 
 For a configurable constant, register `RuntimeConstantF64` or `RuntimeConstantF32` from [`constant.hpp`](../../../cpp/include/tapeout/constant.hpp). These are ordinary parameterized nodes. Two calls with the same default can [load different values](../prep/README.md#runtime-parameter-identity) on the same compiled board. Reuse the returned edge to share an assignment.
 
-A generated factory declares the concrete type of every output when it adds the node, even if you never access that output. Rewrapping an output recovers its type, including template arguments. For example, `F32(y.ref, graph)` raises `TypeError` if `y` is an `F64` result. [Structural codegen tests](../../../tests/test_structural_codegen_and_prep.py) cover rewrapping and graph preparation.
+A generated factory declares every output’s concrete type before you access it. Each tensor output has its own shape, which can differ from the input shape. Rewrapping an output recovers its type, including template arguments. An unknown port or a wrong type such as `F32(y.ref, graph)` for an `F64` result raises `TypeError`. Inside `with Graph()`, using a different graph raises `ValueError` first. [Structural codegen tests](../../../tests/test_structural_codegen_and_prep.py) cover rewrapping and graph preparation.
 
 For a commutative operator, convert literals first, then call `a, b = tapeout.order(lhs, rhs)` in the handwritten function before `Add(a=a, b=b)`. This lets `a + b` and `b + a` share a node. `commutative=True` controls reflected dispatch only.
 
