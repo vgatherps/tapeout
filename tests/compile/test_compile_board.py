@@ -166,6 +166,50 @@ def test_end_to_end_generated_dsl_to_compiled_board_live_and_wire(tmp_path: Path
         )
 
 
+def test_overlapping_groups_propagate_repeated_and_nested_copies(tmp_path: Path) -> None:
+    m = import_generated_basic_module(tmp_path)
+    registry = load_registry_schema(REGISTRY_PATH)
+    with Graph() as g:
+        x = m.F64.external("x")
+        a = m.Unit.external("a")
+        b = m.Unit.external("b")
+        g.add_trigger_group("xa", [x, a])
+        g.add_trigger_group("xb", [x, b])
+
+        # Index the actual buffers, not the lazy bags that index straight back to x.
+        inner: Tensor[Any, tuple[int]] = Tensor(m.F64, g, spec=Tensor.from_1d([x, x]).spec)
+        nested: Tensor[Any, tuple[int]] = Tensor(
+            m.F64, g, spec=Tensor.from_1d([inner[1], inner[0], inner[1]]).spec
+        )
+        last_a = m.EventLogger(nested[0].trigger_like(a))
+        last_b = m.EventLogger(nested[1].trigger_like(b))
+        samples = Tensor.from_1d([last_a, nested[2], last_b])
+        g.add_output("inner", inner)
+        g.add_output("nested", nested)
+        g.add_output("samples", samples.trigger_like(x))
+
+    run = build_server(tmp_path, compile_board(g, registry))
+    inner_out = {"cmd": "get_output", "name": "inner"}
+    nested_out = {"cmd": "get_output", "name": "nested"}
+    samples_out = {"cmd": "get_event", "name": "samples"}
+    check_transcript(
+        run,
+        ({"cmd": "set_external", "name": "x", "value": 3}, {}),
+        ({"cmd": "set_external", "name": "a", "value": None}, {}),
+        ({"cmd": "set_external", "name": "b", "value": None}, {}),
+        ({"cmd": "call_group_main_only", "name": "xa"}, {}),
+        (inner_out, {"data": [3, 3]}),
+        (nested_out, {"data": [3, 3, 3]}),
+        (samples_out, {"data": [3, 3, 0], "fired": True}),
+        # b is still pending. Its handler must read the new copy, not the one from xa.
+        ({"cmd": "set_external", "name": "x", "value": 8}, {}),
+        ({"cmd": "call_group_main_only", "name": "xb"}, {}),
+        (inner_out, {"data": [8, 8]}),
+        (nested_out, {"data": [8, 8, 8]}),
+        (samples_out, {"data": [3, 8, 8], "fired": True}),
+    )
+
+
 def test_external_plain_and_sampled_exports(tmp_path: Path) -> None:
     """The same buffer can be exported with its own trigger, no trigger, or another one."""
     m = import_generated_basic_module(tmp_path)
