@@ -156,6 +156,19 @@ def test_bag_at_requires_one_integer_per_axis() -> None:
         bag.at(1, slice(None))  # type: ignore[arg-type]
 
 
+def test_foreign_bag_rejection_does_not_subscribe_tags() -> None:
+    foreign = Graph()
+    x = foreign.add_external("x", Price)
+    bag = LazyBag(Price, (1,), [x], foreign)
+    tags = Tags({"before"})
+    with Graph(), pytest.raises(ValueError, match="ambient"):
+        Tensor(Price, foreign, bag=bag, tags=tags)
+    tags.add("after")
+    valid = Tensor(Price, foreign, bag=bag).tag("valid")
+    foreign.add_output("out", valid)
+    assert foreign.node_state(0).tag_set.all_tags() == {"valid"}
+
+
 def test_explicit_tags_keep_both_gathers_up_to_date() -> None:
     g = Graph()
     tags = Tags()
