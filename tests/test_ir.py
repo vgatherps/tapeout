@@ -20,6 +20,7 @@ from tapeout.ir import (
     TensorIndex,
     TensorReshape,
     TensorSpec,
+    TensorTranspose,
     active_graph,
     encode_wire_json,
     resolve_graph,
@@ -113,6 +114,12 @@ def test_external_ref_and_node_invariant_validation() -> None:
         TensorReshape(source=spec, shape=(3,), element_type="F32")
     with pytest.raises(IndexError, match="out of bounds"):
         TensorIndex(source=spec, indices=(2,), element_type="F32")
+
+
+def test_square_transpose_rejects_identity_axes() -> None:
+    square = TensorSpec(ExternalRef("m"), (2, 2))
+    with pytest.raises(ValueError, match="TensorTranspose axes"):
+        TensorTranspose(square, (0, 1), (2, 2), "F32")
 
 
 def test_ambient_graph_context_forbids_nesting_and_cross_graph() -> None:

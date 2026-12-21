@@ -46,187 +46,126 @@ def render_type_class(
         "    def type_name(cls) -> _to_b.str:",
         f"        return {spec.name!r}",
         "",
+    ]
+
+    # Constructor overloads belong on the concrete class. An inherited __init__
+    # loses the specialized self type when mypy infers the link kind from a ref.
+    for receiver, source in (
+        (f"self: {cls}[_to.External]", "_to_scalar._ScalarSource[_to.External]"),
+        (f"self: {cls}[_to.Event]", "_to.EventRef | _to_scalar._ScalarSource[_to.Event]"),
+        (f"self: {cls}[_to.Value]", "_to.Endpoint | _to_scalar._ScalarSource[_to.Value]"),
+    ):
+        lines.extend([
+            "    @_to_overload",
+            "    def __init__(",
+            f"        {receiver},",
+            f"        ref: {source},",
+            "        graph: _to.Graph,",
+            "        **options: _to_Unpack[_to_scalar._ScalarOptions],",
+            "    ) -> None: ...",
+            "",
+        ])
+    lines.extend([
+        "    def __init__(",
+        f"        self: {cls}[_to.Value],",
+        "        ref: _to.Link | _to_scalar._ScalarSource[_to.Value],",
+        "        graph: _to.Graph,",
+        "        **options: _to_Unpack[_to_scalar._ScalarOptions],",
+        "    ) -> None:",
+        "        _to_source = _to_scalar._ScalarSource.from_ref(ref)",
+        "        _to.Scalar.__init__(self, _to_source, graph, **options)",
+        "",
         "    @_to_b.classmethod",
         "    def _make_value(",
-        "        cls,",
-        "        ref: _to.Link,",
-        "        graph: _to.Graph,",
-        "        *,",
-        "        tags: _to_Tags | None = None,",
-        "        value_type: _to_ValueType | None = None,",
+        "        cls, ref: _to.Endpoint, graph: _to.Graph,",
+        "        **options: _to_Unpack[_to_scalar._ScalarOptions],",
         f"    ) -> {cls}[_to.Value]:",
-        "        return cls(ref, graph, tags=tags, value_type=value_type)",
+        "        return cls(ref, graph, **options)",
         "",
         "    @_to_b.classmethod",
         "    def _make_event(",
-        "        cls,",
-        "        ref: _to.EventRef,",
-        "        graph: _to.Graph,",
-        "        *,",
-        "        tags: _to_Tags | None = None,",
-        "        value_type: _to_ValueType | None = None,",
+        "        cls, ref: _to.EventRef, graph: _to.Graph,",
+        "        **options: _to_Unpack[_to_scalar._ScalarOptions],",
         f"    ) -> {cls}[_to.Event]:",
-        f'        return _to_cast("{cls}[_to.Event]", cls(',
-        "            ref, graph, tags=tags, value_type=value_type",
-        "        ))",
-    ]
+        "        return cls(ref, graph, **options)",
+        "",
+        "    @_to_overload",
+        f"    def split(self: {cls}[_to.Event]) -> {cls}[_to.Event]: ...",
+        "",
+        "    @_to_overload",
+        f"    def split(self) -> {cls}[_to.Value]: ...",
+        "",
+        f"    def split(self) -> {cls}[_to.Value]:",
+        "        return _to_b.type(self)(",
+        "            self._split_source(), self._graph, value_type=self._value_type",
+        "        )",
+        "",
+        f"    def trigger_like(self, event_source: _to.EventEdge) -> {cls}[_to.Event]:",
+        "        return _to_b.type(self)(",
+        "            self._linked_source(event_source), self._graph, value_type=self._value_type",
+        "        )",
+    ])
 
+    param_sig: list[str] = []
+    dict_entries: list[str] = []
+    forward_kwargs: list[str] = []
+    for param in spec.nttp_params:
+        py_type = "_to_Any" if param.is_struct else PARAM_PYTHON_TYPE[param.type]
+        param_sig.append(f"        {param.name}: {py_type},")
+        dict_entries.append(f"{param.name!r}: {param.name}")
+        forward_kwargs.append(f"{param.name}={param.name}")
     if spec.is_parameterized:
-        param_sig: list[str] = []
-        dict_entries: list[str] = []
-        forward_kwargs: list[str] = []
-        for np_spec in spec.nttp_params:
-            py_t = "_to_Any" if np_spec.is_struct else PARAM_PYTHON_TYPE[np_spec.type]
-            param_sig.append(f"        {np_spec.name}: {py_t},")
-            dict_entries.append(f"{np_spec.name!r}: {np_spec.name}")
-            forward_kwargs.append(f"{np_spec.name}={np_spec.name}")
-        args_dict = "{" + ", ".join(dict_entries) + "}"
-        fwd_str = ", ".join(forward_kwargs)
-        lines.extend(
-            [
-                "",
-                f"    def trigger_like(self, event_source: _to.EventEdge) -> {cls}[_to.Event]:",
-                f'        return _to_cast("{cls}[_to.Event]", _to_b.type(self)(',
-                "            _to.make_linked_event_ref(self, event_source),",
-                "            self._graph,",
-                "            value_type=self._value_type,",
-                "        ))",
-                "",
-                "    @_to_b.classmethod",
-                "    def external(",
-                "        cls,",
-                "        name: _to_b.str,",
-                "        *,",
-                *param_sig,
-                "        graph: _to.Graph | None = None,",
-                f"    ) -> {cls}[_to.External]:",
-                "        _to_g = _to.resolve_graph(graph)",
-                "        _to_vt = _to_rt.build_parameterized_type(",
-                f"            cls._to_type_spec, {args_dict}",
-                "        )",
-                "        _to_rt.record_contracts(_to_g, _to_TYPE_CONTRACTS[cls.type_name()])",
-                "        _to_g.declare_scalar_external(name, _to_vt)",
-                "        _to_ext = _to.ExternalRef(name)",
-                f'        return _to_cast("{cls}[_to.External]", cls(',
-                "            _to.EventRef(trigger=_to_ext, data=_to_ext),",
-                "            _to_g,",
-                "            value_type=_to_vt,",
-                "        ))",
-                "",
-                "    @_to_b.classmethod",
-                "    def _make_external_tensor(",
-                "        cls,",
-                "        name: _to_b.str,",
-                "        shape: _to_b.tuple[_to_b.int, ...],",
-                "        graph: _to.Graph,",
-                "        /,",
-                "        *,",
-                *param_sig,
-                "    ) -> _to.Tensor[",
-                f"        {cls}[_to.Value], _to_b.tuple[_to_b.int, ...], _to.External",
-                "    ]:",
-                "        _to_vt = _to_rt.build_parameterized_type(",
-                f"            cls._to_type_spec, {args_dict}",
-                "        )",
-                "        _to_rt.record_contracts(graph, _to_TYPE_CONTRACTS[cls.type_name()])",
-                "        _to_decl = graph.declare_tensor_external(name, _to_vt, shape)",
-                "        assert _to_decl.shape is not None",
-                "        _to_ext = _to.ExternalRef(name)",
-                "        return _to.Tensor(",
-                "            cls,",
-                "            graph,",
-                "            spec=_to_rt.TensorSpec(",
-                "                ref=_to.EventRef(trigger=_to_ext, data=_to_ext),",
-                "                shape=_to_decl.shape,",
-                "            ),",
-                "            element_value_type=_to_vt,",
-                "        )",
-                "",
-                "    @_to_b.classmethod",
-                "    def external_tensor(",
-                "        cls,",
-                "        name: _to_b.str,",
-                "        shape: _to_b.tuple[_to_b.int, ...],",
-                "        *,",
-                *param_sig,
-                "        graph: _to.Graph | None = None,",
-                "    ) -> _to.Tensor[",
-                f"        {cls}[_to.Value], _to_b.tuple[_to_b.int, ...], _to.External",
-                "    ]:",
-                "        return cls._make_external_tensor(",
-                f"            name, shape, _to.resolve_graph(graph), {fwd_str}",
-                "        )",
-            ]
-        )
+        value_type = [
+            "        _to_vt: _to_ValueType = _to_rt.build_parameterized_type(",
+            "            cls._to_type_spec, {" + ", ".join(dict_entries) + "}",
+            "        )",
+        ]
     else:
-        lines.extend(
-            [
-                "",
-                "    @_to_b.classmethod",
-                "    def _make_external(",
-                "        cls, name: _to_b.str, graph: _to.Graph",
-                f"    ) -> {cls}[_to.External]:",
-                "        _to_rt.record_contracts(graph, _to_TYPE_CONTRACTS[cls.type_name()])",
-                "        _to_vt = _to_ValueType.plain(cls.type_name())",
-                "        graph.declare_scalar_external(name, _to_vt)",
-                "        _to_ext = _to.ExternalRef(name)",
-                f'        return _to_cast("{cls}[_to.External]", cls(',
-                "            _to.EventRef(trigger=_to_ext, data=_to_ext),",
-                "            graph,",
-                "            value_type=_to_vt,",
-                "        ))",
-                "",
-                f"    def trigger_like(self, event_source: _to.EventEdge) -> {cls}[_to.Event]:",
-                f'        return _to_cast("{cls}[_to.Event]", _to_b.type(self)(',
-                "            _to.make_linked_event_ref(self, event_source),",
-                "            self._graph,",
-                "            value_type=self._value_type,",
-                "        ))",
-                "",
-                "    @_to_b.classmethod",
-                "    def external(",
-                "        cls, name: _to_b.str, *, graph: _to.Graph | None = None",
-                f"    ) -> {cls}[_to.External]:",
-                "        return cls._make_external(name, _to.resolve_graph(graph))",
-                "",
-                "    @_to_b.classmethod",
-                "    def _make_external_tensor(",
-                "        cls,",
-                "        name: _to_b.str,",
-                "        shape: _to_b.tuple[_to_b.int, ...],",
-                "        graph: _to.Graph,",
-                "        /,",
-                "    ) -> _to.Tensor[",
-                f"        {cls}[_to.Value], _to_b.tuple[_to_b.int, ...], _to.External",
-                "    ]:",
-                "        _to_rt.record_contracts(graph, _to_TYPE_CONTRACTS[cls.type_name()])",
-                "        _to_vt = _to_ValueType.plain(cls.type_name())",
-                "        _to_decl = graph.declare_tensor_external(name, _to_vt, shape)",
-                "        assert _to_decl.shape is not None",
-                "        _to_ext = _to.ExternalRef(name)",
-                "        return _to.Tensor(",
-                "            cls,",
-                "            graph,",
-                "            spec=_to_rt.TensorSpec(",
-                "                ref=_to.EventRef(trigger=_to_ext, data=_to_ext),",
-                "                shape=_to_decl.shape,",
-                "            ),",
-                "            element_value_type=_to_vt,",
-                "        )",
-                "",
-                "    @_to_b.classmethod",
-                "    def external_tensor(",
-                "        cls,",
-                "        name: _to_b.str,",
-                "        shape: _to_b.tuple[_to_b.int, ...],",
-                "        *,",
-                "        graph: _to.Graph | None = None,",
-                "    ) -> _to.Tensor[",
-                f"        {cls}[_to.Value], _to_b.tuple[_to_b.int, ...], _to.External",
-                "    ]:",
-                "        return cls._make_external_tensor(name, shape, _to.resolve_graph(graph))",
-            ]
-        )
+        value_type = ["        _to_vt = _to_ValueType.plain(cls.type_name())"]
+        lines.extend([
+            "",
+            "    @_to_b.classmethod",
+            "    def _make_external(",
+            "        cls, name: _to_b.str, graph: _to.Graph",
+            f"    ) -> {cls}[_to.External]:",
+            "        return cls.external(name, graph=graph)",
+        ])
+
+    tensor_type = f"_to.Tensor[{cls}[_to.Value], _to_D, _to.External]"
+    lines.extend([
+        "",
+        "    @_to_b.classmethod",
+        "    def external(",
+        "        cls, name: _to_b.str, *,",
+        *param_sig,
+        "        graph: _to.Graph | None = None,",
+        f"    ) -> {cls}[_to.External]:",
+        "        _to_g = _to.resolve_graph(graph)",
+        *value_type,
+        "        _to_rt.record_contracts(_to_g, _to_TYPE_CONTRACTS[cls.type_name()])",
+        "        _to_source = _to_scalar._ScalarSource.declare(_to_g, name, _to_vt)",
+        "        return cls(_to_source, _to_g)",
+        "",
+        "    @_to_b.classmethod",
+        "    def _make_external_tensor(",
+        "        cls, name: _to_b.str, shape: _to_D, graph: _to.Graph, /,",
+        *(["        *,", *param_sig] if param_sig else []),
+        f"    ) -> {tensor_type}:",
+        *value_type,
+        "        _to_rt.record_contracts(graph, _to_TYPE_CONTRACTS[cls.type_name()])",
+        "        return _to.Tensor._declare_external(cls, graph, name, shape, _to_vt)",
+        "",
+        "    @_to_b.classmethod",
+        "    def external_tensor(",
+        "        cls, name: _to_b.str, shape: _to_D, *,",
+        *param_sig,
+        "        graph: _to.Graph | None = None,",
+        f"    ) -> {tensor_type}:",
+        "        return cls._make_external_tensor(",
+        "            name, shape, _to.resolve_graph(graph),",
+        *(f"            {kw}," for kw in forward_kwargs),
+        "        )",
+    ])
 
     for field in spec.fields:
         field_py_type = type_py_names[field.type]
@@ -271,7 +210,6 @@ def generate_types_code(
     has_struct_type_nttp = any(
         np.is_struct for t in registry.types for np in t.nttp_params
     )
-    needs_overload = resolved_magic is not None and resolved_magic.needs_overload
 
     header: list[str] = [
         '"""Generated Tapeout value types — DO NOT EDIT."""',
@@ -283,13 +221,12 @@ def generate_types_code(
         if has_struct_type_nttp:
             typing_lines.append("from typing import Any as _to_Any")
         typing_lines.append("from typing import Generic as _to_Generic")
-        typing_lines.append("from typing import cast as _to_cast")
-        if needs_overload:
-            typing_lines.append("from typing import overload as _to_overload")
+        typing_lines.append("from typing import Unpack as _to_Unpack")
+        typing_lines.append("from typing import overload as _to_overload")
         local_lines = [
             "import tapeout as _to",
             "import tapeout.codegen.runtime as _to_rt",
-            "from tapeout.ir.tags import Tags as _to_Tags",
+            "import tapeout.types.scalar as _to_scalar",
             "from tapeout.registry.structural import ValueType as _to_ValueType",
         ]
         header.extend(
@@ -309,6 +246,7 @@ def generate_types_code(
         body_preamble.append(
             '_to_L = _to_TypeVar("_to_L", covariant=True, bound=_to.Value, default=_to.Value)'
         )
+        body_preamble.append('_to_D = _to_TypeVar("_to_D", bound=_to_b.tuple[_to_b.int, ...])')
 
     body_blocks = ["\n".join(body_preamble)]
     for spec in registry.types:

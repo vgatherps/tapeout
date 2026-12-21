@@ -2,63 +2,81 @@
 
 from __future__ import annotations
 
-from typing import Generic
+from typing import Generic, Unpack, overload
 
 from typing_extensions import TypeVar
 
 from tapeout import (
+    Endpoint,
     Event,
     EventEdge,
     EventRef,
     External,
-    ExternalRef,
     Graph,
     Link,
     Scalar,
     StructValue,
     Value,
-    make_linked_event_ref,
     resolve_graph,
 )
-from tapeout.ir.tags import Tags
-from tapeout.registry.structural import ValueType
+from tapeout.types.scalar import _ScalarOptions, _ScalarSource
 
 L = TypeVar("L", covariant=True, bound=Value, default=Value)
 
 
 class Price(Scalar[L], Generic[L]):
-    """Example user-defined domain scalar type (as emitted by codegen)."""
+    @overload
+    def __init__(
+        self: Price[Event], ref: EventRef, graph: Graph, **opts: Unpack[_ScalarOptions]
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: Price[Value], ref: Endpoint, graph: Graph, **opts: Unpack[_ScalarOptions]
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self, ref: _ScalarSource[L], graph: Graph, **opts: Unpack[_ScalarOptions]
+    ) -> None: ...
+
+    def __init__(
+        self: Price[Value],
+        ref: Link | _ScalarSource[Value],
+        graph: Graph,
+        **opts: Unpack[_ScalarOptions],
+    ) -> None:
+        super().__init__(_ScalarSource.from_ref(ref), graph, **opts)
 
     @classmethod
     def _make_value(
-        cls,
-        ref: Link,
-        graph: Graph,
-        *,
-        tags: Tags | None = None,
-        value_type: ValueType | None = None,
+        cls, ref: Endpoint, graph: Graph, **opts: Unpack[_ScalarOptions]
     ) -> Price[Value]:
-        return Price(ref, graph, tags=tags, value_type=value_type)
+        return Price(ref, graph, **opts)
 
     @classmethod
     def _make_event(
-        cls,
-        ref: EventRef,
-        graph: Graph,
-        *,
-        tags: Tags | None = None,
-        value_type: ValueType | None = None,
+        cls, ref: EventRef, graph: Graph, **opts: Unpack[_ScalarOptions]
     ) -> Price[Event]:
-        return Price(ref, graph, tags=tags, value_type=value_type)
+        return Price(ref, graph, **opts)
 
     @classmethod
     def _make_external(cls, name: str, graph: Graph) -> Price[External]:
-        graph.declare_scalar_external(name, cls.type_name())
-        ext = ExternalRef(name)
-        return Price(EventRef(trigger=ext, data=ext), graph)
+        return Price(_ScalarSource.declare(graph, name, cls.type_name()), graph)
+
+    @overload
+    def split(self: Price[Event]) -> Price[Event]: ...
+
+    @overload
+    def split(self) -> Price[Value]: ...
+
+    def split(self) -> Price[Value]:
+        return Price(self._split_source(), self._graph, value_type=self._value_type)
 
     def trigger_like(self, event_source: EventEdge) -> Price[Event]:
-        return Price(make_linked_event_ref(self, event_source), self._graph)
+        return Price(
+            self._linked_source(event_source), self._graph, value_type=self._value_type
+        )
 
     @classmethod
     def external(cls, name: str, *, graph: Graph | None = None) -> Price[External]:
@@ -66,73 +84,113 @@ class Price(Scalar[L], Generic[L]):
 
 
 class Tick(Scalar[L], Generic[L]):
-    """Example user-defined event/unit scalar type (as emitted by codegen)."""
+    @overload
+    def __init__(
+        self: Tick[Event], ref: EventRef, graph: Graph, **opts: Unpack[_ScalarOptions]
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: Tick[Value], ref: Endpoint, graph: Graph, **opts: Unpack[_ScalarOptions]
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self, ref: _ScalarSource[L], graph: Graph, **opts: Unpack[_ScalarOptions]
+    ) -> None: ...
+
+    def __init__(
+        self: Tick[Value],
+        ref: Link | _ScalarSource[Value],
+        graph: Graph,
+        **opts: Unpack[_ScalarOptions],
+    ) -> None:
+        super().__init__(_ScalarSource.from_ref(ref), graph, **opts)
 
     @classmethod
     def _make_value(
-        cls,
-        ref: Link,
-        graph: Graph,
-        *,
-        tags: Tags | None = None,
-        value_type: ValueType | None = None,
+        cls, ref: Endpoint, graph: Graph, **opts: Unpack[_ScalarOptions]
     ) -> Tick[Value]:
-        return Tick(ref, graph, tags=tags, value_type=value_type)
+        return Tick(ref, graph, **opts)
 
     @classmethod
     def _make_event(
-        cls,
-        ref: EventRef,
-        graph: Graph,
-        *,
-        tags: Tags | None = None,
-        value_type: ValueType | None = None,
+        cls, ref: EventRef, graph: Graph, **opts: Unpack[_ScalarOptions]
     ) -> Tick[Event]:
-        return Tick(ref, graph, tags=tags, value_type=value_type)
+        return Tick(ref, graph, **opts)
 
     @classmethod
     def _make_external(cls, name: str, graph: Graph) -> Tick[External]:
-        graph.declare_scalar_external(name, cls.type_name())
-        ext = ExternalRef(name)
-        return Tick(EventRef(trigger=ext, data=ext), graph)
+        return Tick(_ScalarSource.declare(graph, name, cls.type_name()), graph)
+
+    @overload
+    def split(self: Tick[Event]) -> Tick[Event]: ...
+
+    @overload
+    def split(self) -> Tick[Value]: ...
+
+    def split(self) -> Tick[Value]:
+        return Tick(self._split_source(), self._graph, value_type=self._value_type)
 
     def trigger_like(self, event_source: EventEdge) -> Tick[Event]:
-        return Tick(make_linked_event_ref(self, event_source), self._graph)
+        return Tick(
+            self._linked_source(event_source), self._graph, value_type=self._value_type
+        )
 
 
 class OrderBookLevel(StructValue[L], Generic[L]):
-    """Example user-defined C++ struct type exposing typed field projections."""
+    @overload
+    def __init__(
+        self: OrderBookLevel[Event], ref: EventRef, graph: Graph, **opts: Unpack[_ScalarOptions]
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: OrderBookLevel[Value], ref: Endpoint, graph: Graph, **opts: Unpack[_ScalarOptions]
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self, ref: _ScalarSource[L], graph: Graph, **opts: Unpack[_ScalarOptions]
+    ) -> None: ...
+
+    def __init__(
+        self: OrderBookLevel[Value],
+        ref: Link | _ScalarSource[Value],
+        graph: Graph,
+        **opts: Unpack[_ScalarOptions],
+    ) -> None:
+        super().__init__(_ScalarSource.from_ref(ref), graph, **opts)
 
     @classmethod
     def _make_value(
-        cls,
-        ref: Link,
-        graph: Graph,
-        *,
-        tags: Tags | None = None,
-        value_type: ValueType | None = None,
+        cls, ref: Endpoint, graph: Graph, **opts: Unpack[_ScalarOptions]
     ) -> OrderBookLevel[Value]:
-        return OrderBookLevel(ref, graph, tags=tags, value_type=value_type)
+        return OrderBookLevel(ref, graph, **opts)
 
     @classmethod
     def _make_event(
-        cls,
-        ref: EventRef,
-        graph: Graph,
-        *,
-        tags: Tags | None = None,
-        value_type: ValueType | None = None,
+        cls, ref: EventRef, graph: Graph, **opts: Unpack[_ScalarOptions]
     ) -> OrderBookLevel[Event]:
-        return OrderBookLevel(ref, graph, tags=tags, value_type=value_type)
+        return OrderBookLevel(ref, graph, **opts)
 
     @classmethod
     def _make_external(cls, name: str, graph: Graph) -> OrderBookLevel[External]:
-        graph.declare_scalar_external(name, cls.type_name())
-        ext = ExternalRef(name)
-        return OrderBookLevel(EventRef(trigger=ext, data=ext), graph)
+        return OrderBookLevel(_ScalarSource.declare(graph, name, cls.type_name()), graph)
+
+    @overload
+    def split(self: OrderBookLevel[Event]) -> OrderBookLevel[Event]: ...
+
+    @overload
+    def split(self) -> OrderBookLevel[Value]: ...
+
+    def split(self) -> OrderBookLevel[Value]:
+        return OrderBookLevel(self._split_source(), self._graph, value_type=self._value_type)
 
     def trigger_like(self, event_source: EventEdge) -> OrderBookLevel[Event]:
-        return OrderBookLevel(make_linked_event_ref(self, event_source), self._graph)
+        return OrderBookLevel(
+            self._linked_source(event_source), self._graph, value_type=self._value_type
+        )
 
     @property
     def bid(self) -> Price:

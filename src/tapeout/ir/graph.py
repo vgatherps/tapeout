@@ -18,7 +18,6 @@ from tapeout.ir.nodes import (
     TensorIndex,
     TensorReshape,
     TensorSlice,
-    TensorSpec,
     TensorTranspose,
 )
 from tapeout.ir.refs import EventRef, ExternalRef, Link, OutputRef, data_of
@@ -416,7 +415,7 @@ class Graph:
     # ------------------------------------------------------------------
 
     def add_external[E: Edge[External]](
-        self, name: str, external_type: ExternalFactory[E]
+        self, name: str, external_type: type[ExternalFactory[E]]
     ) -> E:
         """Declare a typed scalar external input for any generated type."""
         from tapeout.types.scalar import Scalar
@@ -431,7 +430,7 @@ class Graph:
         self,
         /,
         name: str,
-        element_type: ScalarFactory[E],
+        element_type: type[ScalarFactory[E]],
         shape: tuple[int],
         **nttp_args: Any,
     ) -> Tensor[E, tuple[int], External]: ...
@@ -441,7 +440,7 @@ class Graph:
         self,
         /,
         name: str,
-        element_type: ScalarFactory[E],
+        element_type: type[ScalarFactory[E]],
         shape: tuple[int, int],
         **nttp_args: Any,
     ) -> Tensor[E, tuple[int, int], External]: ...
@@ -450,7 +449,7 @@ class Graph:
     def add_external_tensor[E: Scalar[Value]](
         self,
         name: str,
-        element_type: ScalarFactory[E],
+        element_type: type[ScalarFactory[E]],
         shape: tuple[int],
         /,
         **nttp_args: Any,
@@ -460,7 +459,7 @@ class Graph:
     def add_external_tensor[E: Scalar[Value]](
         self,
         name: str,
-        element_type: ScalarFactory[E],
+        element_type: type[ScalarFactory[E]],
         shape: tuple[int, int],
         /,
         **nttp_args: Any,
@@ -503,14 +502,8 @@ class Graph:
                 f"add_external_tensor received unexpected template arg(s) "
                 f"{sorted(nttp_args)} for non-parameterized type {element_type.type_name()!r}"
             )
-        decl = self.declare_tensor_external(name, ValueType.plain(element_type.type_name()), shape)
-        assert decl.shape is not None
-        ext_ref = ExternalRef(name=name)
-        return Tensor(
-            element_type,
-            self,
-            spec=TensorSpec(ref=EventRef(trigger=ext_ref, data=ext_ref), shape=decl.shape),
-            element_value_type=decl.value_type,
+        return Tensor._declare_external(
+            element_type, self, name, shape, ValueType.plain(element_type.type_name())
         )
 
     def add_output(self, name: str, value: Edge[Value]) -> OutputDecl:
@@ -524,12 +517,8 @@ class Graph:
             raise ValueError("cannot register an output from a different Graph")
 
         if isinstance(value, Tensor):
-            spec = value.materialize()
             return self.add_output_ref(
-                name,
-                spec.ref,
-                type_name=value.element_value_type,
-                shape=spec.shape,
+                name, value.ref, type_name=value.element_value_type, shape=value.shape
             )
 
         from tapeout.types.scalar import Scalar
@@ -555,6 +544,7 @@ class Graph:
     def add_trigger_group(self, name: str, externals: Sequence[Edge[External]]) -> None:
         """Register a named trigger group from typed external handles."""
         from tapeout.types.edge import Edge
+        from tapeout.types.links import External
 
         names: list[str] = []
         for ext in externals:
@@ -566,13 +556,11 @@ class Graph:
                 raise ValueError(
                     f"trigger group {name!r} received an external handle from a different Graph"
                 )
-            if not ext.is_external:
+            if not isinstance(ext._binding, External):
                 raise TypeError(
                     f"trigger group {name!r} requires external handles, got non-external edge"
                 )
-            endpoint = data_of(ext.ref)
-            assert isinstance(endpoint, ExternalRef)
-            names.append(endpoint.name)
+            names.append(ext._binding.trigger.name)
         self.declare_trigger_group(name, names)
 
     def to_dict(self) -> dict[str, Any]:

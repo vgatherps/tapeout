@@ -644,11 +644,12 @@ def build() -> Graph:
         assert (late + px).ref == (px + late).ref
         assert (late - early).ref != (early - late).ref
 
-        # Tied data sources retain their own triggers when reordered.
+        # Equal payloads stay in caller order, regardless of the trigger.
         x, y = early.trigger_like(other), early.trigger_like(px)
-        assert order(y, x)[0] is x
+        assert order(y, x)[0] is y
         assert order(x, y)[0] is x
-        assert order(x, early)[0] is early
+        assert order(x, early)[0] is x
+        assert (x + late).ref == (late + y).ref == total.ref
 
         # Non-commutative reflected `-` swaps operands `(lhs, self)`
         d1 = px - 2.0

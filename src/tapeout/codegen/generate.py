@@ -54,8 +54,6 @@ def generate_bundle(
     has_types = bool(registry.types)
     has_struct_type_nttp = any(np.is_struct for t in registry.types for np in t.nttp_params)
     has_nodes = bool(resolved)
-    needs_data_of = any(bool(ports.scalar_inputs) for _, ports in resolved)
-    needs_overload = resolved_magic is not None and resolved_magic.needs_overload
 
     header: list[str] = [
         '"""Generated Tapeout types, params, and node factories — DO NOT EDIT."""',
@@ -79,8 +77,7 @@ def generate_bundle(
         stdlib_imports.append("from typing import Any as _to_Any")
     if has_types:
         stdlib_imports.append("from typing import Generic as _to_Generic")
-        stdlib_imports.append("from typing import cast as _to_cast")
-    if needs_overload:
+        stdlib_imports.append("from typing import Unpack as _to_Unpack")
         stdlib_imports.append("from typing import overload as _to_overload")
     if stdlib_imports:
         header.append("")
@@ -100,10 +97,8 @@ def generate_bundle(
         local_imports.append("import tapeout as _to")
     if has_types or has_nodes or param_structs:
         local_imports.append("import tapeout.codegen.runtime as _to_rt")
-    if needs_data_of:
-        local_imports.append("from tapeout.ir.refs import data_of as _to_data_of")
     if has_types:
-        local_imports.append("from tapeout.ir.tags import Tags as _to_Tags")
+        local_imports.append("import tapeout.types.scalar as _to_scalar")
         local_imports.append("from tapeout.registry.structural import ValueType as _to_ValueType")
     if local_imports:
         header.append("")
@@ -114,6 +109,7 @@ def generate_bundle(
         preamble.append(
             '_to_L = _to_TypeVar("_to_L", covariant=True, bound=_to.Value, default=_to.Value)'
         )
+        preamble.append('_to_D = _to_TypeVar("_to_D", bound=_to_b.tuple[_to_b.int, ...])')
 
     body_blocks = ["\n".join(preamble)]
     all_exports: list[str] = ["REGISTRY_HASH"]

@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Generic, NoReturn, Self
+from typing import TYPE_CHECKING, Any, Final, Generic, NoReturn, Self, overload
 
 from typing_extensions import TypeVar
 
 from tapeout.ir.graph import resolve_graph
-from tapeout.ir.refs import EventRef, ExternalRef, Link, data_node_id, data_of
-from tapeout.ir.tags import Tags
+from tapeout.ir.refs import Endpoint, EventRef, Link, data_node_id
+from tapeout.ir.tags import Tags, TagSet
 from tapeout.registry.structural import ValueType
 from tapeout.types.links import Event, External, Value
 
@@ -45,10 +45,10 @@ def ensure_same_graph(*edges: Edge[Value]) -> Graph:
 
 
 def _resolve_value_type(
-    graph: Graph, ref: Link | None, family: str, explicit: ValueType | None
+    graph: Graph, ref: Endpoint, family: str, explicit: ValueType | None
 ) -> ValueType:
     """Resolve a scalar or tensor element against its payload before attaching tags."""
-    known = graph.known_value_type(ref) if ref is not None else None
+    known = graph.known_value_type(ref)
     if known is not None and explicit is not None and known != explicit:
         raise TypeError(
             f"value_type {str(explicit)!r} does not match backing graph type {str(known)!r}"
@@ -59,41 +59,28 @@ def _resolve_value_type(
     return resolved
 
 
-def make_linked_event_ref(target: Edge[Value], event_source: Edge[Event]) -> EventRef:
-    """Validate ``event_source`` is an event on the same graph and build a linked ``EventRef``."""
-    ensure_same_graph(target, event_source)
-    src_ref = event_source.ref
-    if isinstance(src_ref, EventRef):
-        trigger = src_ref.trigger
-    elif isinstance(src_ref, ExternalRef):
-        trigger = src_ref
-    else:
-        raise TypeError(
-            "trigger_like() requires an event or external edge, got an untriggered OutputRef"
-        )
-    return EventRef(trigger=trigger, data=data_of(target.ref))
-
-
 class Edge(ABC, Generic[L]):
     """Unified base class for every typed edge in a Tapeout graph.
 
     Scalar and tensor constructors validate the graph and payload before attaching tags here.
     """
 
-    def __init__(self, ref: Link | None, graph: Graph, *, tags: Tags | None = None) -> None:
-        self._ref: Link | None = ref
+    def __init__(
+        self, binding: L, graph: Graph, data: Endpoint | TagSet, *, tags: Tags | None = None
+    ) -> None:
+        self._binding: Final[L] = binding
         self._graph: Graph = graph
         if tags is not None:
             self._tags: Tags = tags
-        elif ref is not None:
-            node_id = data_node_id(ref)
+        elif isinstance(data, TagSet):
+            self._tags = data.new_tags(graph.current_namespace_tags())
+        else:
+            node_id = data_node_id(data)
             if node_id is not None:
                 ns_tags = graph.current_namespace_tags()
                 self._tags = graph.node_state(node_id).tag_set.new_tags(ns_tags)
             else:
                 self._tags = Tags()
-        else:
-            self._tags = Tags(graph.current_namespace_tags())
 
     def __bool__(self) -> NoReturn:
         raise TypeError(EDGE_HAS_NO_TRUTH_VALUE)
@@ -105,10 +92,30 @@ class Edge(ABC, Generic[L]):
         raise TypeError(EDGE_HAS_NO_EQUALITY)
 
     @property
+    @abstractmethod
+    def _to_data(self) -> Endpoint:
+        """Return the payload, materializing it if necessary."""
+
+    @property
     def ref(self) -> Link:
-        if self._ref is None:
-            raise RuntimeError("Edge has no materialized ref yet; call materialize() first")
-        return self._ref
+        return self._binding._link(self._to_data)
+
+    def _to_event_ref(self: Edge[Event]) -> EventRef:
+        return self._binding._link(self._to_data)
+
+    def _require_event(self, context: str) -> Event:
+        if not isinstance(self._binding, Event):
+            raise TypeError(f"{context} requires an event or external edge")
+        return self._binding
+
+    def _linked_binding(self, source: Edge[Event]) -> Event:
+        ensure_same_graph(self, source)
+        return Event(source._require_event("trigger_like()").trigger)
+
+    def _split_binding(self) -> Value:
+        if isinstance(self._binding, External):
+            return Event(self._binding.trigger)
+        return self._binding
 
     @property
     def graph(self) -> Graph:
@@ -117,27 +124,27 @@ class Edge(ABC, Generic[L]):
     @property
     def is_event(self) -> bool:
         """True if this edge carries a trigger (event output, trigger_like, or external)."""
-        return isinstance(self._ref, (EventRef, ExternalRef))
+        return isinstance(self._binding, Event)
 
     @property
     def is_external(self) -> bool:
         """True if this edge refers directly to a graph external input."""
-        if isinstance(self._ref, ExternalRef):
-            return True
-        return (
-            isinstance(self._ref, EventRef)
-            and isinstance(self._ref.trigger, ExternalRef)
-            and self._ref.trigger == self._ref.data
-        )
+        return isinstance(self._binding, External)
 
     @classmethod
     @abstractmethod
     def type_name(cls) -> str:
         """Canonical registry type name (e.g. 'F64', 'Price', 'Tensor')."""
 
+    @overload
+    def split(self: Edge[Event]) -> Edge[Event]: ...
+
+    @overload
+    def split(self) -> Edge[Value]: ...
+
     @abstractmethod
-    def split(self) -> Self:
-        """Create a fresh handle to the same underlying edge with independent Tags."""
+    def split(self) -> Edge[Value]:
+        """Keep the payload and any trigger, but not tags or group membership."""
 
     def tag(self, name: str) -> Self:
         """Attach a tag to this reference (fluent)."""
@@ -154,7 +161,7 @@ class Edge(ABC, Generic[L]):
 
     def unique_name(self, name: str) -> Self:
         """Attach a globally unique name to the producing node and register this handle."""
-        node_id = data_node_id(self.ref)
+        node_id = data_node_id(self._to_data)
         if node_id is None:
             raise ValueError("cannot assign unique_name() to an external input")
         self._graph.register_unique_name(node_id, name, handle=self)
@@ -162,7 +169,7 @@ class Edge(ABC, Generic[L]):
 
     def get_unique_names(self) -> tuple[str, ...]:
         """Return all unique names registered on this edge's producing node."""
-        node_id = data_node_id(self._ref) if self._ref is not None else None
+        node_id = data_node_id(self._to_data)
         if node_id is None:
             return ()
         return self._graph.unique_names_for_node(node_id)
@@ -214,7 +221,9 @@ class NodeOutputs:
     def node_id(self) -> int:
         return self._node_id
 
-    def _cached_scalar[S: Scalar[Value]](self, port: str, scalar_type: ScalarFactory[S]) -> S:
+    def _cached_scalar[S: Scalar[Value]](
+        self, port: str, scalar_type: type[ScalarFactory[S]]
+    ) -> S:
         cached: S | None = self._port_cache.get(port)
         if cached is not None:
             return cached
@@ -226,7 +235,7 @@ class NodeOutputs:
         return handle
 
     def _cached_event_scalar[E: Scalar[Event]](
-        self, port: str, scalar_type: EventScalarFactory[E]
+        self, port: str, scalar_type: type[EventScalarFactory[E]]
     ) -> E:
         cached: E | None = self._port_cache.get(port)
         if cached is not None:
@@ -239,19 +248,17 @@ class NodeOutputs:
         self._port_cache[port] = handle
         return handle
 
-    def _cached_tensor[S: Scalar[Value]](
-        self, port: str, element_type: ScalarFactory[S]
-    ) -> Tensor[S]:
-        cached: Tensor[S] | None = self._port_cache.get(port)
+    def _cached_tensor[S: Scalar[Value], D: tuple[int, ...]](
+        self, port: str, element_type: type[ScalarFactory[S]], shape: D
+    ) -> Tensor[S, D]:
+        cached: Tensor[S, D] | None = self._port_cache.get(port)
         if cached is not None:
             return cached
         from tapeout.ir.nodes import TensorSpec
         from tapeout.ir.refs import OutputRef
         from tapeout.types.tensor import Tensor
 
-        assert self._port_shapes is not None
-        shape = self._port_shapes[port]
-        handle = Tensor(
+        handle: Tensor[S, D] = Tensor(
             element_type,
             self._graph,
             spec=TensorSpec(ref=OutputRef(node_id=self._node_id, port=port), shape=shape),

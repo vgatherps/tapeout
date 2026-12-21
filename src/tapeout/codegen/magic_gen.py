@@ -62,7 +62,6 @@ class ResolvedOpMethod:
 @dataclass(frozen=True)
 class ResolvedMagicSpec:
     methods_by_type: dict[str, tuple[ResolvedOpMethod, ...]]
-    needs_overload: bool
 
 
 def _unique_ordered(items: list[str]) -> list[str]:
@@ -84,7 +83,6 @@ def resolve_magic_spec(registry: RegistrySpec, magic: MagicSpec) -> ResolvedMagi
     )
 
     methods_by_type: dict[str, tuple[ResolvedOpMethod, ...]] = {}
-    needs_overload = False
 
     for owner_type, methods in magic.types.items():
         if owner_type not in type_map:
@@ -156,9 +154,6 @@ def resolve_magic_spec(registry: RegistrySpec, magic: MagicSpec) -> ResolvedMagi
                     )
                 )
 
-            if len(resolved_overloads) > 1:
-                needs_overload = True
-
             resolved_methods.append(
                 ResolvedOpMethod(
                     name=method.name,
@@ -175,10 +170,7 @@ def resolve_magic_spec(registry: RegistrySpec, magic: MagicSpec) -> ResolvedMagi
         if resolved_methods:
             methods_by_type[owner_type] = tuple(resolved_methods)
 
-    return ResolvedMagicSpec(
-        methods_by_type=methods_by_type,
-        needs_overload=needs_overload,
-    )
+    return ResolvedMagicSpec(methods_by_type=methods_by_type)
 
 
 def _validate_method_names(

@@ -1,4 +1,4 @@
-"""Covariant link-kind marker hierarchy: External < Event < Value.
+"""Immutable edge bindings: External < Event < Value.
 
 - ``Value``: any graph edge (plain node output, event, or external).
 - ``Event``: any edge carrying an event trigger (event output, ``trigger_like``, or external).
@@ -13,14 +13,34 @@ default ``Value``:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 
+from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link
+
+
+@dataclass(frozen=True, slots=True)
 class Value:
-    """Base link kind: any readable graph value edge."""
+    """Plain data has no trigger."""
+
+    def _link(self, data: Endpoint) -> Link:
+        return data
 
 
+PLAIN = Value()
+
+
+@dataclass(frozen=True, slots=True)
 class Event(Value):
-    """Event link kind: an edge that carries a trigger alongside its value."""
+    """An event can sample any payload on the same graph."""
+
+    trigger: Endpoint
+
+    def _link(self, data: Endpoint) -> EventRef:
+        return EventRef(self.trigger, data)
 
 
+@dataclass(frozen=True, slots=True)
 class External(Event):
-    """External link kind: a graph external input (always carries an event trigger)."""
+    """A declaration supplies the endpoint used for both payload and trigger."""
+
+    trigger: ExternalRef

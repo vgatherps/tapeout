@@ -404,9 +404,10 @@ def test_generate_bundle_from_real_cpp_basic_registry(tmp_path: Path) -> None:
 
         alert = m.ThresholdAlert(threshold=thresh, value=summed).tag("risk").unique_name("alert_0")
         logged = m.EventLogger(alert.alert)
-        # Raw ExternalRef is also accepted on event ports (consistent with Edge.is_event)
         raw_px = m.F64(ExternalRef("px"), g)
-        _ = m.EventLogger(log=raw_px)
+        assert m.Add(a=raw_px, b=thresh).ref == summed.ref
+        with pytest.raises(TypeError, match="requires an event or external"):
+            m.EventLogger(log=raw_px)
 
         # Counter uses exact C++ param port name `initial`
         counted = m.Counter(trigger=tick, new_value=px, initial=1.5)
@@ -450,6 +451,116 @@ def test_generate_bundle_from_real_cpp_basic_registry(tmp_path: Path) -> None:
     assert add_node["definition"] == "Add"
     assert add_node["inputs"]["a"] == {"ext": "px"}
     assert add_node["inputs"]["b"] == {"node": 0, "port": "output"}
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["bundle", "split"])
+def test_generated_external_event_roles(tmp_path: Path, split: bool) -> None:
+    registry = json.loads(BASIC_REGISTRY_PATH.read_text())
+    registry["types"].append({
+        "name": "Vec", "kind": "opaque", "cpp_type": "Vec",
+        "nttp_params": [{"name": "n", "type": "u64", "cpp_type": "std::size_t"}],
+    })
+    block = {
+        "name": "block", "access": "write", "kind": "tensor", "type": "F64",
+        "ndim": 2, "dims": [2, 3],
+    }
+    row = {**block, "name": "row", "ndim": 1, "dims": [3]}
+    for name, outputs in (("Pack", [block]), ("Pair", [row, block])):
+        ports = [{"name": "x", "access": "read", "kind": "scalar", "type": "F64"}, *outputs]
+        registry["nodes"].append({
+            "name": name, "cpp_type": name, "methods": [{**_COMPUTE, "ports": ports}],
+        })
+    source = tmp_path / "registry.json"
+    source.write_text(json.dumps(registry))
+    target = tmp_path / ("bindings" if split else "bindings.py")
+    codegen_cli([str(source), "--split-dir" if split else "-o", str(target)])
+    client = tmp_path / "client.py"
+    valid = """from typing import assert_type
+from bindings import Add, EventLogger, F64, Pack, Pair, ThresholdAlert, Vec
+from tapeout import Event, EventRef, External, ExternalRef, Graph, Tensor, Tensor1D, Tensor2D, Value
+
+g = Graph()
+x = F64.external("x", graph=g)
+clock = F64.external("clock", graph=g)
+split = x.split()
+linked = x.trigger_like(x)
+pair = EventRef(ExternalRef("x"), ExternalRef("x"))
+rewrapped = F64(pair, g)
+bare = F64(ExternalRef("x"), g)
+assert_type(x, F64[External])
+assert_type(split, F64[Event])
+assert_type(linked, F64[Event])
+assert_type(rewrapped, F64[Event])
+assert_type(bare, F64[Value])
+assert_type(EventLogger(split), F64[Value])
+assert EventLogger(x).ref == EventLogger(rewrapped).ref == EventLogger(split).ref
+on_clock = x.trigger_like(clock)
+assert EventLogger(on_clock).ref != EventLogger(x).ref
+assert EventLogger(on_clock.trigger_like(x)).ref == EventLogger(x).ref
+total = Add(a=split, b=linked)
+assert total.ref == Add(a=x, b=bare).ref
+assert_type(total.split(), F64[Value])
+assert_type(ThresholdAlert(value=x, threshold=split).alert.split(), F64[Event])
+m = F64.external_tensor("m", (2, 3), graph=g)
+plain = m.T.T
+sampled = plain.trigger_like(x).trigger_like(clock)
+assert_type(m, Tensor2D[F64, External])
+assert_type(m.split(), Tensor2D[F64, Event])
+assert_type(plain.split(), Tensor2D[F64, Value])
+assert_type(sampled.split(), Tensor2D[F64, Event])
+assert_type(Pack(x).T.T, Tensor2D[F64, Value])
+assert_type(Pair(x).block.T.T, Tensor2D[F64, Value])
+assert_type(Pair(x).row, Tensor1D[F64, Value])
+assert_type(Tensor.from_1d([x]), Tensor1D[F64[Value], Value])
+assert_type(Tensor.from_1d([on_clock])[0], F64[Value])
+assert_type(Tensor.from_2d([[on_clock, split]]), Tensor2D[F64[Value], Value])
+mixed = Tensor.from_2d([[x, on_clock, total], [total, split, x]])
+assert_type(mixed, Tensor2D[F64[Value], Value])
+assert_type(Tensor.from_2d([(x, on_clock), (total, split)]), Tensor2D[F64[Value], Value])
+assert_type(Tensor.from_2d([[x], [x]]), Tensor2D[F64[Value], Value])
+assert_type(mixed.trigger_like(clock).T[0, 1], F64[Value])
+assert Add(a=mixed[0, 1], b=x).ref == Add(a=x, b=x).ref
+vec = Vec.external("price", n=5, graph=g)
+prices = Tensor.from_1d([vec, vec.trigger_like(x)])
+assert_type(prices.trigger_like(clock)[0], Vec[Value])
+assert prices[1].value_type == vec.value_type
+v = Vec.external_tensor("vec", (2, 3), n=5, graph=g)
+assert_type(v.T.T, Tensor2D[Vec, Value])
+assert_type(v.split(), Tensor2D[Vec, Event])
+assert v.split().element_value_type == v.T.T.element_value_type == v.element_value_type
+g.add_trigger_group("originals", [x, m, v])
+"""
+    invalid = [
+        ("EventLogger(total.split())", "arg-type"),
+        ("EventLogger(bare)", "arg-type"),
+        ("EventLogger(mixed.trigger_like(clock)[0, 1])", "arg-type"),
+        ("x.trigger_like(prices[0])", "arg-type"),
+        ("x.trigger_like(plain)", "arg-type"),
+        ("m.trigger_like(bare)", "arg-type"),
+        *((f'g.add_trigger_group("bad", [{member}])', "list-item") for member in (
+            "x.split()", "linked", "rewrapped", "F64(pair, g)", "F64(x.ref, g)", "bare",
+            "F64[External](pair, g)", "m.split()", "v.split()",
+            "plain", "m.reshape(2, 3)", "m.trigger_like(m)", "Tensor(F64, g, spec=m.spec)",
+        )),
+    ]
+    client.write_text(valid + "\n".join(line for line, _ in invalid))
+    check = subprocess.run(
+        [sys.executable, "-m", "mypy", "--strict", str(tmp_path)],
+        text=True, capture_output=True,
+    )
+    errors = [line for line in check.stdout.splitlines() if ": error:" in line]
+    assert check.returncode == 1 and len(errors) == len(invalid), check.stdout + check.stderr
+    for number, ((_, code), error) in enumerate(
+        zip(invalid, errors, strict=True), start=valid.count("\n") + 1
+    ):
+        assert f"client.py:{number}: error:" in error and f"[{code}]" in error, check.stdout
+
+    runtime = [valid, "import pytest"]
+    for line, code in invalid:
+        message = "requires external handles" if code == "list-item" else "requires an event"
+        runtime.append(f"with pytest.raises(TypeError, match={message!r}):\n    {line}")
+    client.write_text("\n".join(runtime))
+    subprocess.run([sys.executable, str(client)], check=True)
 
 
 def test_generated_bundle_split_empty_and_shadowing_pass_strict_mypy_and_ruff(
