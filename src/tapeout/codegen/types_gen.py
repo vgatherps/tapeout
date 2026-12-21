@@ -38,6 +38,7 @@ def render_type_class(
         f"class {cls}({base}, _to_Generic[_to_L]):",
         f"    {docstring_literal(doc)}",
         "",
+        "    _to_contracts: _to_rt.TypeContracts",
         "    _to_type_spec = _to_rt.load_type_spec(",
         f"        {_format_type_spec_payload(spec)}",
         "    )",
@@ -142,7 +143,7 @@ def render_type_class(
         f"    ) -> {cls}[_to.External]:",
         "        _to_g = _to.resolve_graph(graph)",
         *value_type,
-        "        _to_rt.record_contracts(_to_g, _to_TYPE_CONTRACTS[cls.type_name()])",
+        "        _to_g._record_contracts(cls._to_contracts)",
         "        _to_source = _to_scalar._ScalarSource.declare(_to_g, name, _to_vt)",
         "        return cls(_to_source, _to_g)",
         "",
@@ -152,7 +153,7 @@ def render_type_class(
         *(["        *,", *param_sig] if param_sig else []),
         f"    ) -> {tensor_type}:",
         *value_type,
-        "        _to_rt.record_contracts(graph, _to_TYPE_CONTRACTS[cls.type_name()])",
+        "        graph._record_contracts(cls._to_contracts)",
         "        return _to.Tensor._declare_external(cls, graph, name, shape, _to_vt)",
         "",
         "    @_to_b.classmethod",
@@ -174,10 +175,7 @@ def render_type_class(
                 "",
                 "    @_to_b.property",
                 f"    def {field.name}(self) -> {field_py_type}:",
-                "        _to_rt.record_contracts(",
-                "            self._graph,",
-                f"            _to_TYPE_CONTRACTS[{field.type!r}],",
-                "        )",
+                f"        self._graph._record_contracts({field_py_type}._to_contracts)",
                 f"        return self._field({field.name!r}, {field_py_type})",
             ]
         )
@@ -189,11 +187,13 @@ def render_type_class(
 
 
 def render_type_contracts_block(registry: RegistrySpec) -> str:
-    """Render module-level precomputed transitive value-family contract closure."""
-    lines = ["_to_TYPE_CONTRACTS = _to_rt.precompute_type_contracts(("]
+    """Share the generated classes' type declarations with all factories."""
+    lines = ["_to_TYPE_SPECS, _to_TYPE_CONTRACTS = _to_rt.precompute_type_contracts(("]
     for spec in registry.types:
         lines.append(f"    {spec.python_name}._to_type_spec,")
     lines.append("))")
+    for spec in registry.types:
+        lines.append(f"{spec.python_name}._to_contracts = _to_TYPE_CONTRACTS[{spec.name!r}]")
     return "\n".join(lines)
 
 

@@ -375,9 +375,25 @@ def test_contract_verification_catches_reordered_params_and_ignores_unrelated_ad
         )
     msg = str(exc_info.value)
     assert "Template contract mismatch: value family 'Matrix'" in msg
-    assert "parameter 0: expected rows (u64), found cols (u64)" in msg
-    assert "parameter 1: expected cols (u64), found rows (u64)" in msg
+    assert "nttp_params[0].name: expected 'rows', found 'cols'" in msg
+    assert "nttp_params[1]" not in msg
     assert "regenerate Python bindings" in msg
+
+
+def test_contract_reports_first_changed_field_even_when_other_declarations_drift() -> None:
+    raw = _matrix_and_rolling_registry()
+    rolling = load_registry_schema(raw).nodes[0]
+    contracts = GraphContracts(nodes={rolling.name: extract_node_contract(rolling)})
+    raw["nodes"][0]["always_live"] = True
+    raw["nodes"][0]["methods"][0]["name"] = "run"
+    updated = load_registry_schema(raw)
+
+    with pytest.raises(ContractMismatchError) as exc_info:
+        verify_family_contracts(contracts, updated, used_types=(), used_nodes=(rolling.name,))
+    msg = str(exc_info.value)
+    assert "node family 'RollingVector'" in msg
+    assert "always_live: expected False, found True" in msg
+    assert "methods" not in msg
 
 
 def test_registry_schema_rejects_lossy_integer_literal_type_arg() -> None:
@@ -878,7 +894,10 @@ def test_contract_extraction_preserves_literal_struct_fields_named_doc_and_cpp_h
         )
 
         # Literal struct field changes on 'doc' or 'cpp_header' MUST fail verification.
-        for mutated, expected_val in ((reg_lit_doc_changed, "2"), (reg_lit_hdr_changed, "20")):
+        for mutated, expected_diff in (
+            (reg_lit_doc_changed, "doc.value: expected 1, found 2"),
+            (reg_lit_hdr_changed, "cpp_header.value: expected 10, found 20"),
+        ):
             with pytest.raises(ContractMismatchError) as exc_info:
                 verify_family_contracts(
                     c,
@@ -886,7 +905,8 @@ def test_contract_extraction_preserves_literal_struct_fields_named_doc_and_cpp_h
                     used_types=("Tagged", "F64"),
                     used_nodes=("UseLiteralMeta",),
                 )
-            assert expected_val in str(exc_info.value)
+            path = "methods[0].ports[0].type_args[0].value.value"
+            assert f"{path}.{expected_diff}" in str(exc_info.value)
 
 
 def test_dataclass_implementing_mapping_uses_declared_fields() -> None:
@@ -1120,10 +1140,14 @@ def test_discriminated_type_args_and_struct_field_cpp_type_contracts() -> None:
 
     # Field cpp_type drift (std::size_t -> std::uint64_t) is caught by contract verification.
     reg_u64 = _make_reg(window_cpp_type="std::uint64_t")
-    with pytest.raises(ContractMismatchError, match="field 'window' cpp_type"):
+    with pytest.raises(ContractMismatchError) as exc_info:
         verify_family_contracts(
             rt_contracts, reg_u64, used_types=("Vec", "CfgBuf"), used_nodes=("Mix",)
         )
+    assert (
+        "nttp_params[0].fields[0].cpp_type: expected 'std::size_t', found 'std::uint64_t'"
+        in str(exc_info.value)
+    )
 
     # Signed zero drift (-0.0 -> +0.0) in a literal struct type_arg is caught by verification.
     reg_pos_zero = _make_reg(
@@ -1138,9 +1162,14 @@ def test_discriminated_type_args_and_struct_field_cpp_type_contracts() -> None:
             },
         }
     )
-    with pytest.raises(ContractMismatchError, match="type_args"):
-        verify_family_contracts(
-            rt_contracts, reg_pos_zero, used_types=("Vec", "CfgBuf"), used_nodes=("Mix",)
+    for recorded in (contracts, rt_contracts):
+        with pytest.raises(ContractMismatchError) as exc_info:
+            verify_family_contracts(
+                recorded, reg_pos_zero, used_types=("Vec", "CfgBuf"), used_nodes=("Mix",)
+            )
+        assert (
+            "methods[0].ports[2].type_args[0].value.value.scale.value: expected -0.0, found 0.0"
+            in str(exc_info.value)
         )
 
     # Bare legacy type_args, extra fields, and mismatched scalar/struct kinds are all rejected.

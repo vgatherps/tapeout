@@ -1830,8 +1830,35 @@ def test_stale_bindings_detected_against_reordered_registry_and_unrelated_additi
             prepare_graph(target, reordered_reg)
         msg = str(exc_info.value)
         assert "Template contract mismatch: value family 'Matrix'" in msg
-        assert "parameter 0: expected rows (u64), found cols (u64)" in msg
-        assert "parameter 1: expected cols (u64), found rows (u64)" in msg
+        assert "nttp_params[0].name: expected 'rows', found 'cols'" in msg
+        assert "regenerate Python bindings" in msg
+
+
+def test_stale_runtime_param_contract_prevents_rounding_an_exact_integer(tmp_path: Path) -> None:
+    from tapeout.prep import prepare_graph
+
+    raw = _structural_registry_dict()
+    mod = _import_code(tmp_path, "bias_f64", generate_bundle(raw))
+    original = index_registry(load_registry(raw))
+    with Graph() as graph:
+        x = mod.F64.external("x")
+        y = mod.ScaleAndBias(x=x, scale=1.0, bias=16_777_217)
+        graph.add_output("y", y)
+
+    scale = next(n for n in raw["nodes"] if n["name"] == "ScaleAndBias")
+    scale["params"] = {"cpp_type": "float", "type": "f32"}
+    scale["methods"][0]["ports"][0]["type"] = "f32"
+    changed = index_registry(load_registry(raw))
+
+    for target in (graph, load_graph_json(graph.to_json())):
+        prepared = prepare_graph(target, original)
+        call = prepared.validated.snapshot.nodes[y.ref.node_id]
+        assert isinstance(call, NodeCall) and call.params == 16_777_217.0
+        with pytest.raises(GraphValidationError) as exc_info:
+            prepare_graph(target, changed)
+        msg = str(exc_info.value)
+        assert "node family 'ScaleAndBias'" in msg
+        assert "methods[0].ports[0].type: expected 'f64', found 'f32'" in msg
         assert "regenerate Python bindings" in msg
 
 
@@ -1964,8 +1991,9 @@ def test_bbo_external_records_transitive_field_contracts_and_detects_nested_drif
     for g in (g_scalar, g_tensor):
         for target in (g, load_graph_json(g.to_json())):
             for strict in (False, True):
-                with pytest.raises(GraphValidationError, match="Level"):
+                with pytest.raises(GraphValidationError, match="Level") as exc_info:
                     prepare_graph(target, mutated_reg, require_contracts=strict)
+                assert "fields[1].type: expected 'F64', found 'F32'" in str(exc_info.value)
 
 
 def test_dataclass_as_dict_helper_ignored_in_external_live_and_wire_prep(
@@ -2452,6 +2480,60 @@ def test_precomputed_contracts_share_type_table_and_detect_independent_binding_c
             mod_v2.Pair.external("p2")
 
 
+def test_rejected_binding_batch_reserves_neither_node_nor_transitive_types(tmp_path: Path) -> None:
+    from tapeout.prep import prepare_graph
+
+    def registry(version: str, member: str) -> dict[str, Any]:
+        return {
+            "schema_version": 2,
+            "types": [
+                {"name": "F64", "cpp_type": "double", "kind": "builtin"},
+                {"name": "Detail", "cpp_type": f"{version}::Detail", "kind": "opaque"},
+                {
+                    "name": "Pair",
+                    "cpp_type": "Pair",
+                    "kind": "struct",
+                    "fields": [{"name": "first", "type": member}],
+                },
+            ],
+            "nodes": [
+                {
+                    "name": "MakePair",
+                    "cpp_type": f"{version}::MakePair",
+                    "methods": [
+                        {
+                            "kind": "compute",
+                            "name": "make",
+                            "ports": [
+                                {
+                                    "name": "out", "access": "write",
+                                    "kind": "scalar", "type": "Pair",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+
+    raw = registry("A", "F64")
+    a = _import_code(tmp_path, "pair_a", generate_bundle(raw))
+    b = _import_code(tmp_path, "pair_b", generate_bundle(registry("B", "Detail")))
+    equivalent = _import_code(tmp_path, "pair_equivalent", generate_bundle(raw))
+
+    with Graph() as graph:
+        a.Pair.external("input")
+        with pytest.raises(ValueError, match="conflicting generated bindings.*Pair"):
+            b.MakePair()
+        graph.add_output("pair", a.MakePair())
+        graph.add_output("detail", a.Detail.external("detail"))
+        graph.add_output("first", equivalent.MakePair().first)
+
+    reg = index_registry(load_registry(raw))
+    for target in (graph, load_graph_json(graph.to_json())):
+        prepare_graph(target, reg, require_contracts=True)
+
+
 def test_split_module_value_type_named_tuple_imports_and_runs_factory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2613,7 +2695,6 @@ def test_strict_tagged_graph_wire_format_with_and_without_contracts(tmp_path: Pa
     from tapeout.ir.refs import EventRef, ExternalRef, OutputRef
     from tapeout.prep import load_registry as load_prep_registry
     from tapeout.prep import prepare_graph
-    from tapeout.registry import extract_type_contract
 
     raw: dict[str, Any] = {
         "schema_version": 2,
@@ -2806,9 +2887,7 @@ def test_strict_tagged_graph_wire_format_with_and_without_contracts(tmp_path: Pa
 
     # Recording type contract on g_no_contracts keeps external wire encoding identical.
     with g_no_contracts:
-        g_no_contracts.record_type_contract(
-            extract_type_contract(prep_reg.spec.type_map()["FilterVal"])
-        )
+        mod.FilterVal.external("fv", cfg=mod.Config(value=3))
     assert g_no_contracts.to_dict()["externals"] == d_no["externals"]
 
 

@@ -33,6 +33,7 @@ from tapeout.registry import (
     extract_type_contract,
     resolve_node_family,
 )
+from tapeout.registry.contracts import _first_difference, _semantic_wire
 from tapeout.types.edge import Edge, ensure_same_graph
 from tapeout.types.links import Value
 from tapeout.types.scalar import Scalar, ScalarFactory
@@ -278,34 +279,52 @@ def build_parameterized_type(spec: TypeSpec, args: Mapping[str, Any]) -> ValueTy
     return build_value_type(spec, args, as_value_error=False)
 
 
+type TypeContracts = tuple[TypeSpec, ...]
+
+
+def bind_split_types(
+    contracts: Mapping[str, TypeContracts], expected: Mapping[str, Any]
+) -> dict[str, TypeSpec]:
+    """A separately generated factory must agree with the types it imports."""
+    types: dict[str, TypeSpec] = {}
+    for batch in contracts.values():
+        for spec in batch:
+            if types.get(spec.name) is spec:
+                continue
+            origin = expected[spec.python_name]
+            if diff := _first_difference(origin, _semantic_wire(spec), spec.name):
+                raise ValueError(
+                    f"conflicting generated bindings for value family {spec.name!r}: {diff}; "
+                    "regenerate nodes and types from one registry"
+                )
+            types[spec.name] = spec
+    return types
+
+
 def _transitive_type_contracts(
-    roots: list[str],
-    types_by_name: Mapping[str, TypeSpec],
-    extracted: Mapping[str, TypeSpec],
+    root: str, extracted: Mapping[str, TypeSpec]
 ) -> tuple[TypeSpec, ...]:
-    seen: set[str] = set()
-    pending = list(roots)
+    # Compare parents before children so a changed field identifies the new dependency.
+    seen: dict[str, TypeSpec] = {}
+    pending = [root]
     while pending:
-        tname = pending.pop()
-        if tname in seen:
+        name = pending.pop()
+        if name in seen:
             continue
-        seen.add(tname)
-        tspec = types_by_name.get(tname)
-        if tspec is not None:
-            for field in tspec.fields:
-                if field.type not in seen:
-                    pending.append(field.type)
-    return tuple(extracted[n] for n in sorted(seen) if n in extracted)
+        seen[name] = spec = extracted[name]
+        for field in reversed(spec.fields):
+            if field.type not in seen:
+                pending.append(field.type)
+    return tuple(seen.values())
 
 
-def precompute_type_contracts(specs: tuple[TypeSpec, ...]) -> dict[str, tuple[TypeSpec, ...]]:
-    """Precompute each type's transitive semantic contract closure once at module import."""
+def precompute_type_contracts(
+    specs: tuple[TypeSpec, ...],
+) -> tuple[dict[str, TypeSpec], dict[str, tuple[TypeSpec, ...]]]:
+    """Index the generated classes' declarations and their transitive contracts once."""
     by_name = {s.name: s for s in specs}
     extracted = {s.name: extract_type_contract(s) for s in specs}
-    return {
-        s.name: _transitive_type_contracts([s.name], by_name, extracted)
-        for s in specs
-    }
+    return by_name, {name: _transitive_type_contracts(name, extracted) for name in by_name}
 
 
 def precompute_node_contracts(
@@ -319,37 +338,9 @@ def precompute_node_contracts(
         for port in method.ports:
             if port.is_param:
                 continue
-            for tc in type_contracts.get(port.type, ()):
+            for tc in type_contracts[port.type]:
                 collected.setdefault(tc.name, tc)
     return node_contract, tuple(collected[name] for name in sorted(collected))
-
-
-def record_contracts(
-    graph: Graph,
-    type_contracts: tuple[TypeSpec, ...],
-    node_contract: NodeSpec | None = None,
-) -> None:
-    """Record precomputed semantic contracts on ``graph`` without per-call recomputation."""
-    if node_contract is not None:
-        graph.record_node_contract(node_contract)
-    for tc in type_contracts:
-        graph.record_type_contract(tc)
-
-
-def record_type_contract(graph: Graph, type_spec: TypeSpec) -> None:
-    """Record the originating ``ValueFamilyContract`` for ``type_spec`` on ``graph``."""
-    graph.record_type_contract(extract_type_contract(type_spec))
-
-
-def record_node_contracts(
-    graph: Graph,
-    node_spec: NodeSpec,
-    types_by_name: Mapping[str, TypeSpec],
-) -> None:
-    """Record ``node_spec``'s contract and all referenced value-family contracts on ``graph``."""
-    type_contracts = precompute_type_contracts(tuple(types_by_name.values()))
-    node_contract, node_type_contracts = precompute_node_contracts(node_spec, type_contracts)
-    record_contracts(graph, node_type_contracts, node_contract)
 
 
 def resolve_family_call(

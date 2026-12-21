@@ -17,6 +17,8 @@ from tapeout.codegen.registry import (
     resolve_node_ports,
     validate_python_bindings,
 )
+from tapeout.codegen.runtime import _transitive_type_contracts
+from tapeout.registry.contracts import _semantic_wire
 
 
 def _format_literal(obj: Any, *, indent: int = 0) -> str:
@@ -48,18 +50,6 @@ def node_needs_family_resolution(node: NodeSpec, ports: ResolvedNodePorts) -> bo
         if p.type_args or p.is_tensor:
             return True
     return False
-
-
-def render_family_types_block(registry: RegistrySpec) -> str:
-    """Render module-level ``_to_TYPE_SPECS`` table for family resolution and contract recording."""
-    lines = ["_to_TYPE_SPECS = {"]
-    for t in registry.types:
-        payload = _format_literal(t.model_dump(mode="python", exclude_none=True), indent=8)
-        lines.append(f"    {t.name!r}: _to_rt.load_type_spec(")
-        lines.append(f"        {payload}")
-        lines.append("    ),")
-    lines.append("}")
-    return "\n".join(lines)
 
 
 def _escape_doc_line(text: str) -> str:
@@ -318,8 +308,7 @@ def render_node_block(
 
     fn_lines.extend(
         [
-            "    _to_rt.record_contracts(",
-            "        _to_g,",
+            "    _to_g._record_contracts(",
             f"        _to_NODE_CONTRACTS_{node.name}[1],",
             f"        _to_NODE_CONTRACTS_{node.name}[0],",
             "    )",
@@ -426,7 +415,7 @@ def generate_nodes_code(
     used_param_structs: set[str] = set()
     for node, ports in resolved:
         for p in (*ports.scalar_inputs, *ports.tensor_inputs, *ports.event_inputs, *ports.outputs):
-            used_types.add(type_py_names[p.type])
+            used_types.add(p.type)
         if node.params is not None and node.params.is_struct:
             used_param_structs.add(node.params.python_struct_name)
         for np_spec in ports.explicit_nttp_params:
@@ -452,7 +441,7 @@ def generate_nodes_code(
     rel_from: list[tuple[str, list[str]]] = []
     if used_types:
         target = rel_from if types_module.startswith(".") else abs_from
-        target.append((types_module, sorted(used_types)))
+        target.append((types_module, sorted(type_py_names[t] for t in used_types)))
     if used_param_structs:
         if params_module is None:
             raise ValueError("params_module is required when registry nodes use struct params")
@@ -475,12 +464,27 @@ def generate_nodes_code(
             header.extend([f"from {mod} import (", *(f"    {s}," for s in syms), ")"])
 
     body_blocks = [f'REGISTRY_HASH = "{registry.fingerprint}"']
-    if has_nodes:
+    if used_types:
+        specs = registry.type_map()
+        roots = sorted(used_types)
+        declarations = {
+            spec.name: spec
+            for name in roots
+            for spec in _transitive_type_contracts(name, specs)
+        }
+        expected = {spec.python_name: _semantic_wire(spec) for spec in declarations.values()}
+        body_blocks.append("\n".join([
+            "_to_TYPE_CONTRACTS = {",
+            *(f"    {name!r}: {type_py_names[name]}._to_contracts," for name in roots),
+            "}",
+            "_to_TYPE_SPECS = _to_rt.bind_split_types(",
+            "    _to_TYPE_CONTRACTS,",
+            f"    {_format_literal(expected, indent=4)},",
+            ")",
+        ]))
+    elif has_nodes:
         body_blocks.append(
-            render_family_types_block(registry)
-            + "\n_to_TYPE_CONTRACTS = _to_rt.precompute_type_contracts(\n"
-            + "    (*_to_TYPE_SPECS.values(),)\n"
-            + ")"
+            "_to_TYPE_SPECS, _to_TYPE_CONTRACTS = _to_rt.precompute_type_contracts(())"
         )
     all_exports = ["REGISTRY_HASH"]
     for node, ports in resolved:
