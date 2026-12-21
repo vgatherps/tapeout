@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Generic, Literal, Self, SupportsIndex, overload
+from typing import Any, Generic, Literal, Self, SupportsIndex, overload
 
 import numpy as np
 from typing_extensions import TypeVar
 
+from tapeout.ir.graph import Graph, resolve_graph
 from tapeout.ir.nodes import (
     DimIndex,
     TensorIndex,
@@ -20,7 +21,7 @@ from tapeout.ir.nodes import (
 from tapeout.ir.refs import EventRef, ExternalRef, Link, OutputRef, data_of
 from tapeout.ir.tags import Tags
 from tapeout.registry.structural import ValueType
-from tapeout.types.edge import Edge, ensure_same_graph
+from tapeout.types.edge import Edge, _resolve_value_type, ensure_same_graph
 from tapeout.types.lazy_bag import LazyBag
 from tapeout.types.links import Event, Value
 from tapeout.types.scalar import Scalar, ScalarFactory
@@ -29,9 +30,6 @@ from tapeout.types.slice_utils import (
     is_contiguous_col_major,
     normalize_indices,
 )
-
-if TYPE_CHECKING:
-    from tapeout.ir.graph import Graph
 
 Elem = TypeVar("Elem", covariant=True, bound=Scalar[Value])
 Shape = TypeVar("Shape", covariant=True, bound=tuple[int, ...], default=tuple[int, ...])
@@ -108,6 +106,7 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
         tags: Tags | None = None,
         element_value_type: ValueType | None = None,
     ) -> None:
+        resolve_graph(graph)
         cls_obj: object = element_type
         if not (isinstance(cls_obj, type) and issubclass(cls_obj, Scalar)):
             raise TypeError(f"Tensor element_type must be a Scalar subclass, got {element_type!r}")
@@ -119,11 +118,9 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
             norm_shape = tuple(_check_positive_int_dim(d, context="Tensor") for d in spec.shape)
             if bag is not None and bag.shape != norm_shape:
                 raise ValueError(f"spec shape {norm_shape} does not match bag shape {bag.shape}")
-            super().__init__(spec.ref, graph, tags=tags)
             self._shape: tuple[int, ...] = norm_shape
         else:
             assert bag is not None
-            super().__init__(None, graph, tags=tags)
             self._shape = bag.shape
 
         if bag is not None:
@@ -133,30 +130,14 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
                     f"Tensor element_value_type {element_value_type.format_display()!r} does not "
                     f"match LazyBag element type {bag_vt.format_display()!r}"
                 )
-            resolved_elem = bag_vt
-        else:
-            assert spec is not None
-            inferred = graph.known_value_type(spec.ref)
-            if element_value_type is not None:
-                if inferred is not None and inferred != element_value_type:
-                    raise TypeError(
-                        f"Tensor element_value_type {element_value_type.format_display()!r} does "
-                        f"not match backing graph type {inferred.format_display()!r}"
-                    )
-                resolved_elem = element_value_type
-            elif inferred is not None:
-                resolved_elem = inferred
-            else:
-                resolved_elem = ValueType.plain(element_type.type_name())
+            element_value_type = bag_vt
 
-        if resolved_elem.family != element_type.type_name():
-            raise TypeError(
-                f"Tensor element factory {element_type.type_name()!r} does not match "
-                f"backing element type {resolved_elem.format_display()!r}"
-            )
-
+        ref = spec.ref if spec is not None else None
         self._element_type: ScalarFactory[Elem] = element_type
-        self._element_value_type: ValueType = resolved_elem
+        self._element_value_type = _resolve_value_type(
+            graph, ref, element_type.type_name(), element_value_type
+        )
+        super().__init__(ref, graph, tags=tags)
         self._spec: TensorSpec | None = spec
         self._bag: LazyBag[Elem] | None = bag
 

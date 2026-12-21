@@ -46,9 +46,8 @@ def generate_bundle(
         registry = load_registry(source)
     resolved_magic = resolve_magic_spec(registry, magic) if magic is not None else None
 
-    types_by_name = registry.type_map()
-    known_types = set(types_by_name)
     type_py_names = {t.name: t.python_name for t in registry.types}
+    known_types = set(type_py_names)
     param_structs = collect_param_structs(registry)
     resolved = [(node, resolve_node_ports(node, known_types)) for node in registry.nodes]
 
@@ -139,7 +138,7 @@ def generate_bundle(
         body_blocks.append(render_family_types_block(registry))
 
     for node, ports in resolved:
-        code, exports = render_node_block(node, ports, type_py_names, types_by_name)
+        code, exports = render_node_block(node, ports, type_py_names)
         body_blocks.append(code)
         all_exports.extend(exports)
 

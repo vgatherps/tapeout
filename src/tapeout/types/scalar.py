@@ -9,19 +9,17 @@ any generated ``Scalar`` subclass implementing ``_make_value`` / ``_make_event``
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Generic, Protocol, Self
+from typing import Generic, Protocol, Self
 
 from typing_extensions import TypeVar
 
+from tapeout.ir.graph import Graph, resolve_graph
 from tapeout.ir.nodes import FieldAccess
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link, OutputRef, data_of
 from tapeout.ir.tags import Tags
 from tapeout.registry.structural import ValueType
-from tapeout.types.edge import Edge, make_linked_event_ref
+from tapeout.types.edge import Edge, _resolve_value_type, make_linked_event_ref
 from tapeout.types.links import Event, External, Value
-
-if TYPE_CHECKING:
-    from tapeout.ir.graph import Graph
 
 L = TypeVar("L", covariant=True, bound=Value, default=Value)
 _ValT = TypeVar("_ValT", covariant=True, bound="Scalar[Value]")
@@ -85,31 +83,9 @@ class Scalar(Edge[L], Generic[L]):
         tags: Tags | None = None,
         value_type: ValueType | None = None,
     ) -> None:
+        resolve_graph(graph)
+        self._value_type = _resolve_value_type(graph, ref, type(self).type_name(), value_type)
         super().__init__(ref, graph, tags=tags)
-        expected_family = type(self).type_name()
-        known = graph.known_value_type(ref)
-        if value_type is not None:
-            if value_type.family != expected_family:
-                raise TypeError(
-                    f"value_type {value_type.format_display()!r} does not match "
-                    f"scalar family {expected_family!r}"
-                )
-            if known is not None and known != value_type:
-                raise TypeError(
-                    f"value_type {value_type.format_display()!r} does not match "
-                    f"backing graph type {known.format_display()!r}"
-                )
-            resolved = value_type
-        elif known is not None:
-            if known.family != expected_family:
-                raise TypeError(
-                    f"backing graph type {known.format_display()!r} does not match "
-                    f"scalar family {expected_family!r}"
-                )
-            resolved = known
-        else:
-            resolved = ValueType.plain(expected_family)
-        self._value_type: ValueType = resolved
 
     @classmethod
     def type_name(cls) -> str:
@@ -184,36 +160,6 @@ def order[S: Scalar[Value]](a: S, b: S) -> tuple[S, S]:
     return (b, a) if _order_key(b.ref) < _order_key(a.ref) else (a, b)
 
 
-def _resolve_scalar_output_type(
-    graph: Graph,
-    node_id: int,
-    port: str,
-    expected_family: str,
-    value_type: ValueType | None,
-) -> ValueType | None:
-    known = graph.known_value_type(OutputRef(node_id=node_id, port=port))
-    if value_type is not None:
-        if value_type.family != expected_family:
-            raise TypeError(
-                f"value_type {value_type.format_display()!r} does not match "
-                f"scalar family {expected_family!r}"
-            )
-        if known is not None and known != value_type:
-            raise TypeError(
-                f"value_type {value_type.format_display()!r} for node {node_id}.{port} "
-                f"does not match backing graph type {known.format_display()!r}"
-            )
-        if known is None:
-            graph.record_output_type(node_id, port, value_type)
-        return value_type
-    if known is not None and known.family != expected_family:
-        raise TypeError(
-            f"recorded output type {known.format_display()!r} for node {node_id}.{port} "
-            f"does not match scalar family {expected_family!r}"
-        )
-    return known
-
-
 def output_scalar[S: Scalar[Value]](
     graph: Graph,
     node_id: int,
@@ -224,12 +170,7 @@ def output_scalar[S: Scalar[Value]](
 ) -> S:
     """Wrap a node output port as a typed scalar handle."""
     ref = OutputRef(node_id=node_id, port=port)
-    resolved = _resolve_scalar_output_type(
-        graph, node_id, port, scalar_type.type_name(), value_type
-    )
-    if resolved is None:
-        return scalar_type._make_value(ref, graph)
-    return scalar_type._make_value(ref, graph, value_type=resolved)
+    return scalar_type._make_value(ref, graph, value_type=value_type)
 
 
 def event_scalar[E: Scalar[Event]](
@@ -243,9 +184,4 @@ def event_scalar[E: Scalar[Event]](
     """Wrap a node event output port as an event-linked scalar handle."""
     out_ref = OutputRef(node_id=node_id, port=port)
     ev_ref = EventRef(trigger=out_ref, data=out_ref)
-    resolved = _resolve_scalar_output_type(
-        graph, node_id, port, scalar_type.type_name(), value_type
-    )
-    if resolved is None:
-        return scalar_type._make_event(ev_ref, graph)
-    return scalar_type._make_event(ev_ref, graph, value_type=resolved)
+    return scalar_type._make_event(ev_ref, graph, value_type=value_type)

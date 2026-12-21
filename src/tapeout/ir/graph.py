@@ -108,7 +108,7 @@ class Graph:
         self._namespace_stack: list[str] = []
         self._type_contracts: dict[str, ValueFamilyContract] = {}
         self._node_contracts: dict[str, NodeFamilyContract] = {}
-        self._output_types: dict[tuple[int, str], ValueType] = {}
+        self._output_types: dict[int, MappingProxyType[str, ValueType]] = {}
 
     def __enter__(self) -> Graph:
         global _active_graph, _active_graph_depth
@@ -156,15 +156,18 @@ class Graph:
         return GraphContracts(types=self._type_contracts, nodes=self._node_contracts)
 
     def known_value_type(self, ref: Link) -> ValueType | None:
-        """Return the known concrete ``ValueType`` of ``ref``'s data endpoint, if any."""
+        """Return the payload type, or ``None`` when there is no declaration to consult.
+
+        An unknown port on a generated call raises ``TypeError``, even for a call
+        that declares no outputs.
+        """
         ep = data_of(ref)
         if isinstance(ep, ExternalRef):
             ext = self._externals.get(ep.name)
             return ext.value_type if ext is not None else None
-        recorded = self._output_types.get((ep.node_id, ep.port))
-        if recorded is not None:
-            return recorded
         node = self._nodes.get(ep.node_id)
+        if isinstance(node, NodeCall):
+            return self.output_type(ep.node_id, ep.port)
         if isinstance(node, FieldAccess) and ep.port == "field":
             return node.field_type
         if isinstance(node, TensorIndex) and ep.port == "element":
@@ -176,22 +179,15 @@ class Graph:
             return node.element_type
         return None
 
-    def record_output_type(self, node_id: int, port: str, value_type: ValueType) -> None:
-        """Record the resolved concrete output ``ValueType`` for a ``NodeCall`` output port."""
-        self._check_ambient()
-        known = self.known_value_type(OutputRef(node_id=node_id, port=port))
-        if known is not None:
-            if known != value_type:
-                raise TypeError(
-                    f"conflicting concrete output type for node {node_id}.{port}: "
-                    f"expected {known.format_display()!r}, got {value_type.format_display()!r}"
-                )
-            return
-        self._output_types[(node_id, port)] = value_type
-
     def output_type(self, node_id: int, port: str) -> ValueType | None:
-        """Return the recorded concrete output ``ValueType`` for ``(node_id, port)``, if any."""
-        return self._output_types.get((node_id, port))
+        """Look up a generated call's output, rejecting undeclared ports of a known call."""
+        outputs = self._output_types.get(node_id)
+        if outputs is None:
+            return None
+        try:
+            return outputs[port]
+        except KeyError:
+            raise TypeError(f"unknown output port {port!r} on node {node_id}") from None
 
     def record_type_contract(self, contract: ValueFamilyContract) -> None:
         """Record the originating value-family contract used while authoring this graph."""
@@ -313,6 +309,20 @@ class Graph:
             self._validate_endpoint(link.data)
         else:
             self._validate_endpoint(link)
+
+    def _add_generated_call(
+        self, node: NodeCall, outputs: MappingProxyType[str, ValueType]
+    ) -> int:
+        """Install the whole output declaration before a factory returns any handles."""
+        node_id = self.add_node(node)
+        existing = self._output_types.get(node_id)
+        if existing is None:
+            self._output_types[node_id] = outputs
+        elif existing is not outputs and existing != outputs:
+            raise TypeError(
+                f"conflicting concrete output types for {node.definition} node {node_id}"
+            )
+        return node_id
 
     def add_node(self, node: GraphNode) -> int:
         self._check_ambient()
