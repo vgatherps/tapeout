@@ -10,8 +10,11 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from tapeout.ir import (
+    DimRange,
     EventRef,
+    EventTensorSpec,
     ExternalRef,
+    FieldAccess,
     Graph,
     NodeCall,
     OutputDecl,
@@ -19,6 +22,7 @@ from tapeout.ir import (
     TensorGather,
     TensorIndex,
     TensorReshape,
+    TensorSlice,
     TensorSpec,
     TensorTranspose,
     active_graph,
@@ -114,6 +118,41 @@ def test_external_ref_and_node_invariant_validation() -> None:
         TensorReshape(source=spec, shape=(3,), element_type="F32")
     with pytest.raises(IndexError, match="out of bounds"):
         TensorIndex(source=spec, indices=(2,), element_type="F32")
+
+
+def test_raw_inputs_reject_events_in_data_positions() -> None:
+    x = ExternalRef("x")
+    event = EventRef(ExternalRef("tick"), x)
+    with pytest.raises(TypeError, match="a requires an Endpoint"):
+        NodeCall("Add", inputs=(("a", event),))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="xs requires an Endpoint"):
+        NodeCall("Sum", aggregate_inputs=(("xs", (x, event)),))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="FieldAccess.source"):
+        FieldAccess(event, "price", "F64")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="TensorGather source"):
+        TensorGather((x, event), (2,), "F64")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="TensorSpec.ref"):
+        TensorSpec(event, (2,))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="EventRef.data"):
+        EventRef(x, event)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="EventRef.trigger"):
+        EventRef(event, x)  # type: ignore[arg-type]
+
+
+def test_raw_tensor_reads_require_data_specs() -> None:
+    event = EventTensorSpec(EventRef(ExternalRef("tick"), ExternalRef("v")), (2, 3))
+    with pytest.raises(TypeError, match="requires a TensorSpec"):
+        NodeCall("Reduce", tensor_inputs=(("v", event),))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="requires a TensorSpec"):
+        NodeCall("Sum", aggregate_tensor_inputs=(("vs", (event,)),))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="TensorIndex.source"):
+        TensorIndex(event, (0, 1), "F64")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="TensorReshape.source"):
+        TensorReshape(event, (6,), "F64")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="TensorTranspose.source"):
+        TensorTranspose(event, (1, 0), (3, 2), "F64")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="TensorSlice.source"):
+        TensorSlice(event, (DimRange(0, 1), DimRange(1, 3)), (1, 2), "F64")  # type: ignore[arg-type]
 
 
 def test_square_transpose_rejects_identity_axes() -> None:

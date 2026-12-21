@@ -273,30 +273,18 @@ def test_external_data_readiness_and_internal_event_trigger_preservation() -> No
     log_cid = next(c.call_id for c in p2.access_table if c.kind == CallKind.EVENT_HANDLER)
     assert log_cid in _reachable_from_externals(p2, {ExternalRef("x")})
 
-    # 3. Ordinary read with linked internal EventRef preserves event-frame guard via
-    #    SYNTHETIC_EVENT_HANDLER
-    g3 = Graph()
-    g3.declare_scalar_external("x", "F64")
-    c3 = g3.add_node(
-        NodeCall(definition="Constant", params=DecodedParamStruct((("value", 1.0),)))
-    )
-    p3_id = g3.add_node(NodeCall(definition="Pulse", inputs=(("input", ExternalRef("x")),)))
-    linked = EventRef(trigger=OutputRef(p3_id, "pulse"), data=OutputRef(c3, "output"))
-    add3 = g3.add_node(
-        NodeCall(definition="Add", inputs=(("a", linked), ("b", OutputRef(c3, "output"))))
-    )
-    g3.add_output_ref("out", OutputRef(add3, "output"), type_name="F64")
-    p3 = prepare_graph(g3, reg)
-    pulse_ev = OutputRef(p3_id, "pulse")
-    assert pulse_ev in p3.event_handler_calls
-    syn_ev = p3.event_handler_calls[pulse_ev]
-    add3_cid = next(
-        c.call_id
-        for c in p3.access_table
-        if c.graph_node_id == add3 and c.kind == CallKind.COMPUTE
-    )
-    assert syn_ev in p3.call_deps[add3_cid]
-    assert add3_cid in _reachable_from_externals(p3, {ExternalRef("x")})
+    # A read of the handler's output depends on that writer, not the pulse or its payload.
+    last = OutputRef(log_id, "last")
+    summed = g2.add_node(NodeCall("Add", inputs=(("a", last), ("b", last))))
+    g2.add_output_ref("sum", OutputRef(summed, "output"), type_name="F64")
+    prepared = prepare_graph(g2, reg)
+    (reader,) = prepared.access_table.calls_for_node(summed)
+    handler = next(c for c in prepared.access_table if c.kind == CallKind.EVENT_HANDLER)
+    assert handler.trigger_event == OutputRef(pulse_id, "pulse")
+    assert handler.upstream_reads == (OutputRef(c_id, "output"),)
+    assert reader.upstream_reads == (last,)
+    assert reader.trigger_event is None
+    assert prepared.call_deps[reader.call_id] == (handler.call_id,)
 
 
 def test_two_counter_delayed_reset_declaration_order_and_multi_writer_event_join() -> None:
@@ -451,7 +439,7 @@ def test_linear_resolution_on_growing_gather_chains_and_fan_out_fan_in() -> None
     direct_node = prep_direct.validated.snapshot.nodes[c_direct]
     assert isinstance(direct_node, NodeCall)
     final_v = dict(direct_node.tensor_inputs)["v"].ref
-    reads_direct = res_direct.flatten(res_direct.resolve_link(final_v).reads)
+    reads_direct = res_direct.flatten(res_direct.resolve_link(final_v))
     assert reads_direct == (ExternalRef("x0"), ExternalRef(f"x{n + 1}"))
     assert res_direct.resolve_visits < 10 * n
 
@@ -494,48 +482,36 @@ def test_linear_resolution_on_growing_gather_chains_and_fan_out_fan_in() -> None
     grow_node = prep_grow.validated.snapshot.nodes[c_grow]
     assert isinstance(grow_node, NodeCall)
     grow_v = dict(grow_node.tensor_inputs)["v"].ref
-    reads_grow = res_grow.flatten(res_grow.resolve_link(grow_v).reads)
+    reads_grow = res_grow.flatten(res_grow.resolve_link(grow_v))
     assert reads_grow == reads_direct
     assert res_grow.resolve_visits < 10 * n  # Strictly linear (quadratic would be > 11,000)
 
-    # 3. Trigger-bearing unary reshape chain (N distinct external triggers) stays linear
-    g_trig = Graph()
-    g_trig.declare_tensor_external("base", "F64", (1,))
-    cur_ref: OutputRef | ExternalRef = ExternalRef("base")
-    for i in range(n):
-        tname = f"t{i}"
-        g_trig.declare_scalar_external(tname, "Unit")
-        rs_id = g_trig.add_node(
-            TensorReshape(
-                source=TensorSpec(EventRef(ExternalRef(tname), cur_ref), (1,)),
-                shape=(1,),
-                element_type="F64",
-            )
-        )
-        cur_ref = OutputRef(rs_id, "value")
-    reg_v1 = make_registry(
-        node_def(
-            "Vec1",
-            method(
-                "compute",
-                "compute",
-                port("v", "read", "tensor", "F64", ndim=1, dims=(1,)),
-                port("out", "write", "scalar", "F64"),
-            ),
-        )
-    )
-    c_trig = g_trig.add_node(
-        NodeCall(definition="Vec1", tensor_inputs=(("v", TensorSpec(cur_ref, (1,))),))
-    )
-    g_trig.add_output_ref("out", OutputRef(c_trig, "out"), type_name="F64")
-    prep_trig = prepare_graph(g_trig, reg_v1)
-    res_trig = _TransparentResolver(prep_trig.validated.snapshot.nodes)
-    trig_node = prep_trig.validated.snapshot.nodes[c_trig]
-    assert isinstance(trig_node, NodeCall)
-    trig_v = dict(trig_node.tensor_inputs)["v"].ref
-    trigs = res_trig.flatten(res_trig.resolve_link(trig_v).triggers)
-    assert len(trigs) == n
-    assert res_trig.resolve_visits < 6 * n
+    # 3. A long unary view chain resolves to the original data without recursion.
+    g_views = Graph()
+    g_views.declare_tensor_external("base", "F64", (2,))
+    view = TensorSpec(ExternalRef("base"), (2,))
+    for _ in range(n):
+        rs_id = g_views.add_node(TensorReshape(view, (2,), "F64"))
+        view = TensorSpec(OutputRef(rs_id, "value"), (2,))
+    consumer = g_views.add_node(NodeCall("Vec2", tensor_inputs=(("v", view),)))
+    g_views.add_output_ref("out", OutputRef(consumer, "out"), type_name="F64")
+    prepared = prepare_graph(g_views, reg_v2)
+    resolver = _TransparentResolver(prepared.validated.snapshot.nodes)
+    assert resolver.flatten(resolver.resolve_link(view.ref)) == (ExternalRef("base"),)
+    assert resolver.resolve_visits < 6 * n
+
+
+def test_repeated_gather_slots_do_not_multiply_consumer_work() -> None:
+    g = Graph()
+    g.declare_tensor_external("m", "F64", (2,))
+    m = ExternalRef("m")
+    index = g.add_node(TensorIndex(TensorSpec(m, (2,)), (0,), "F64"))
+    n = 128
+    buf = g.add_node(TensorGather((OutputRef(index, "element"),) * n, (n,), "F64"))
+    resolver = _TransparentResolver(g.nodes)
+    for _ in range(n):
+        assert resolver.flatten(resolver.resolve_link(OutputRef(buf, "value"))) == (m,)
+    assert resolver.resolve_visits < 4 * n
 
 
 def test_access_table_dense_id_invariant() -> None:
@@ -560,81 +536,40 @@ def test_access_table_dense_id_invariant() -> None:
         raise AssertionError("expected ValueError for non-dense CallId")
 
 
-def test_2d_tensor_index_of_gather_column_major_and_trigger_isolation() -> None:
-    """2D TensorGather uses column-major layout and isolates per-slot triggers."""
-    reg = make_registry(
-        node_def(
-            "Pass",
-            method(
-                "compute",
-                "compute",
-                port("x", "read", "scalar", "F64"),
-                port("out", "write", "scalar", "F64"),
-            ),
-        )
-    )
+def test_2d_tensor_index_depends_only_on_selected_column_major_writer() -> None:
     g = Graph()
-    for name in ("s00", "s10", "s01", "s11", "t0", "t1"):
-        g.declare_scalar_external(name, "F64")
-    # Column-major (2, 2): [0]=(0,0), [1]=(1,0), [2]=(0,1), [3]=(1,1)
-    ev0 = EventRef(trigger=ExternalRef("t0"), data=ExternalRef("s00"))
-    ev1 = EventRef(trigger=ExternalRef("t1"), data=ExternalRef("s01"))
-    gather_id = g.add_node(
-        TensorGather(
-            sources=(ev0, ExternalRef("s10"), ev1, ExternalRef("s11")),
-            shape=(2, 2),
-            element_type="F64",
-        )
-    )
-    # Index (0, 1) -> flat slot 0 + 1 * 2 = 2 -> ev1 (must NOT pull t0 or s00/s10/s11).
-    idx_id = g.add_node(
-        TensorIndex(
-            source=TensorSpec(OutputRef(gather_id, "value"), (2, 2)),
-            indices=(0, 1),
-            element_type="F64",
-        )
-    )
-    # Index (1, 0) -> flat slot 1 + 0 * 2 = 1 -> plain s10 (no trigger).
-    idx_plain = g.add_node(
-        TensorIndex(
-            source=TensorSpec(OutputRef(gather_id, "value"), (2, 2)),
-            indices=(1, 0),
-            element_type="F64",
-        )
-    )
-    c_ev = g.add_node(NodeCall(definition="Pass", inputs=(("x", OutputRef(idx_id, "element")),)))
-    c_plain = g.add_node(
-        NodeCall(definition="Pass", inputs=(("x", OutputRef(idx_plain, "element")),))
-    )
-    g.add_output_ref("out_ev", OutputRef(c_ev, "out"), type_name="F64")
-    g.add_output_ref("out_plain", OutputRef(c_plain, "out"), type_name="F64")
+    g.declare_scalar_external("x", "F64")
 
-    prepared = prepare_graph(g, reg)
-    res = _TransparentResolver(prepared.validated.snapshot.nodes)
+    def sample(name: str) -> OutputRef:
+        g.declare_scalar_external(name, "Unit")
+        event = EventRef(ExternalRef(name), ExternalRef("x"))
+        logger = g.add_node(NodeCall("EventLogger", events=(("log", event),)))
+        return OutputRef(logger, "last")
 
-    ev_call = next(
-        a
-        for a in prepared.access_table.runtime_calls()
-        if a.upstream_reads == (ExternalRef("s01"),)
-    )
-    plain_call = next(
-        a
-        for a in prepared.access_table.runtime_calls()
-        if a.upstream_reads == (ExternalRef("s10"),)
-    )
-    assert ev_call.upstream_reads == (ExternalRef("s01"),)
-    assert plain_call.upstream_reads == (ExternalRef("s10"),)
-    assert ev_call.graph_node_id == c_ev
-    assert plain_call.graph_node_id == c_plain
+    first, second = sample("first"), sample("second")
+    x = ExternalRef("x")
+    buf = g.add_node(TensorGather((first, x, second, x), (2, 2), "F64"))
+    matrix = TensorSpec(OutputRef(buf, "value"), (2, 2))
 
-    ev_node = prepared.validated.snapshot.nodes[c_ev]
-    plain_node = prepared.validated.snapshot.nodes[c_plain]
-    assert isinstance(ev_node, NodeCall)
-    assert isinstance(plain_node, NodeCall)
-    assert res.flatten(res.resolve_link(dict(ev_node.inputs)["x"]).triggers) == (
-        ExternalRef("t1"),
+    def read(name: str, indices: tuple[int, int]) -> int:
+        elem = OutputRef(g.add_node(TensorIndex(matrix, indices, "F64")), "element")
+        reader = g.add_node(NodeCall("Add", inputs=(("a", elem), ("b", elem))))
+        g.add_output_ref(name, OutputRef(reader, "output"), type_name="F64")
+        return reader
+
+    selected = read("selected", (0, 1))  # flat slot 2, written by the second handler
+    plain = read("plain", (1, 0))  # flat slot 1, external data
+    prepared = prepare_graph(g, load_registry(BASIC_REGISTRY_PATH))
+    table = prepared.access_table
+    (reader,) = table.calls_for_node(selected)
+    (plain_reader,) = table.calls_for_node(plain)
+    writer = next(
+        c for c in table.calls_for_node(second.node_id) if c.kind == CallKind.EVENT_HANDLER
     )
-    assert res.flatten(res.resolve_link(dict(plain_node.inputs)["x"]).triggers) == ()
+    assert reader.upstream_reads == (second,)
+    assert prepared.call_deps[reader.call_id] == (writer.call_id,)
+    assert plain_reader.upstream_reads == (x,)
+    assert prepared.call_deps[plain_reader.call_id] == (prepared.external_handler_calls[x],)
 
 
 def test_fan_out_fan_in_reshape_dedup_is_linear() -> None:
@@ -651,10 +586,8 @@ def test_fan_out_fan_in_reshape_dedup_is_linear() -> None:
     )
     rs = g0
     shape: tuple[int, ...] = (n,)
-    ticks = [ExternalRef(f"tick{i}") for i in range(n)]
-    for tick in ticks:
-        g.declare_scalar_external(tick.name, "Unit")
-        source = TensorSpec(EventRef(tick, OutputRef(rs, "value")), shape)
+    for _ in range(n):
+        source = TensorSpec(OutputRef(rs, "value"), shape)
         rs = g.add_node(TensorReshape(source, (1, n), "F64"))
         shape = (1, n)
     elems = [
@@ -695,8 +628,7 @@ def test_fan_out_fan_in_reshape_dedup_is_linear() -> None:
     last_node = prepared.validated.snapshot.nodes[c]
     assert isinstance(last_node, NodeCall)
     resolved = res.resolve_link(dict(last_node.tensor_inputs)["v"].ref)
-    assert res.flatten(resolved.reads) == tuple(ExternalRef(ext.name) for ext in xs)
-    assert set(res.flatten(resolved.triggers)) == set(ticks)
+    assert res.flatten(resolved) == tuple(ExternalRef(ext.name) for ext in xs)
     assert res.resolve_visits < 6 * n
 
 

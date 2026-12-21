@@ -18,7 +18,7 @@ from tapeout.ir.nodes import (
     TensorSpec,
     TensorTranspose,
 )
-from tapeout.ir.refs import Endpoint, EventRef, Link, OutputRef, data_of
+from tapeout.ir.refs import Endpoint, EventRef, Link, OutputRef
 from tapeout.prep.errors import GraphValidationError
 from tapeout.prep.registry import PortKind
 
@@ -37,11 +37,11 @@ NODE_CALL_BUCKETS: tuple[tuple[str, PortKind], ...] = (
 class NodeCallPortMaps:
     """Pre-indexed 6-bucket port maps built once per ``NodeCall``."""
 
-    inputs: Mapping[str, Link]
+    inputs: Mapping[str, Endpoint]
     tensor_inputs: Mapping[str, TensorSpec]
     events: Mapping[str, EventRef]
     tensor_events: Mapping[str, EventTensorSpec]
-    aggregate_inputs: Mapping[str, tuple[Link, ...]]
+    aggregate_inputs: Mapping[str, tuple[Endpoint, ...]]
     aggregate_tensor_inputs: Mapping[str, tuple[TensorSpec, ...]]
 
     def bucket_specs(self) -> tuple[tuple[str, PortKind, Mapping[str, object]], ...]:
@@ -101,7 +101,6 @@ def column_major_index(indices: tuple[int, ...], shape: tuple[int, ...]) -> int:
 class TensorView:
     source: Endpoint
     transforms: tuple[TensorSlice | TensorTranspose, ...]
-    triggers: tuple[Endpoint, ...]
 
     def source_index(self, index: TensorIndex) -> int:
         """Map a flat index back to storage. Reshaping preserves column-major offsets."""
@@ -123,20 +122,16 @@ class TensorView:
 
 
 def tensor_view(nodes: Mapping[int, GraphNode], ep: Endpoint) -> TensorView:
-    """Collect the transforms and triggers shared by every index into this tensor."""
+    """Collect the transforms shared by every index into this tensor."""
     transforms: list[TensorSlice | TensorTranspose] = []
-    triggers: list[Endpoint] = []
     while isinstance(ep, OutputRef):
         node = nodes[ep.node_id]
         if not isinstance(node, (TensorSlice, TensorReshape, TensorTranspose)):
             break
         if not isinstance(node, TensorReshape):
             transforms.append(node)
-        link = node.source.ref
-        if isinstance(link, EventRef):
-            triggers.append(link.trigger)
-        ep = data_of(link)
-    return TensorView(ep, tuple(transforms), tuple(triggers))
+        ep = node.source.ref
+    return TensorView(ep, tuple(transforms))
 
 
 def iter_node_call_links(
@@ -147,7 +142,7 @@ def iter_node_call_links(
         if ports is None or name in ports:
             yield link
     for name, tspec in node.tensor_inputs:
-        if (ports is None or name in ports) and isinstance(tspec, TensorSpec):
+        if ports is None or name in ports:
             yield tspec.ref
     for name, links in node.aggregate_inputs:
         if ports is None or name in ports:
@@ -155,26 +150,31 @@ def iter_node_call_links(
     for name, tspecs in node.aggregate_tensor_inputs:
         if ports is None or name in ports:
             for tspec in tspecs:
-                if isinstance(tspec, TensorSpec):
-                    yield tspec.ref
+                yield tspec.ref
     for name, ev in node.events:
         if ports is None or name in ports:
             yield ev
     for name, tev in node.tensor_events:
-        if (ports is None or name in ports) and isinstance(tev, EventTensorSpec):
+        if ports is None or name in ports:
             yield tev.ref
+
+
+def transparent_sources(node: GraphNode) -> tuple[Endpoint, ...]:
+    """Return the data sources of a view or gather."""
+    assert not isinstance(node, NodeCall)
+    if isinstance(node, TensorGather):
+        return node.sources
+    if isinstance(node, FieldAccess):
+        return (node.source,)
+    return (node.source.ref,)
 
 
 def iter_node_links(node: GraphNode) -> Iterator[Link]:
     """Yield every ``Link`` referenced by ``node`` in deterministic order."""
     if isinstance(node, NodeCall):
         yield from iter_node_call_links(node)
-    elif isinstance(node, FieldAccess):
-        yield node.source
-    elif isinstance(node, (TensorIndex, TensorSlice, TensorReshape, TensorTranspose)):
-        yield node.source.ref
-    elif isinstance(node, TensorGather):
-        yield from node.sources
+    else:
+        yield from transparent_sources(node)
 
 
 def iter_link_endpoints(link: Link) -> Iterator[Endpoint]:

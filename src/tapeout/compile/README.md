@@ -43,14 +43,17 @@ reader waits for every copy, including tensors in aggregate inputs and event pay
 Indexing through a slice, transpose or reshape selects the same source in preparation
 and scheduling. Native emission still supports only direct indexing of externals and gathers.
 
-Copies of the same source in one buffer share its [trigger set](../gather/README.md).
-In `[x, EventRef(clk, x)]` both copies run on `clk`, so a reader of slot 0 also runs in
-`clk_only` and can run unconditionally in `all`. Distinct sources do not share triggers.
+[Repeated copies](../gather/README.md) wait for the same writers. If an event handler
+writes `last` on `tick`, copies of `last` and a reader that depends only on those
+copies run under `tick`. Give the reader a second, independent writer and it runs
+at the root of `all`. In a group restricted to `tick`, only the first writer remains,
+so the reader runs under `tick` again. The [sorter](../sort/README.md) determines
+placement from the dependencies in each entry.
 
 When one gather reads another, propagation and initialization both fill the selected slot
-before copying from it, regardless of graph ID order. A slot with no runtime writer or
-trigger needs no further copies after initialization, so reading a fixed value cannot
-remove a consumer's clock guard. See the
+before copying from it, regardless of graph ID order. A slot with a fixed value
+needs no more copies after initialization. Reading it alongside `last` therefore
+keeps a consumer under `tick`. See the
 [schedule tests](../../../tests/compile/test_lower_schedule.py).
 
 ## Run a generated graph

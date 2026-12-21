@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from tapeout.compile import ScheduledCopy, immovable_for_emit, lower_schedule
+from tapeout.compile import LoweredSchedule, ScheduledCopy, immovable_for_emit, lower_schedule
 from tapeout.ir.graph import Graph
 from tapeout.ir.nodes import (
     DimIndex,
@@ -30,7 +30,7 @@ from tapeout.prep import (
     prepare_graph,
 )
 from tapeout.registry import RegistrySpec, StructuralScalar
-from tapeout.sort import ExecutionHints, FifoScheduler, restrict_to, validate_plan
+from tapeout.sort import ExecutionHints, FifoScheduler, NodeId, restrict_to, validate_plan
 from tests.emit import REGISTRY_PATH
 from tests.prep.builders import (
     import_generated_basic_module,
@@ -39,6 +39,144 @@ from tests.prep.builders import (
     node_def,
     port,
 )
+
+
+def _runtime_node(sched: LoweredSchedule, graph_node: int) -> NodeId:
+    (node,) = (
+        nid
+        for nid, binding in sched.call_bindings.items()
+        if isinstance(binding, int)
+        and sched.prepared.access_table[binding].graph_node_id == graph_node
+    )
+    return node
+
+
+def test_ordinary_reads_follow_real_writers_in_each_entry(tmp_path: Path) -> None:
+    m = import_generated_basic_module(tmp_path, "_tapeout_sched_samples")
+    with Graph() as g:
+        x = m.F64.external("x")
+        a = m.Unit.external("a")
+        b = m.F64.external("b")
+        sample = x.trigger_like(a)
+        y = m.Add(a=sample, b=x)
+        assert y.ref == m.Add(a=x, b=x).ref
+        last = m.EventLogger(sample)
+        z = m.Add(a=last, b=last)
+        independent = m.Add(a=b, b=b)
+        mixed = m.Add(a=last, b=independent)
+        g.add_output("y", y)
+        g.add_output("z", z)
+        g.add_output("mixed", mixed)
+        g.add_trigger_group("x_only", [x])
+        g.add_trigger_group("a_only", [a])
+        g.add_trigger_group("b_only", [b])
+
+    sched = lower_schedule(prepare_graph(g, load_registry(REGISTRY_PATH)))
+    y_id, logger, z_id, other, mix = (
+        _runtime_node(sched, edge.ref.node_id) for edge in (y, last, z, independent, mixed)
+    )
+    assert sched.graph.nodes[z_id] == [logger]
+    assert set(sched.graph.nodes[mix]) == {logger, other}
+
+    full = sched.entries["all"].plan
+    x_frame = full.find_root_frame(sched.event_ids[ExternalRef("x")])
+    a_frame = full.find_root_frame(sched.event_ids[ExternalRef("a")])
+    b_frame = full.find_root_frame(sched.event_ids[ExternalRef("b")])
+    assert x_frame is not None and y_id in x_frame.nodes()
+    assert a_frame is not None and a_frame.nodes().index(logger) < a_frame.nodes().index(z_id)
+    assert b_frame is not None and other in b_frame.nodes()
+    assert mix in full.root_nodes()
+    order = full.all_nodes()
+    assert max(order.index(logger), order.index(other)) < order.index(mix)
+
+    # Restricting to one writer drops the other dependency, so mixed moves into its frame.
+    for name, expected in (
+        ("x", {y_id}),
+        ("a", {logger, z_id, mix}),
+        ("b", {other, mix}),
+    ):
+        plan = sched.entries[f"{name}_only"].plan
+        frame = plan.find_root_frame(sched.event_ids[ExternalRef(name)])
+        assert frame is not None and expected <= set(frame.nodes())
+        assert set(plan.all_nodes()) & {y_id, logger, z_id, other, mix} == expected
+
+
+def test_indexed_tensor_outputs_follow_their_own_writer() -> None:
+    sides = ("left", "right")
+    reg = make_registry(
+        node_def(
+            "Pair",
+            *(
+                method(
+                    "event",
+                    f"on_{side}",
+                    port(f"tick_{side}", "read", "event_payload", "Unit"),
+                    port(side, "write", "tensor", "F64", ndim=1, dims=(2,)),
+                    is_static=False,
+                )
+                for side in sides
+            ),
+            has_state=True,
+        ),
+        node_def(
+            "Read",
+            method(
+                "compute", "compute",
+                port("x", "read", "scalar", "F64"),
+                port("out", "write", "scalar", "F64"),
+            ),
+        ),
+    )
+    g = Graph()
+    for side in sides:
+        g.declare_scalar_external(side, "Unit")
+        g.declare_trigger_group(f"{side}_only", [side])
+    events = tuple((f"tick_{s}", EventRef(ExternalRef(s), ExternalRef(s))) for s in sides)
+    pair = g.add_node(NodeCall("Pair", events=events))
+    readers = {}
+    for side in sides:
+        tensor = TensorSpec(OutputRef(pair, side), (2,))
+        index = g.add_node(TensorIndex(tensor, (0,), "F64"))
+        reader = g.add_node(NodeCall("Read", inputs=(("x", OutputRef(index, "element")),)))
+        readers[side] = reader
+        g.add_output_ref(side + "_out", OutputRef(reader, "out"), type_name="F64")
+
+    prepared = prepare_graph(g, reg)
+    sched = lower_schedule(prepared)
+    reader_ids = {side: _runtime_node(sched, reader) for side, reader in readers.items()}
+    for side, reader in readers.items():
+        (call,) = prepared.access_table.calls_for_node(reader)
+        assert call.upstream_reads == (OutputRef(pair, side),)
+        plan = sched.entries[f"{side}_only"].plan
+        assert set(plan.all_nodes()).intersection(reader_ids.values()) == {reader_ids[side]}
+
+
+def test_compute_event_payload_read_does_not_wait_for_firing(tmp_path: Path) -> None:
+    m = import_generated_basic_module(tmp_path, "_tapeout_sched_alert")
+    with Graph() as g:
+        x = m.F64.external("x")
+        limit = m.F64.external("limit")
+        alert = m.ThresholdAlert(threshold=limit, value=x).alert
+        plain = m.Add(a=alert, b=alert)
+        logged = m.EventLogger(alert)
+        g.add_output("plain", plain)
+        g.add_output("logged", logged)
+        g.add_trigger_group("x_only", [x])
+
+    sched = lower_schedule(prepare_graph(g, load_registry(REGISTRY_PATH)))
+    event = sched.event_ids[alert.ref.trigger]
+    producer = sched.graph.events[event]
+    reader = _runtime_node(sched, plain.ref.node_id)
+    handler = _runtime_node(sched, logged.ref.node_id)
+    assert sched.graph.nodes[reader] == [producer]
+    full = sched.entries["all"].plan
+    assert full.root_nodes().index(producer) < full.root_nodes().index(reader)
+    fired = full.find_root_frame(event)
+    assert fired is not None and handler in fired.nodes()
+    restricted = sched.entries["x_only"].plan
+    frame = restricted.find_root_frame(sched.event_ids[ExternalRef("x")])
+    assert frame is not None and frame.nodes().index(producer) < frame.nodes().index(reader)
+    assert handler in restricted.all_nodes()
 
 
 def test_lower_schedule_multi_writer_counter_and_trigger_groups(tmp_path: Path) -> None:
@@ -83,8 +221,6 @@ def test_lower_schedule_multi_writer_counter_and_trigger_groups(tmp_path: Path) 
 
     # Multi-writer Counter.value has 2 runtime writers so it is NOT registered as a single-writer
     # EdgeId, while single-writer Add.output IS registered.
-    from tapeout.sort import NodeId
-
     cnt_calls = {
         NodeId(c_entry.call_id)
         for c_entry in prepared.access_table.calls_for_node(cnt.ref.node_id)
@@ -123,8 +259,8 @@ def test_immovable_for_emit_pins_externals_and_event_outputs() -> None:
     assert OutputRef(add_id, "output") not in pinned
 
 
-def test_lower_schedule_gather_copies_triggers_and_init_copy_boundaries() -> None:
-    """Gather copies pin externals, preserve EventRef triggers, and populate init_copies."""
+def test_lower_schedule_gather_copies_and_init_copy_boundaries() -> None:
+    """A pinned constant is copied at construction, an external also at runtime."""
     reg = make_registry(
         node_def(
             "Const",
@@ -156,14 +292,13 @@ def test_lower_schedule_gather_copies_triggers_and_init_copy_boundaries() -> Non
     p_id = g.add_node(NodeCall(definition="Producer", inputs=(("x", ExternalRef("x")),)))
     # Slot 0: ExternalRef("x") (immovable -> copied at boundary 0)
     # Slot 1: OutputRef(p_id, "out") (movable -> nested in-place)
-    # Slot 2: EventRef(clk, OutputRef(c_id, "out")) (duplicate/init-only -> copied if pinned,
-    #         or let's duplicate c_id so slot 2 nests and let's pin c_id via extra_immovable!)
+    # Slot 2: pinned init-only output
     gath_id = g.add_node(
         TensorGather(
             sources=(
                 ExternalRef("x"),
                 OutputRef(p_id, "out"),
-                EventRef(trigger=ExternalRef("clk"), data=OutputRef(c_id, "out")),
+                OutputRef(c_id, "out"),
             ),
             shape=(3,),
             element_type="F64",
@@ -209,49 +344,14 @@ def test_lower_schedule_gather_copies_triggers_and_init_copy_boundaries() -> Non
     assert order.index(by_slot[0].call_id) < order.index(vec3_nid)
     assert order.index(by_slot[2].call_id) < order.index(vec3_nid)
 
-    # Trigger group "clk_only" reaches the clk-triggered slot-2 copy and Vec3.compute!
-    clk_nodes = set(sched.entries["clk_only"].plan.all_nodes())
-    assert by_slot[2].call_id in clk_nodes
-    assert vec3_nid in clk_nodes
-    assert by_slot[0].call_id not in clk_nodes
+    runtime = sched.entries["all"].plan.all_nodes()
+    assert by_slot[2].call_id not in runtime
+    assert runtime.index(by_slot[0].call_id) < runtime.index(vec3_nid)
+    assert not sched.entries["clk_only"].plan.all_nodes()
 
 
 def test_literal_is_copied_into_gather_before_its_consumer_is_constructed() -> None:
-    base_reg = load_registry(REGISTRY_PATH).spec
-    const_node = load_registry(
-        {
-            "schema_version": 2,
-            "types": [{"name": "F64", "cpp_type": "double", "kind": "builtin"}],
-            "nodes": [
-                {
-                    "name": "ConstantF64",
-                    "cpp_type": "tapeout::ConstantF64",
-                    "cpp_header": "tapeout/constant.hpp",
-                    "has_state": False,
-                    "nttp_params": [
-                        {"name": "value", "cpp_type": "double", "type": "f64"},
-                    ],
-                    "methods": [
-                        {
-                            "kind": "init",
-                            "name": "init",
-                            "is_static": True,
-                            "ports": [
-                                {
-                                    "name": "output",
-                                    "access": "write",
-                                    "kind": "scalar",
-                                    "type": "F64",
-                                    "immutable": True,
-                                },
-                            ],
-                        }
-                    ],
-                }
-            ],
-        }
-    ).spec.nodes[0]
-    reg = index_registry(base_reg.model_copy(update={"nodes": (*base_reg.nodes, const_node)}))
+    reg = _registry_with_constant_f64()
     source = OutputRef(7, "output")
     element = OutputRef(1, "element")
     snapshot = GraphSnapshot(
@@ -275,28 +375,47 @@ def test_literal_is_copied_into_gather_before_its_consumer_is_constructed() -> N
     assert copy.copy.source == source and copy.copy.dest_buffer_id == 2
 
 
-def test_repeated_source_shares_dependencies_and_preserves_each_trigger() -> None:
+def test_repeated_source_shares_dependencies_on_all_runtime_writers() -> None:
     g = Graph()
-    g.declare_scalar_external("x", "F64")
-    ticks = [f"tick{i}" for i in range(64)]
-    for tick in ticks:
-        g.declare_scalar_external(tick, "Unit")
-    links = tuple(EventRef(ExternalRef(t), ExternalRef("x")) for t in ticks)
-    buf = g.add_node(TensorGather(links, (len(ticks),), "F64"))
-    g.add_output_ref("values", OutputRef(buf, "value"), type_name="F64", shape=(len(ticks),))
-    g.declare_trigger_group("first", [ticks[0]])
-    g.declare_trigger_group("last", [ticks[-1]])
+    g.declare_scalar_external("tick", "Unit")
+    g.declare_scalar_external("reset", "F64")
+    tick, reset = ExternalRef("tick"), ExternalRef("reset")
+    counter = g.add_node(
+        NodeCall(
+            "Counter",
+            events=(("trigger", EventRef(tick, tick)), ("new_value", EventRef(reset, reset))),
+            params=0.0,
+        )
+    )
+    value = OutputRef(counter, "value")
+    size = 64
+    buf = g.add_node(TensorGather((value,) * size, (size,), "F64"))
+    g.add_output_ref("values", OutputRef(buf, "value"), type_name="F64", shape=(size,))
+    g.declare_trigger_group("tick_only", ["tick"])
+    g.declare_trigger_group("reset_only", ["reset"])
 
-    sched = lower_schedule(prepare_graph(g, make_registry()))
+    sched = lower_schedule(prepare_graph(g, load_registry(REGISTRY_PATH)))
     validate_plan(sched.propagation, sched.graph)
-    assert sum(map(len, sched.graph.nodes.values())) <= 3 * len(ticks)
-    for group in ("first", "last"):
-        copies = {
-            binding.copy.dest_index
-            for nid in sched.entries[group].plan.all_nodes()
-            if isinstance(binding := sched.call_bindings[nid], ScheduledCopy)
-        }
-        assert copies == set(range(len(ticks)))
+    copies = {
+        binding.copy.dest_index: nid
+        for nid, binding in sched.call_bindings.items()
+        if isinstance(binding, ScheduledCopy)
+    }
+    assert set(copies) == set(range(1, size))
+    writers = {
+        sched.prepared.access_table[binding].method_name: nid
+        for nid, binding in sched.call_bindings.items()
+        if isinstance(binding, int)
+    }
+    assert set(writers) == {"on_increment", "on_reset"}
+    (join,) = sched.graph.nodes[copies[1]]
+    assert set(sched.graph.nodes[join]) == set(writers.values())
+    assert all(sched.graph.nodes[nid] == [join] for nid in copies.values())
+    for group, method_name in (("tick_only", "on_increment"), ("reset_only", "on_reset")):
+        order = sched.entries[group].plan.all_nodes()
+        assert set(order) & set(writers.values()) == {writers[method_name]}
+        assert order.index(writers[method_name]) < order.index(join)
+        assert set(copies.values()) <= set(order[order.index(join) + 1 :])
 
 
 def test_aggregate_and_tensor_event_readers_wait_for_their_own_gather_slots() -> None:
@@ -382,45 +501,57 @@ def _registry_with_constant_f64(base: RegistrySpec | None = None) -> NodeRegistr
     return index_registry(base_reg.model_copy(update={"nodes": (*base_reg.nodes, const_node)}))
 
 
-def test_indexed_method_reads_keep_only_selected_sources_and_view_triggers() -> None:
+def test_indexed_reads_wait_for_selected_writer_and_copy_through_views() -> None:
     g = Graph()
-    for name in ("x", "y", "clk"):
+    for name in ("x", "a", "b"):
         g.declare_scalar_external(name, "F64")
         g.declare_trigger_group(f"{name}_only", [name])
-    x, y, clk = ExternalRef("x"), ExternalRef("y"), ExternalRef("clk")
 
-    def pulse(name: str, index: TensorIndex) -> OutputRef:
-        element = OutputRef(g.add_node(index), "element")
-        reader = g.add_node(NodeCall("Pulse", inputs=(("input", element),)))
-        event = OutputRef(reader, "pulse")
-        g.add_output_ref(name, EventRef(event, event), type_name="Unit")
-        return event
+    def sample(name: str) -> OutputRef:
+        event = EventRef(ExternalRef(name), ExternalRef("x"))
+        logger = g.add_node(NodeCall("EventLogger", events=(("log", event),)))
+        return OutputRef(logger, "last")
 
-    buf = g.add_node(TensorGather((x, EventRef(clk, y)), (2,), "F64"))
-    row = g.add_node(TensorReshape(TensorSpec(OutputRef(buf, "value"), (2,)), (1, 2), "F64"))
-    first = pulse("first", TensorIndex(TensorSpec(OutputRef(row, "value"), (1, 2)), (0, 0), "F64"))
-
+    first, second = sample("a"), sample("b")
     fixed = g.add_node(
         NodeCall("ConstantF64", nttp_args=(("value", StructuralScalar("f64", 1.0)),))
     )
-    values = g.add_node(TensorGather((OutputRef(fixed, "output"), y), (2,), "F64"))
-    clocked = TensorSpec(EventRef(clk, OutputRef(values, "value")), (2,))
-    view = g.add_node(TensorSlice(clocked, (DimRange(0, 1),), (1,), "F64"))
-    tick = pulse("tick", TensorIndex(TensorSpec(OutputRef(view, "value"), (1,)), (0,), "F64"))
+    buf = g.add_node(TensorGather((first, second, OutputRef(fixed, "output")), (3,), "F64"))
+    row = g.add_node(TensorReshape(TensorSpec(OutputRef(buf, "value"), (3,)), (1, 3), "F64"))
+    view = g.add_node(
+        TensorSlice(
+            TensorSpec(OutputRef(row, "value"), (1, 3)), (DimIndex(0), DimRange(1, 3)), (2,), "F64"
+        )
+    )
+    tail = TensorSpec(OutputRef(view, "value"), (2,))
+    selected = OutputRef(g.add_node(TensorIndex(tail, (0,), "F64")), "element")
+    literal = OutputRef(g.add_node(TensorIndex(tail, (1,), "F64")), "element")
+    add = g.add_node(NodeCall("Add", inputs=(("a", selected), ("b", literal))))
+    g.add_output_ref("sum", OutputRef(add, "output"), type_name="F64")
 
-    sched = lower_schedule(prepare_graph(g, _registry_with_constant_f64()))
+    prepared = prepare_graph(g, _registry_with_constant_f64())
+    sched = lower_schedule(prepared, extra_immovable={first, second})
     runtime = sched.entries["all"].plan
     validate_plan(sched.propagation, sched.graph)
     validate_plan(runtime, restrict_to(sched.graph, set(runtime.all_nodes())))
-    (init_copy,) = sched.init_copies[sched.instance_order.index(fixed) + 1]
-    assert init_copy in sched.propagation.all_nodes() and init_copy not in runtime.all_nodes()
-    for event, trigger in ((first, x), (tick, clk)):
-        reader = sched.graph.events[sched.event_ids[event]]
-        frame = runtime.find_root_frame(sched.event_ids[trigger])
-        assert frame is not None and reader in frame.nodes()
-        for ref in (x, y, clk):
-            plan = sched.entries[f"{ref.name}_only"].plan
-            assert (reader in plan.all_nodes()) == (ref == trigger)
+    copies = {
+        binding.copy.dest_index: nid
+        for nid, binding in sched.call_bindings.items()
+        if isinstance(binding, ScheduledCopy)
+    }
+    assert sched.init_copies[sched.instance_order.index(fixed) + 1] == (copies[2],)
+    assert copies[2] in sched.propagation.all_nodes() and copies[2] not in runtime.all_nodes()
+    reader = _runtime_node(sched, add)
+    writer = _runtime_node(sched, second.node_id)
+    assert copies[1] in sched.graph.nodes[reader] and copies[0] not in sched.graph.nodes[reader]
+    for plan in (runtime, sched.entries["b_only"].plan):
+        frame = plan.find_root_frame(sched.event_ids[ExternalRef("b")])
+        assert frame is not None
+        order = frame.nodes()
+        assert order.index(writer) < order.index(copies[1]) < order.index(reader)
+    for name in ("x_only", "a_only"):
+        assert {writer, copies[1], reader}.isdisjoint(sched.entries[name].plan.all_nodes())
+    assert copies[0] in sched.entries["a_only"].plan.all_nodes()
 
 
 def test_nested_copy_follows_column_major_views_to_initialized_slot() -> None:

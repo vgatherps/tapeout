@@ -11,7 +11,6 @@ from typing import Any
 from tapeout.ir.nodes import (
     DimIndex,
     DimRange,
-    EventTensorSpec,
     FieldAccess,
     NodeCall,
     TensorGather,
@@ -21,7 +20,7 @@ from tapeout.ir.nodes import (
     TensorSpec,
     TensorTranspose,
 )
-from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link, OutputRef, data_of
+from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link, OutputRef
 from tapeout.prep._ir_walk import (
     NodeCallPortMaps,
     iter_link_endpoints,
@@ -625,7 +624,7 @@ class _GraphValidator:
             context=f"{label} source",
             node_id=node_id,
         )
-        src_info = self._resolve_link(source.ref, node_id=node_id, port=None)
+        src_info = self._resolve_endpoint(source.ref, node_id=node_id, port=None)
         self._check_tensor_source_shape(
             src_info, source.shape, context=label, node_id=node_id, port=None
         )
@@ -838,13 +837,6 @@ class _GraphValidator:
             )
 
         for pname, ev in ports.events.items():
-            if not isinstance(ev, EventRef):
-                raise GraphValidationError(
-                    f"event port {pname!r} on {node.definition!r} requires an EventRef, "
-                    f"got {type(ev).__name__}",
-                    node_id=nid,
-                    port=pname,
-                )
             self._check_scalar_link(
                 ev,
                 resolved.port_types[pname],
@@ -867,13 +859,6 @@ class _GraphValidator:
             )
 
         for pname, tev_spec in ports.tensor_events.items():
-            if not isinstance(tev_spec, EventTensorSpec) or not isinstance(tev_spec.ref, EventRef):
-                raise GraphValidationError(
-                    f"tensor event port {pname!r} on {node.definition!r} requires an "
-                    f"EventTensorSpec wrapping an EventRef",
-                    node_id=nid,
-                    port=pname,
-                )
             self._check_tensor_port_spec(
                 pname,
                 expected_reads[pname],
@@ -991,27 +976,25 @@ class _GraphValidator:
         agg_shapes: dict[str, list[tuple[int, ...]]] = {}
 
         for pname, link in ports.inputs.items():
-            info = self._resolve_link(link, node_id=nid, port=pname)
+            info = self._resolve_endpoint(link, node_id=nid, port=pname)
             if info.shape is None:
                 input_types[pname] = info.value_type
         for pname, ev in ports.events.items():
-            if isinstance(ev, EventRef):
-                info = self._resolve_link(ev, node_id=nid, port=pname)
-                if info.shape is None:
-                    input_types[pname] = info.value_type
+            info = self._resolve_link(ev, node_id=nid, port=pname)
+            if info.shape is None:
+                input_types[pname] = info.value_type
         for pname, tspec in ports.tensor_inputs.items():
-            info = self._resolve_link(tspec.ref, node_id=nid, port=pname)
+            info = self._resolve_endpoint(tspec.ref, node_id=nid, port=pname)
             input_types[pname] = info.value_type
             input_shapes[pname] = tspec.shape
         for pname, tev_spec in ports.tensor_events.items():
-            if isinstance(tev_spec, EventTensorSpec) and isinstance(tev_spec.ref, EventRef):
-                info = self._resolve_link(tev_spec.ref, node_id=nid, port=pname)
-                input_types[pname] = info.value_type
-                input_shapes[pname] = tev_spec.shape
+            info = self._resolve_link(tev_spec.ref, node_id=nid, port=pname)
+            input_types[pname] = info.value_type
+            input_shapes[pname] = tev_spec.shape
         for pname, links in ports.aggregate_inputs.items():
             member_vts: list[ValueType] = []
             for link in links:
-                info = self._resolve_link(link, node_id=nid, port=pname)
+                info = self._resolve_endpoint(link, node_id=nid, port=pname)
                 if info.shape is None:
                     member_vts.append(info.value_type)
             if member_vts:
@@ -1020,7 +1003,7 @@ class _GraphValidator:
             member_vts_t: list[ValueType] = []
             member_shps_t: list[tuple[int, ...]] = []
             for tspec in tspecs:
-                info = self._resolve_link(tspec.ref, node_id=nid, port=pname)
+                info = self._resolve_endpoint(tspec.ref, node_id=nid, port=pname)
                 member_vts_t.append(info.value_type)
                 member_shps_t.append(tspec.shape)
             if member_vts_t:
@@ -1080,7 +1063,7 @@ class _GraphValidator:
         self._register_node_call_outputs(nid, node, node_def, resolved)
 
     def _validate_field_access(self, nid: int, node: FieldAccess) -> None:
-        src_info = self._resolve_link(node.source, node_id=nid, port=None)
+        src_info = self._resolve_endpoint(node.source, node_id=nid, port=None)
         if src_info.shape is not None:
             raise GraphValidationError(
                 f"FieldAccess requires a scalar struct source, got tensor of shape "
@@ -1117,7 +1100,7 @@ class _GraphValidator:
                 node_id=nid,
             )
 
-        src_data = data_of(node.source)
+        src_data = node.source
         if (
             isinstance(src_data, OutputRef)
             and src_data.port == "field"

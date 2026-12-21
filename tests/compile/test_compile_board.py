@@ -314,10 +314,11 @@ def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) 
 
 def test_end_to_end_out_of_order_wire_snapshot_and_shared_dso(tmp_path: Path) -> None:
     """Out-of-order wire GraphSnapshot compiles to a shared library and loads via dlopen."""
-    registry = _registry_with_constant_f64()
+    registry = load_registry_schema(REGISTRY_PATH)
 
     x, clk, other = ExternalRef("x"), ExternalRef("clk"), ExternalRef("other")
     pulse = OutputRef(7, "pulse")
+    last = OutputRef(11, "last")
     clocked = OutputRef(13, "pulse")
     snap = GraphSnapshot(
         externals=(
@@ -335,14 +336,15 @@ def test_end_to_end_out_of_order_wire_snapshot_and_shared_dso(tmp_path: Path) ->
             # The outer gather has the lower ID, but must read the inner copy after it runs.
             2: TensorGather((OutputRef(3, "element"),), (1,), "F64"),
             3: TensorIndex(TensorSpec(OutputRef(4, "value"), (2,)), (0,), "F64"),
-            4: TensorGather((x, EventRef(clk, x)), (2,), "F64"),
+            4: TensorGather((x, x), (2,), "F64"),
             5: TensorGather((x, other), (2,), "F64"),
             6: TensorIndex(TensorSpec(OutputRef(5, "value"), (2,)), (0,), "F64"),
             7: NodeCall("Pulse", inputs=(("input", OutputRef(6, "element")),)),
-            8: TensorGather((EventRef(clk, OutputRef(9, "element")),), (1,), "F64"),
-            9: TensorIndex(TensorSpec(OutputRef(10, "value"), (1,)), (0,), "F64"),
-            10: TensorGather((OutputRef(11, "output"),), (1,), "F64"),
-            11: NodeCall("ConstantF64", nttp_args=(("value", StructuralScalar("f64", 1.0)),)),
+            # last lives in slot 0. The outer gather reads the copy in slot 1.
+            8: TensorGather((OutputRef(9, "element"),), (1,), "F64"),
+            9: TensorIndex(TensorSpec(OutputRef(10, "value"), (2,)), (1,), "F64"),
+            10: TensorGather((last, last), (2,), "F64"),
+            11: NodeCall("EventLogger", events=(("log", EventRef(clk, x)),)),
             12: TensorIndex(TensorSpec(OutputRef(8, "value"), (1,)), (0,), "F64"),
             13: NodeCall("Pulse", inputs=(("input", OutputRef(12, "element")),)),
         },
@@ -352,6 +354,7 @@ def test_end_to_end_out_of_order_wire_snapshot_and_shared_dso(tmp_path: Path) ->
             OutputDecl("y", OutputRef(0, "output"), "F64"),
             OutputDecl("nested", OutputRef(2, "value"), "F64", (1,)),
             OutputDecl("positive", EventRef(pulse, pulse), "Unit"),
+            OutputDecl("copied", OutputRef(8, "value"), "F64", (1,)),
             OutputDecl("clocked", EventRef(clocked, clocked), "Unit"),
         ),
         trigger_groups=(("other_only", ("other",)),),
@@ -363,6 +366,7 @@ def test_end_to_end_out_of_order_wire_snapshot_and_shared_dso(tmp_path: Path) ->
     run = build_server(tmp_path, bundle)
     positive = {"cmd": "get_event", "name": "positive"}
     clocked_out = {"cmd": "get_event", "name": "clocked"}
+    copied = {"cmd": "get_output", "name": "copied"}
     check_transcript(
         run,
         ({"cmd": "set_external", "name": "x", "value": 4.5}, {}),
@@ -371,11 +375,23 @@ def test_end_to_end_out_of_order_wire_snapshot_and_shared_dso(tmp_path: Path) ->
         ({"cmd": "get_output", "name": "nested"}, {"data": [4.5]}),
         (positive, {"data": None, "fired": True}),
         (clocked_out, {"data": None, "fired": False}),
+        (copied, {"data": [0]}),
         ({"cmd": "set_external", "name": "other", "value": 7.0}, {}),
         ({"cmd": "call_group_main_only", "name": "other_only"}, {}),
         (positive, {"data": None, "fired": False}),
         ({"cmd": "set_external", "name": "clk", "value": None}, {}),
         ({"cmd": "call_main_only"}, {}),
         (clocked_out, {"data": None, "fired": True}),
+        (copied, {"data": [4.5]}),
+        ({"cmd": "call_cleanup"}, {}),
+        ({"cmd": "set_external", "name": "x", "value": -2.0}, {}),
+        ({"cmd": "call_main_only"}, {}),
+        (clocked_out, {"data": None, "fired": False}),
+        (copied, {"data": [4.5]}),
+        ({"cmd": "call_cleanup"}, {}),
+        ({"cmd": "set_external", "name": "clk", "value": None}, {}),
+        ({"cmd": "call_main_only"}, {}),
+        (clocked_out, {"data": None, "fired": False}),
+        (copied, {"data": [-2]}),
         params=params_json,
     )
