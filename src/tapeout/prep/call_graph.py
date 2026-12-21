@@ -94,7 +94,6 @@ class _TransparentResolver:
         self._nodes = nodes
         self._memo: dict[int, _DepNode] = {}
         self._views: dict[OutputRef, TensorView] = {}
-        self.resolve_visits: int = 0
 
     def _sources(self, node: GraphNode) -> tuple[Endpoint, ...]:
         if isinstance(node, TensorGather):
@@ -140,7 +139,6 @@ class _TransparentResolver:
                     ):
                         stack.append((src.node_id, None))
             else:
-                self.resolve_visits += len(sources)
                 if len(sources) == 1:
                     self._memo[nid] = self._resolved(sources[0])
                 else:
@@ -159,7 +157,6 @@ class _TransparentResolver:
         stack: list[_DepNode] = [root]
         while stack:
             node = stack.pop()
-            self.resolve_visits += 1
             nid = id(node)
             if nid in seen_ids:
                 continue

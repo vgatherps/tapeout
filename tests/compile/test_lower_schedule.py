@@ -4,7 +4,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from tapeout.compile import LoweredSchedule, ScheduledCopy, immovable_for_emit, lower_schedule
+import pytest
+
+from tapeout.compile import (
+    LoweredSchedule,
+    ScheduledCopy,
+    immovable_for_emit,
+    lower_board,
+    lower_schedule,
+)
+from tapeout.emit import BufferRef, Copy, Ref
 from tapeout.ir.graph import Graph
 from tapeout.ir.nodes import (
     DimIndex,
@@ -529,7 +538,8 @@ def test_indexed_reads_wait_for_selected_writer_and_copy_through_views() -> None
     add = g.add_node(NodeCall("Add", inputs=(("a", selected), ("b", literal))))
     g.add_output_ref("sum", OutputRef(add, "output"), type_name="F64")
 
-    prepared = prepare_graph(g, _registry_with_constant_f64())
+    registry = _registry_with_constant_f64()
+    prepared = prepare_graph(g, registry)
     sched = lower_schedule(prepared, extra_immovable={first, second})
     runtime = sched.entries["all"].plan
     validate_plan(sched.propagation, sched.graph)
@@ -552,6 +562,9 @@ def test_indexed_reads_wait_for_selected_writer_and_copy_through_views() -> None
     for name in ("x_only", "a_only"):
         assert {writer, copies[1], reader}.isdisjoint(sched.entries[name].plan.all_nodes())
     assert copies[0] in sched.entries["a_only"].plan.all_nodes()
+
+    board = lower_board(g, registry)
+    assert board.instances[add].reads == {"a": Ref(BufferRef(buf), 1), "b": Ref(BufferRef(buf), 2)}
 
 
 def test_nested_copy_follows_column_major_views_to_initialized_slot() -> None:
@@ -577,13 +590,78 @@ def test_nested_copy_follows_column_major_views_to_initialized_slot() -> None:
     outer = g.add_node(TensorGather((OutputRef(idx, "element"),), (1,), "F64"))
     g.add_output_ref("value", OutputRef(outer, "value"), type_name="F64", shape=(1,))
 
-    sched = lower_schedule(prepare_graph(g, _registry_with_constant_f64(make_registry().spec)))
+    registry = _registry_with_constant_f64(make_registry().spec)
+    sched = lower_schedule(prepare_graph(g, registry))
     inner_id, outer_id = sched.init_copies[1]
     inner_copy = sched.call_bindings[inner_id]
     outer_copy = sched.call_bindings[outer_id]
     assert isinstance(inner_copy, ScheduledCopy) and inner_copy.copy.dest_index == 1
     assert isinstance(outer_copy, ScheduledCopy) and outer_copy.copy.dest_buffer_id == outer
     assert inner_id in sched.graph.nodes[outer_id]
+
+    board = lower_board(g, registry)
+    assert board.calls[outer_id] == Copy(Ref(BufferRef(buf), 1), Ref(BufferRef(outer), 0))
+
+
+@pytest.mark.parametrize("depth", [0, 32])
+def test_many_readers_select_distinct_slots_of_one_shared_view(depth: int) -> None:
+    g = Graph()
+    n = 32
+    sources = tuple(ExternalRef(g.declare_scalar_external(f"x{i}", "F64").name) for i in range(n))
+    buf = g.add_node(TensorGather(sources, (n,), "F64"))
+    view = TensorSpec(OutputRef(buf, "value"), (n,))
+    for _ in range(depth):
+        reshape = g.add_node(TensorReshape(view, (1, n), "F64"))
+        view = TensorSpec(OutputRef(reshape, "value"), (1, n))
+    readers = []
+    for i in range(n):
+        index = g.add_node(TensorIndex(view, (0, i) if depth else (i,), "F64"))
+        item = OutputRef(index, "element")
+        reader = g.add_node(NodeCall("Add", inputs=(("a", item), ("b", item))))
+        g.add_output_ref(f"sum{i}", OutputRef(reader, "output"), type_name="F64")
+        readers.append(reader)
+
+    registry = load_registry(REGISTRY_PATH)
+    prepared = prepare_graph(g, registry)
+    board = lower_board(g, registry)
+    for i, reader in enumerate(readers):
+        (call,) = prepared.access_table.calls_for_node(reader)
+        assert call.upstream_reads == (sources[i],)
+        slot = Ref(BufferRef(buf), i)
+        assert board.instances[reader].reads == {"a": slot, "b": slot}
+
+
+def test_construction_drains_views_before_choosing_next_ready_instance() -> None:
+    # Reader 0 selects constant 1, but construction must also wait for the other slot (2).
+    # As soon as both are ready it wins the tie with independent instance 3.
+    item = OutputRef(4, "element")
+    first, second = OutputRef(1, "output"), OutputRef(2, "output")
+
+    def constant(value: float) -> NodeCall:
+        return NodeCall("Constant", params=DecodedParamStruct((("value", value),)))
+
+    snap = GraphSnapshot(
+        externals=(),
+        nodes={
+            0: NodeCall("Add", inputs=(("a", item), ("b", item))),
+            1: constant(1.0),
+            2: constant(2.0),
+            3: constant(3.0),
+            4: TensorIndex(TensorSpec(OutputRef(5, "value"), (1, 3)), (0, 2), "F64"),
+            5: TensorReshape(TensorSpec(OutputRef(6, "value"), (3,)), (1, 3), "F64"),
+            6: TensorGather((first, second, first), (3,), "F64"),
+        },
+        tags={nid: frozenset() for nid in range(7)},
+        unique_names={},
+        outputs=(
+            OutputDecl("sum", OutputRef(0, "output"), "F64"),
+            OutputDecl("independent", OutputRef(3, "output"), "F64"),
+        ),
+        trigger_groups=(),
+    )
+    board = lower_board(snap, load_registry(REGISTRY_PATH))
+    assert tuple(board.instances) == (1, 2, 0, 3)
+    assert board.instances[0].reads["a"] == Ref(BufferRef(6), 2)
 
 
 def test_lower_schedule_topologically_orders_out_of_order_wire_instances() -> None:

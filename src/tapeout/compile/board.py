@@ -32,12 +32,14 @@ from tapeout.prep import (
     index_registry,
     prepare_graph,
 )
-from tapeout.prep._ir_walk import column_major_index
+from tapeout.prep._ir_walk import TensorView, tensor_view
 from tapeout.registry import RegistrySpec, ValueType
 from tapeout.sort import CutConfig, NodeId, SchedulerFactory
 
 
-def _resolve_ref(validated: ValidatedGraph, ep: Endpoint) -> Ref:
+def _resolve_ref(
+    validated: ValidatedGraph, ep: Endpoint, views: dict[Endpoint, TensorView]
+) -> Ref:
     """Resolve a data endpoint through fields and indices to an emit ``Ref``."""
     if isinstance(ep, ExternalRef):
         return Ref(ep)
@@ -46,12 +48,16 @@ def _resolve_ref(validated: ValidatedGraph, ep: Endpoint) -> Ref:
     node = nodes[ep.node_id]
     if isinstance(node, FieldAccess):
         res = validated.field_resolutions[ep.node_id]
-        base_ref = _resolve_ref(validated, res.base)
+        base_ref = _resolve_ref(validated, res.base, views)
         return Ref(base_ref.base, base_ref.index, base_ref.fields + res.field_path)
 
     if isinstance(node, TensorIndex):
-        flat = column_major_index(node.indices, node.source.shape)
-        src_ep = node.source.ref
+        base = node.source.ref
+        view = views.get(base)
+        if view is None:
+            views[base] = view = tensor_view(nodes, base)
+        src_ep = view.source
+        flat = view.source_index(node)
         if isinstance(src_ep, ExternalRef):
             return Ref(src_ep, flat)
         src_node = nodes[src_ep.node_id]
@@ -71,7 +77,9 @@ def _resolve_ref(validated: ValidatedGraph, ep: Endpoint) -> Ref:
     raise ValueError(f"unsupported native view node {ep.node_id}: {type(node).__name__}")
 
 
-def _build_instance(validated: ValidatedGraph, nid: int) -> Instance:
+def _build_instance(
+    validated: ValidatedGraph, nid: int, views: dict[Endpoint, TensorView]
+) -> Instance:
     node = validated.snapshot.nodes[nid]
     assert isinstance(node, NodeCall)
     if (
@@ -86,27 +94,22 @@ def _build_instance(validated: ValidatedGraph, nid: int) -> Instance:
         )
     reads: dict[str, Ref] = {}
     for port_name, link in node.inputs:
-        reads[port_name] = _resolve_ref(validated, link)
+        reads[port_name] = _resolve_ref(validated, link, views)
     for port_name, ev_link in node.events:
-        reads[port_name] = _resolve_ref(validated, ev_link.data)
+        reads[port_name] = _resolve_ref(validated, ev_link.data, views)
     resolved = dict(validated.resolved_nttp_args.get(nid, {}))
     return Instance(node.definition, reads, resolved)
 
 
-def lower_board(
+def _assemble_board(
     graph: Graph | GraphSnapshot,
     registry: RegistrySpec | NodeRegistry,
     *,
-    extra_roots: Collection[int] = (),
-    scheduler: SchedulerFactory | None = None,
-    cut_config: CutConfig | None = None,
-    require_contracts: bool = False,
-) -> BoardSpec:
-    """Lower a ``Graph`` or ``GraphSnapshot`` into a validated ``BoardSpec``.
-
-    Runs ``prepare_graph`` -> ``plan_graph_gathers`` -> ``lower_schedule`` -> ``BoardSpec``
-    and verifies physical/type/construction/schedule invariants with ``check_board``.
-    """
+    extra_roots: Collection[int],
+    scheduler: SchedulerFactory | None,
+    cut_config: CutConfig | None,
+    require_contracts: bool,
+) -> tuple[RegistrySpec, BoardSpec]:
     node_reg = registry if isinstance(registry, NodeRegistry) else index_registry(registry)
     prepared = prepare_graph(
         graph, node_reg, extra_roots=extra_roots, require_contracts=require_contracts
@@ -135,14 +138,15 @@ def lower_board(
             raise ValueError(f"cannot place non-output endpoint {ep} in_place")
         in_place[ep] = Ref(BufferRef(nesting.buffer_id), nesting.element_index)
 
-    instances = {nid: _build_instance(validated, nid) for nid in sched.instance_order}
+    views: dict[Endpoint, TensorView] = {}
+    instances = {nid: _build_instance(validated, nid, views) for nid in sched.instance_order}
 
     calls: dict[NodeId, Method | Copy | None] = {}
     for call_nid, binding in sched.call_bindings.items():
         if binding is None:
             calls[call_nid] = None
         elif isinstance(binding, ScheduledCopy):
-            src_ref = _resolve_ref(validated, binding.copy.source)
+            src_ref = _resolve_ref(validated, binding.copy.source, views)
             dst_ref = Ref(BufferRef(binding.copy.dest_buffer_id), binding.copy.dest_index)
             calls[call_nid] = Copy(src_ref, dst_ref)
         else:
@@ -153,7 +157,7 @@ def lower_board(
     outputs: dict[str, Ref] = {}
     output_events: dict[str, Endpoint] = {}
     for out_decl in snapshot.outputs:
-        outputs[out_decl.name] = _resolve_ref(validated, data_of(out_decl.ref))
+        outputs[out_decl.name] = _resolve_ref(validated, data_of(out_decl.ref), views)
         if isinstance(out_decl.ref, EventRef):
             output_events[out_decl.name] = out_decl.ref.trigger
 
@@ -180,7 +184,28 @@ def lower_board(
         dead_params=snapshot.dead_params,
         unique_names=unique_names,
     )
-    check_board(node_reg.spec, spec)
+    return node_reg.spec, spec
+
+
+def lower_board(
+    graph: Graph | GraphSnapshot,
+    registry: RegistrySpec | NodeRegistry,
+    *,
+    extra_roots: Collection[int] = (),
+    scheduler: SchedulerFactory | None = None,
+    cut_config: CutConfig | None = None,
+    require_contracts: bool = False,
+) -> BoardSpec:
+    """Lower a graph into a ``BoardSpec`` and validate its physical bindings and schedule."""
+    reg_spec, spec = _assemble_board(
+        graph,
+        registry,
+        extra_roots=extra_roots,
+        scheduler=scheduler,
+        cut_config=cut_config,
+        require_contracts=require_contracts,
+    )
+    check_board(reg_spec, spec)
     return spec
 
 
@@ -198,8 +223,7 @@ def compile_board(
     require_contracts: bool = False,
 ) -> dict[str, str]:
     """Compile a ``Graph`` or ``GraphSnapshot`` end-to-end into a C++20 board source bundle."""
-    reg_spec = registry.spec if isinstance(registry, NodeRegistry) else registry
-    spec = lower_board(
+    reg_spec, spec = _assemble_board(
         graph,
         registry,
         extra_roots=extra_roots,

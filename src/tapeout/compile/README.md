@@ -15,11 +15,9 @@ GatherAllocationPlan  (in-place nestings + single-hop copies)
   ▼  tapeout.compile.lower_schedule() -> tapeout.sort.topological_sort()
 LoweredSchedule  (construction order, init_copies, full + per-trigger-group ExecutionPlans)
   │
-  ▼  tapeout.compile.lower_board() -> tapeout.emit.check_board()
-BoardSpec
-  │
-  ▼  tapeout.compile.compile_board() -> tapeout.emit.emit_board()
-C++20 source bundle + linker export files
+  ▼  BoardSpec
+  ├─ lower_board()   → check_board() → validated BoardSpec
+  └─ compile_board() → emit_board()  → C++20 source bundle + linker export files
 ```
 
 ## Entry Points
@@ -40,8 +38,10 @@ Registered `ConstOut` nodes (such as `tapeout::ConstantF64` and `tapeout::Consta
 
 A method reading `gather([x, y])[0]` waits for the copy of `x`, not `y`. A whole-tensor
 reader waits for every copy, including tensors in aggregate inputs and event payloads.
-Indexing through a slice, transpose or reshape selects the same source in preparation
-and scheduling. Native emission still supports only direct indexing of externals and gathers.
+A scalar index through a slice, transpose or reshape selects the same physical element
+in scheduling and native code, including fields of that element. Two slots containing
+the same value still have distinct addresses. Construction waits for every producer in
+the gather, even when a runtime method reads only one slot.
 
 [Repeated copies](../gather/README.md) wait for the same writers. If an event handler
 writes `last` on `tick`, copies of `last` and a reader that depends only on those
