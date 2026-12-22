@@ -1,6 +1,7 @@
 """Lower resolved calls and storage routes to addressable C++ expressions."""
 
 from collections.abc import Mapping
+from itertools import chain
 
 from tapeout.emit._cpp import (
     cpp_type,
@@ -14,6 +15,7 @@ from tapeout.emit.bindings import (
     BoardSpec,
     Buffer,
     BufferRef,
+    Copy,
     Entry,
     Instance,
     Method,
@@ -26,6 +28,7 @@ from tapeout.registry import (
     MethodSpec,
     NodeSpec,
     NttpParamSpec,
+    ParamFieldSpec,
     PortSpec,
     RegistrySpec,
     StructuralScalar,
@@ -218,9 +221,17 @@ class Render:
             if node.has_state or node.has_immutable_outputs:
                 self.headers.update(hdrs)
 
-        # A field can reach a port without ever having its own storage root.
+        # Unlike read ports, erased exports and assignments don't enforce the source type.
+        projections: dict[tuple[ValueType, tuple[str, ...]], ValueType] = {}
+        sources = (call.source for call in spec.calls.values() if isinstance(call, Copy))
+        for ref in chain(spec.outputs.values(), sources):
+            if ref.fields:
+                key = (bound.types[ref.base], ref.fields)
+                if key not in projections:
+                    projections[key] = bound.type_of(ref)
+
         used: set[ValueType] = set(bound.types.values())
-        used.update(bound.type_of(ref) for ref in spec.outputs.values() if ref.fields)
+        used.update(projections.values())
         used.update(bound.port_types.values())
         ordered_used = sorted(
             used, key=lambda vt: format_abi_type(vt, types_by_name[vt.family])
@@ -230,7 +241,7 @@ class Render:
             for vt in ordered_used
         }
         self.cpp = {root: self.types[vt] for root, vt in bound.types.items()}
-        self.verification_checks: list[str] = self._build_verification_checks()
+        self.verification_checks: list[str] = self._build_verification_checks(projections)
         self.layout = plan_storage(
             [e.plan for e in spec.entries.values()], bound.access, bound.candidates if reuse else {}
         )
@@ -250,7 +261,8 @@ class Render:
     def _emit_nttp_verification(
         self,
         checks: list[str],
-        verified_structs: set[str],
+        verified_structs: set[tuple[str, tuple[ParamFieldSpec, ...]]],
+        struct_arities: set[tuple[str, int]],
         *,
         cpp_inst: str,
         family_label: str,
@@ -279,13 +291,10 @@ class Render:
                     f"static_assert(tapeout::detail::verify_nttp_struct_arg<"
                     f'{cpp_inst}, {p_idx}, "{np_spec.name}", {struct_cpp}>(), "{msg}");'
                 )
-                if struct_cpp not in verified_structs:
-                    verified_structs.add(struct_cpp)
-                    amsg = f"NTTP struct {np_spec.cpp_type} field arity mismatch"
-                    checks.append(
-                        f"static_assert(tapeout::detail::verify_nttp_struct_arity<"
-                        f'{struct_cpp}, {len(np_spec.fields)}>(), "{amsg}");'
-                    )
+                declaration = (struct_cpp, np_spec.fields)
+                if declaration not in verified_structs:
+                    verified_structs.add(declaration)
+                    struct_arities.add((struct_cpp, len(np_spec.fields)))
                     for f in np_spec.fields:
                         fname = field_name(f.name, f"NTTP struct {np_spec.cpp_type!r}")
                         expected_field_cpp = _declared_scalar_cpp_type(f.cpp_type)
@@ -296,10 +305,13 @@ class Render:
                             f'{expected_field_cpp}>(), "{fmsg}");'
                         )
 
-    def _build_verification_checks(self) -> list[str]:
+    def _build_verification_checks(
+        self, projections: Mapping[tuple[ValueType, tuple[str, ...]], ValueType]
+    ) -> list[str]:
         """Build compile-time static_assert checks verifying live C++ headers vs registry."""
         checks: list[str] = []
-        verified_structs: set[str] = set()
+        verified_structs: set[tuple[str, tuple[ParamFieldSpec, ...]]] = set()
+        struct_arities: set[tuple[str, int]] = set()
 
         # 1. Verify every distinct emitted value specialization (externals, buffers, ports).
         for vt, val_cpp in self.types.items():
@@ -312,9 +324,19 @@ class Render:
             self._emit_nttp_verification(
                 checks,
                 verified_structs,
+                struct_arities,
                 cpp_inst=val_cpp,
                 family_label=f"value family {vt.family}",
                 nttp_params=ts.nttp_params,
+            )
+
+        for (root, fields), expected in projections.items():
+            path = ".".join(field_name(name, f"type {root!r}") for name in fields)
+            expr = f"std::declval<{self.types[root]}&>().{path}"
+            checks.append(
+                f"static_assert(std::is_same_v<std::remove_const_t<decltype({expr})>, "
+                f'{self.types[expected]}>, "projected field {root.family}.{path} '
+                'type does not match registry");'
             )
 
         # 2. Verify every distinct emitted node specialization.
@@ -324,6 +346,8 @@ class Render:
             if inst_cpp in verified_insts:
                 continue
             verified_insts.add(inst_cpp)
+            if (params := node.params) is not None and params.is_struct:
+                struct_arities.add((cpp_type(params.cpp_type), len(params.fields)))
             has_state = "true" if node.has_state else "false"
             checks.append(
                 f"static_assert(tapeout::detail::verify_node_contract<"
@@ -352,9 +376,15 @@ class Render:
             self._emit_nttp_verification(
                 checks,
                 verified_structs,
+                struct_arities,
                 cpp_inst=inst_cpp,
                 family_label=f"node family {node.name}",
                 nttp_params=node.nttp_params,
+            )
+        for struct_cpp, count in sorted(struct_arities):
+            checks.append(
+                f"static_assert(tapeout::detail::verify_param_struct_arity<"
+                f'{struct_cpp}, {count}>(), "parameter struct {struct_cpp} field arity mismatch");'
             )
         return checks
 

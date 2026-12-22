@@ -75,6 +75,34 @@ def dump_registry(tmp_path: Path, source: str) -> Path:
     return registry
 
 
+def _compile_init(tmp_path: Path, bundle: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Compile only the translation unit that checks the board against its headers."""
+    board_dir = tmp_path / "board_init"
+    board_dir.mkdir(exist_ok=True)
+    for filename, text in bundle.items():
+        (board_dir / filename).write_text(text, encoding="utf-8")
+    return subprocess.run(
+        [
+            *_compiler(), "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+            "-iquote", str(board_dir), f"-I{tmp_path}", f"-I{_CPP / 'include'}",
+            "-c", str(board_dir / "init.cpp"), "-o", str(board_dir / "init.o"),
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+
+def _compile_init_expect_failure(tmp_path: Path, bundle: dict[str, str]) -> str:
+    proc = _compile_init(tmp_path, bundle)
+    assert proc.returncode != 0, "expected init.cpp compilation to fail loudly"
+    return proc.stderr
+
+
+def _compile_init_expect_success(tmp_path: Path, bundle: dict[str, str]) -> None:
+    proc = _compile_init(tmp_path, bundle)
+    assert proc.returncode == 0, f"expected init.cpp to compile cleanly:\n{proc.stderr}"
+
+
 def compile_cpp(
     tmp_path: Path, source: str, *, shared: bool = False, link_host: bool = False,
     **boards: dict[str, str],
