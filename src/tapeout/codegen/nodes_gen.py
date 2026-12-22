@@ -154,7 +154,14 @@ def render_node_block(
     for p in ports.scalar_inputs:
         arg_params.append(f"{p.name}: {type_py_names[p.type]}")
     for p in ports.tensor_inputs:
-        arg_params.append(f"{p.name}: _to.Tensor[{type_py_names[p.type]}]")
+        rank = p.ndim if p.dims is None else len(p.dims)
+        elem = type_py_names[p.type]
+        if rank is None:
+            args = f"{elem}, _to_b.tuple[_to_b.int, ...], _to.Event" if p.is_event else elem
+            arg_params.append(f"{p.name}: _to.Tensor[{args}]")
+        else:
+            link = ", _to.Event" if p.is_event else ""
+            arg_params.append(f"{p.name}: _to.Tensor{rank}D[{elem}{link}]")
     for p in ports.event_inputs:
         arg_params.append(f"{p.name}: {type_py_names[p.type]}[_to.Event]")
     for np_spec in ports.explicit_nttp_params:
@@ -212,7 +219,8 @@ def render_node_block(
     for p in ports.event_inputs:
         checks.append(f"({p.name!r}, {p.name}, {type_py_names[p.type]}, True)")
     tensor_checks: list[str] = [
-        f"({p.name!r}, {p.name}, {type_py_names[p.type]})" for p in ports.tensor_inputs
+        f"({p.name!r}, {p.name}, {type_py_names[p.type]}, {p.is_event})"
+        for p in ports.tensor_inputs
     ]
     if checks or tensor_checks:
         fn_lines.append("    _to_g = _to_rt.validate_and_resolve_graph(")
@@ -302,10 +310,20 @@ def render_node_block(
         for p in ports.scalar_inputs:
             fn_lines.append(f"                ({p.name!r}, {p.name}._to_data),")
         fn_lines.append("            ),")
-    if ports.tensor_inputs:
+    tensors = [p for p in ports.tensor_inputs if not p.is_event]
+    tensor_events = [p for p in ports.tensor_inputs if p.is_event]
+    if tensors:
         fn_lines.append("            tensor_inputs=(")
-        for p in ports.tensor_inputs:
+        for p in tensors:
             fn_lines.append(f"                ({p.name!r}, {p.name}.spec),")
+        fn_lines.append("            ),")
+    if tensor_events:
+        fn_lines.append("            tensor_events=(")
+        for p in tensor_events:
+            fn_lines.append(
+                f"                ({p.name!r}, _to_rt.EventTensorSpec("
+                f"{p.name}._to_event_ref(), {p.name}.shape)),"
+            )
         fn_lines.append("            ),")
     if ports.event_inputs:
         fn_lines.append("            events=(")
@@ -410,6 +428,7 @@ def generate_nodes_code(
     if any(
         len(ports.outputs) > 1
         or any(p.is_tensor for p in ports.outputs)
+        or any(p.is_event and p.ndim is None and p.dims is None for p in ports.tensor_inputs)
         or (node.params is not None and not node.params.is_struct)
         or any(not np_spec.is_struct for np_spec in ports.explicit_nttp_params)
         for node, ports in resolved
@@ -447,20 +466,22 @@ def generate_nodes_code(
         specs = registry.type_map()
         roots = sorted(used_types)
         declarations = {
-            spec.name: spec
-            for name in roots
-            for spec in _transitive_type_contracts(name, specs)
+            spec.name: spec for name in roots for spec in _transitive_type_contracts(name, specs)
         }
         expected = {name: _semantic_wire(spec) for name, spec in declarations.items()}
-        body_blocks.append("\n".join([
-            "_to_TYPE_CONTRACTS = {",
-            *(f"    {name!r}: {type_py_names[name]}._to_contracts," for name in roots),
-            "}",
-            "_to_TYPE_SPECS = _to_rt.bind_split_types(",
-            "    _to_TYPE_CONTRACTS,",
-            f"    {_format_literal(expected, indent=4)},",
-            ")",
-        ]))
+        body_blocks.append(
+            "\n".join(
+                [
+                    "_to_TYPE_CONTRACTS = {",
+                    *(f"    {name!r}: {type_py_names[name]}._to_contracts," for name in roots),
+                    "}",
+                    "_to_TYPE_SPECS = _to_rt.bind_split_types(",
+                    "    _to_TYPE_CONTRACTS,",
+                    f"    {_format_literal(expected, indent=4)},",
+                    ")",
+                ]
+            )
+        )
     elif has_nodes:
         body_blocks.append(
             "_to_TYPE_SPECS, _to_TYPE_CONTRACTS = _to_rt.precompute_type_contracts(())"

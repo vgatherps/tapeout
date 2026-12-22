@@ -11,6 +11,7 @@ import numpy as np
 from pydantic import BaseModel
 
 from tapeout.ir.graph import Graph, resolve_graph
+from tapeout.ir.nodes import EventTensorSpec as EventTensorSpec
 from tapeout.ir.nodes import TensorSpec as TensorSpec
 from tapeout.ir.refs import OutputRef
 from tapeout.registry import (
@@ -42,7 +43,7 @@ from tapeout.types.tensor import Tensor
 def validate_and_resolve_graph(
     graph: Graph | None,
     *checked_ports: tuple[str, Any, type[Edge[Any]], bool],
-    tensor_ports: tuple[tuple[str, Any, type[ScalarFactory[Scalar[Value]]]], ...] = (),
+    tensor_ports: tuple[tuple[str, Any, type[ScalarFactory[Scalar[Value]]], bool], ...] = (),
 ) -> Graph:
     """Validate every node input edge (type, eventness, tensor element type, same-graph)."""
     if graph is not None and not isinstance(graph, Graph):
@@ -58,7 +59,7 @@ def validate_and_resolve_graph(
             value._require_event(f"event port {port_name!r}")
         edges.append(value)
 
-    for port_name, value, expected_elem_cls in tensor_ports:
+    for port_name, value, expected_elem_cls, require_event in tensor_ports:
         if not isinstance(value, Tensor):
             raise TypeError(
                 f"tensor port {port_name!r} expected Tensor[{expected_elem_cls.__name__}], "
@@ -69,6 +70,8 @@ def validate_and_resolve_graph(
                 f"tensor port {port_name!r} expected Tensor[{expected_elem_cls.__name__}], "
                 f"got Tensor[{value.element_type.type_name()}]"
             )
+        if require_event:
+            value._require_event(f"event port {port_name!r}")
         edges.append(value)
 
     if not edges:
@@ -216,9 +219,7 @@ def validate_param(name: str, value: Any, expected: str | type[Any]) -> Hashable
         validated: Hashable = validate_scalar_param(name, value, expected)
         return validated
     if not isinstance(value, expected):
-        raise TypeError(
-            f"param {name!r} expected {expected.__name__}, got {type(value).__name__}"
-        )
+        raise TypeError(f"param {name!r} expected {expected.__name__}, got {type(value).__name__}")
     if not isinstance(value, BaseModel):
         raise TypeError(f"param struct {expected.__name__} must be a Pydantic BaseModel instance")
     return value
@@ -243,9 +244,7 @@ def validate_nttp_param(
             f"NTTP parameter {name!r} expected {expected.__name__}, got {type(value).__name__}"
         )
     if not isinstance(value, BaseModel):
-        raise TypeError(
-            f"NTTP struct {expected.__name__} must be a Pydantic BaseModel instance"
-        )
+        raise TypeError(f"NTTP struct {expected.__name__} must be a Pydantic BaseModel instance")
     assert node_spec is not None
     np_spec = node_spec.nttp_param_map()[name]
     return coerce_structural_value(

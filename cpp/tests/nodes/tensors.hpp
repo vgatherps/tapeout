@@ -1,0 +1,129 @@
+#pragma once
+
+#include <tapeout/node.hpp>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+namespace tapeout_test {
+
+using tapeout::EventIn;
+using tapeout::In;
+using tapeout::Matrix;
+using tapeout::Out;
+using tapeout::Vector;
+
+template <std::size_t N>
+struct DotTensor {
+    static void compute(In<Vector<double, N>, "a"> a, In<Vector<double, N>, "b"> b, Out<double, "out"> out) {
+        double sum = 0;
+        for (std::size_t i = 0; i < N; ++i) sum += a[i] * b[i];
+        out.set(sum);
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, DotTensor, compute)>;
+};
+
+template <std::size_t N, std::size_t Window>
+struct TensorWindowSum {
+    std::array<std::array<float, N>, Window> history{};
+    std::size_t next = 0;
+
+    void on_x(EventIn<Vector<float, N>, "x"> x, Out<Vector<float, N>, "sum"> sum) {
+        for (std::size_t i = 0; i < N; ++i) {
+            history[next][i] = x[i];
+            sum[i] = 0;
+            for (const auto& sample : history) sum[i] += sample[i];
+        }
+        next = (next + 1) % Window;
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, TensorWindowSum, on_x)>;
+};
+
+struct Sum {
+    static void compute(In<Vector<double>, "x"> x, Out<double, "out"> out) {
+        double sum = 0;
+        for (double v : x.span()) sum += v;
+        out.set(sum);
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Sum, compute)>;
+};
+
+struct ReversePair {
+    static void compute(In<Vector<double, 2>, "x"> x, Out<Vector<double, 2>, "out"> out) {
+        out[0] = x[1];
+        out[1] = x[0];
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ReversePair, compute)>;
+};
+
+template <std::size_t M, std::size_t K, std::size_t N>
+struct MatMul {
+    static void compute(In<Matrix<double, M, K>, "a"> a, In<Matrix<double, K, N>, "b"> b,
+                        Out<Matrix<double, M, N>, "out"> out) {
+        for (std::size_t j = 0; j < N; ++j) {
+            for (std::size_t i = 0; i < M; ++i) {
+                double sum = 0;
+                for (std::size_t k = 0; k < K; ++k) sum += a(i, k) * b(k, j);
+                out(i, j) = sum;
+            }
+        }
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, MatMul, compute)>;
+};
+
+template <std::int64_t R>
+struct RowSums {
+    static void on_a(EventIn<Matrix<double, R>, "a"> a, In<Matrix<double, R>, "b"> b,
+                     Out<Vector<double, R>, "out"> out) {
+        for (std::size_t i = 0; i < a.rows(); ++i) {
+            out[i] = 0;
+            for (std::size_t j = 0; j < a.cols(); ++j) out[i] += a(i, j);
+            for (std::size_t j = 0; j < b.cols(); ++j) out[i] += b(i, j);
+        }
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, RowSums, on_a)>;
+};
+
+template <std::size_t D>
+struct Vec {
+    std::array<double, D> data{};
+    bool valid = false;
+};
+
+}  // namespace tapeout_test
+
+template <std::size_t D>
+struct tapeout::ValueSpec<tapeout_test::Vec<D>> {
+    static constexpr tapeout_test::Vec<D> invalid() noexcept { return {}; }
+    static constexpr void invalidate(tapeout_test::Vec<D>& v) noexcept { v.valid = false; }
+    static constexpr bool is_valid(const tapeout_test::Vec<D>& v) noexcept { return v.valid; }
+};
+
+TAPEOUT_TEMPLATE(tapeout_test::Vec, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "d">);
+
+namespace tapeout_test {
+
+template <std::size_t D, std::size_t N>
+struct Unpack {
+    static void compute(In<Vector<Vec<D>, N>, "x"> x, Out<Matrix<double, D, N>, "out"> out) {
+        for (std::size_t j = 0; j < N; ++j) {
+            const auto* v = x.valid_ref(j);
+            for (std::size_t i = 0; i < D; ++i) out(i, j) = v ? v->data[i] : tapeout::Value<double>::invalid();
+        }
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Unpack, compute)>;
+};
+
+}  // namespace tapeout_test
+
+TAPEOUT_TEMPLATE(tapeout_test::DotTensor, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">);
+TAPEOUT_TEMPLATE(tapeout_test::TensorWindowSum, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">,
+                 tapeout::Nttp<std::size_t, "window">);
+TAPEOUT_TYPE(tapeout_test::Sum, "nodes/tensors.hpp");
+TAPEOUT_TYPE(tapeout_test::ReversePair, "nodes/tensors.hpp");
+TAPEOUT_TEMPLATE(tapeout_test::MatMul, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "M">,
+                 tapeout::Nttp<std::size_t, "K">, tapeout::Nttp<std::size_t, "N">);
+TAPEOUT_TEMPLATE(tapeout_test::RowSums, "nodes/tensors.hpp", tapeout::Nttp<std::int64_t, "R">);
+TAPEOUT_TEMPLATE(tapeout_test::Unpack, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "D">,
+                 tapeout::Nttp<std::size_t, "N">);

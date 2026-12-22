@@ -176,7 +176,7 @@ def _register_read_port(
     if port.kind == "scalar":
         target = scalar_inputs
         others = (tensor_inputs, event_inputs)
-    elif port.kind == "tensor":
+    elif port.kind in ("tensor", "event_tensor_payload"):
         target = tensor_inputs
         others = (scalar_inputs, event_inputs)
     elif port.kind == "event_payload":
@@ -422,9 +422,7 @@ def validate_python_bindings(spec: RegistrySpec) -> None:
         {t.python_name for t in spec.types} | set(seen_param_structs.keys())
     )
     for node in spec.nodes:
-        ports = resolve_node_ports(
-            node, known_types, disallowed_input_names=type_and_param_names
-        )
+        ports = resolve_node_ports(node, known_types, disallowed_input_names=type_and_param_names)
         if len(ports.outputs) > 1:
             _claim_symbol(
                 exported_symbols,

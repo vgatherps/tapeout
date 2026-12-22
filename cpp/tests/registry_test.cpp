@@ -9,12 +9,14 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstddef>
 #include <fstream>
 #include <ostream>
 #include <sstream>
 #include <streambuf>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -45,6 +47,34 @@ TAPEOUT_TEST_LEVEL_SPEC(registry_fixture::Ask)
 
 namespace registry_fixture {
 
+struct DynamicOutput {
+    static void compute(tapeout::Out<tapeout::Matrix<double, 2>, "samples"> samples) { samples.invalidate(); }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, DynamicOutput, compute)>;
+};
+
+template <std::size_t N>
+struct ComputedOutput {
+    static void compute(tapeout::Out<tapeout::Vector<double, 2 * N>, "pairs"> pairs) { pairs.invalidate(); }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ComputedOutput, compute)>;
+};
+
+template <std::size_t N>
+struct ComputedInput {
+    static void compute(tapeout::In<tapeout::Vector<double, N + 1>, "padded"> x, tapeout::Out<double, "last"> last) {
+        last.set(x[N]);
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ComputedInput, compute)>;
+};
+
+template <std::size_t N>
+struct ChangingRank {
+    using Input = std::conditional_t<N == 2, tapeout::Matrix<double, N, 2>, tapeout::Vector<double, N>>;
+    static void compute(tapeout::In<Input, "values"> x, tapeout::Out<double, "first"> first) {
+        first.set(x.span()[0]);
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ChangingRank, compute)>;
+};
+
 struct Seed {
     static Seed init(tapeout::Param<tapeout_test::ConstantInit, "seed">) { return {}; }
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, Seed, init)>;
@@ -62,6 +92,10 @@ struct AskQuoter {
 
 }  // namespace registry_fixture
 
+TAPEOUT_TYPE(registry_fixture::DynamicOutput, "registry_test.cpp");
+TAPEOUT_TEMPLATE(registry_fixture::ComputedOutput, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
+TAPEOUT_TEMPLATE(registry_fixture::ComputedInput, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
+TAPEOUT_TEMPLATE(registry_fixture::ChangingRank, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TYPE(registry_fixture::Seed, "registry_test.cpp");
 TAPEOUT_TYPE(registry_fixture::BidQuoter, "registry_test.cpp");
 TAPEOUT_TYPE(registry_fixture::AskQuoter, "registry_test.cpp");
@@ -81,6 +115,38 @@ tapeout::NodeDesc node(std::string name, std::string cpp_type) {
 }
 
 }  // namespace
+
+TEST_CASE("a dynamic output dimension prevents the dump and names the port") {
+    const auto desc = tapeout::describe<registry_fixture::DynamicOutput>();
+    const auto result = tapeout::registry_json({&desc, 1});
+    CHECK(result.json.empty());
+    CHECK(result.error.find("samples") != std::string::npos);
+    CHECK(result.error.find("dynamic dimension") != std::string::npos);
+}
+
+TEST_CASE("a computed output dimension prevents the dump and names the port") {
+    const auto desc = tapeout::describe_family<registry_fixture::ComputedOutput>();
+    const auto result = tapeout::registry_json({&desc, 1});
+    CHECK(result.json.empty());
+    CHECK(result.error.find("pairs") != std::string::npos);
+    CHECK(result.error.find("dimension") != std::string::npos);
+}
+
+TEST_CASE("an input dimension must not require solving an expression for the parameter") {
+    const auto desc = tapeout::describe_family<registry_fixture::ComputedInput>();
+    const auto result = tapeout::registry_json({&desc, 1});
+    CHECK(result.json.empty());
+    CHECK(result.error.find("padded") != std::string::npos);
+    CHECK(result.error.find("dimension") != std::string::npos);
+}
+
+TEST_CASE("a tensor port must keep its rank across specializations") {
+    const auto desc = tapeout::describe_family<registry_fixture::ChangingRank>();
+    const auto result = tapeout::registry_json({&desc, 1});
+    CHECK(result.json.empty());
+    CHECK(result.error.find("values") != std::string::npos);
+    CHECK(result.error.find("interface varies") != std::string::npos);
+}
 
 TEST_CASE("registry text of the nodes registered in this program equals the golden file") {
     const tapeout::RegistryResult result = tapeout::registry_json(tapeout::registered_nodes());

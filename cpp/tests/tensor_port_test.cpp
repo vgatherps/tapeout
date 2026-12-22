@@ -2,11 +2,11 @@
 #include <doctest/doctest.h>
 
 #include "nodes/sample.hpp"
+#include "nodes/tensors.hpp"
 
 #include <tapeout/detail/storage.hpp>
 #include <tapeout/node_rules.hpp>
 
-#include <array>
 #include <cstddef>
 #include <span>
 #include <type_traits>
@@ -20,34 +20,8 @@ using tapeout::Matrix;
 using tapeout::Out;
 using tapeout::Vector;
 
-template <std::size_t N>
-struct DotTensor {
-    static void compute(In<Vector<double, N>, "a"> a, In<Vector<double, N>, "b"> b, Out<double, "out"> out) {
-        double sum = 0;
-        for (std::size_t i = 0; i < N; ++i) sum += a[i] * b[i];
-        out.set(sum);
-    }
-    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, DotTensor, compute)>;
-};
-TAPEOUT_TEMPLATE(DotTensor, "tensor_port_test.cpp", tapeout::Nttp<std::size_t, "n">);
-
-template <std::size_t N, std::size_t Window>
-struct TensorWindowSum {
-    std::array<std::array<float, N>, Window> history{};
-    std::size_t next = 0;
-
-    void on_x(EventIn<Vector<float, N>, "x"> x, Out<Vector<float, N>, "sum"> sum) {
-        for (std::size_t i = 0; i < N; ++i) {
-            history[next][i] = x[i];
-            sum[i] = 0;
-            for (const auto& sample : history) sum[i] += sample[i];
-        }
-        next = (next + 1) % Window;
-    }
-    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, TensorWindowSum, on_x)>;
-};
-TAPEOUT_TEMPLATE(TensorWindowSum, "tensor_port_test.cpp", tapeout::Nttp<std::size_t, "n">,
-                 tapeout::Nttp<std::size_t, "window">);
+using tapeout_test::DotTensor;
+using tapeout_test::TensorWindowSum;
 
 struct UpdateFirst {
     static void on_first(EventIn<double, "first"> x, Out<Vector<double>, "y"> y) { y[0] = *x; }

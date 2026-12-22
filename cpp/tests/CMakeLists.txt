@@ -59,7 +59,6 @@ tapeout_compile_fail(tensor_stepped_row "tapeout: a port value type needs a Valu
 tapeout_compile_fail(tensor_missing_value_spec "tapeout: a tensor element type needs a ValueSpec specialization")
 tapeout_compile_fail(tensor_missing_value_trait "tapeout: declare the public spelling and header with TAPEOUT_TYPE")
 tapeout_compile_fail(tensor_value_name_conflict "tapeout: two distinct C\\+\\+ value types in one node have the same value name")
-tapeout_compile_fail(tensor_registration "tapeout: tensor ports cannot be registered yet")
 
 tapeout_doctest(port_test)
 add_test(NAME ephemeral_abi
