@@ -14,7 +14,7 @@ When you export or copy `books[1].bid.price`, the board compiler checks the C++ 
 
 A real producer must write the flag its frame tests. A synthetic join can stand in for a producer only if the plan schedules a writer before that frame. Native calls do not support aggregate ports or cleanup methods.
 
-Use `Buffer("F64", 5)` for a vector and `Buffer("F64", (2, 3))` for a column-major matrix. `Ref(matrix)` passes the whole buffer, `Ref(matrix, 2, shape=(2,))` passes its second column, and `Ref(matrix, 2)` selects a scalar. A tensor output owns a separate buffer, even when it isn't exported. An initializer that reads a slice of a gather needs only the selected elements to be ready.
+Use `Buffer("F64", 5)` for a vector and `Buffer("F64", (2, 3))` for a column-major matrix. `Ref(matrix)` passes the whole buffer, `Ref(matrix, 2, shape=(2,))` passes its second column, and `Ref(matrix, 2)` selects a scalar. A tensor output never writes directly into a gather. Reading a slice or copying an element keeps the whole tensor alive. An initializer that reads a slice of a gather needs only the selected elements to be ready.
 
 A runtime constant uses an ordinary parameterized initializer. Templated nodes declared with `TAPEOUT_TEMPLATE` and `tapeout::Nttp<T, Name>` bind compile-time template arguments via `Instance.nttp_args`, and stateless `init`-only nodes with `ConstOut<T, Name>` outputs emit `inline constexpr` storage that cannot be placed `in_place`.
 

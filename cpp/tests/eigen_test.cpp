@@ -38,6 +38,11 @@ TEST_CASE("Eigen MatMul matches the 2x3 by 3x4 loops") {
         static_assert(std::same_as<decltype(as_eigen(a)), Eigen::Map<const Eigen::Matrix<double, 2, 3>>>);
         as_eigen(out).noalias() = as_eigen(a) * as_eigen(b);
     }
+    SUBCASE("ephemeral output with dynamic columns") {
+        tapeout::EphemeralOut<Matrix<double, 2, 4>, "out"> fixed{result.data()};
+        tapeout::EphemeralOut<Matrix<double, 2>, "out"> out = fixed;
+        as_eigen(out).noalias() = as_eigen(a) * as_eigen(b);
+    }
     SUBCASE("dynamic sizes") {
         In<Matrix<double>, "a"> x{left, 2, 3};
         In<Matrix<double>, "b"> y{right, 3, 4};

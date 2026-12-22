@@ -47,7 +47,8 @@ tapeout_compile_fail(tensor_size_overflow "tapeout: fixed matrix is too large to
 tapeout_compile_fail(tensor_drop_const "no viable conversion from .*Vector<const double.* to .*Vector<double")
 
 tapeout_doctest(tensor_port_test)
-tapeout_compile_fail(tensor_ephemeral_out "tapeout: EphemeralOut does not support tensors")
+tapeout_compile_fail(tensor_ephemeral_out "tapeout: EphemeralOut tensor elements require trivial default construction")
+tapeout_compile_fail(tensor_ephemeral_two_writers "tapeout: an EphemeralOut port has one writer")
 tapeout_compile_fail(tensor_const_out "tapeout: ConstOut does not support tensors")
 tapeout_compile_fail(tensor_param "tapeout: Param does not support tensors")
 foreach(port IN ITEMS in event_in out event_out)
@@ -127,7 +128,7 @@ tapeout_compile_fail(method_name_reused "tapeout: listed methods have distinct n
 tapeout_compile_fail(event_name_reused "tapeout: two event methods must have different EventIn names")
 tapeout_compile_fail(tensor_event_name_reused "tapeout: two event methods must have different EventIn names")
 foreach(conflict IN ITEMS port_value_type port_kind port_access port_ephemeral tensor_size tensor_rank
-                          tensor_dynamic tensor_scalar)
+                          tensor_dynamic tensor_scalar tensor_ephemeral_event)
     tapeout_compile_fail(${conflict}_conflict "tapeout: a port name has one access, kind, value type and ephemeral setting across the node's methods")
 endforeach()
 tapeout_compile_fail(param_name_reused "tapeout: the Param port's name is not used by a port of another method")

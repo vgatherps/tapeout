@@ -46,7 +46,7 @@ using tapeout_shapes = tapeout::shapes<tapeout::Shape<"y", "my_shapes.repeated">
 
 List each such output once. On a template node the function supplies every dimension of that output.
 
-Native boards pass whole external tensors, gathers and node outputs directly to tensor inputs. Each tensor output has its own buffer. See the [native tensor tests](../tests/emit/test_tensor_board.py) for examples.
+Native boards pass whole external tensors, gathers and node outputs directly to tensor inputs. `Out` keeps its own buffer. For trivially constructible, copyable and assignable elements, use `EphemeralOut` to let Tapeout reuse the buffer. One method must fill it or invalidate it on every call. See the [native tensor tests](../tests/emit/test_tensor_board.py) and [storage examples](../tests/emit/test_ephemeral_tensor.py).
 
 `board.name()`, `inputs()`, `outputs()` and `groups()` borrow the [C++20 descriptor](include/tapeout/board_abi.hpp). A port lists its registry type, C++ RTTI name, element count (zero for scalars) and whether the output is an event. Type arguments follow declaration order: a `Grid<Rows, Cols>` with three rows and five columns reports `Grid<3,5>` for both scalars and buffers. Creation and group errors throw `std::runtime_error`. Only the exported symbol names use C linkage.
 

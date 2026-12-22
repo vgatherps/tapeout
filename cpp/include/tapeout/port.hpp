@@ -35,6 +35,10 @@ template <ValueType T>
 inline constexpr bool pass_by_value_v<T> = Value<T>::pass_by_value;
 
 template <class T>
+inline constexpr bool ephemeral_value_v = std::is_trivially_default_constructible_v<T> &&
+    std::is_trivially_copyable_v<T> && std::is_trivially_copy_assignable_v<T>;
+
+template <class T>
 inline constexpr bool always_loadable_v = false;
 template <ValueType T>
 inline constexpr bool always_loadable_v<T> = Value<T>::always_loadable;
@@ -343,13 +347,11 @@ class
 #endif
     EphemeralOut {
     static_assert(detail::check_port_name<Name>());
-    static_assert(!detail::Tensor<T>, "tapeout: EphemeralOut does not support tensors");
     static_assert(ValueType<T>,
                   "tapeout: a port value type needs a ValueSpec specialization (see tapeout::ValueType in value.hpp)");
     static_assert(!std::is_empty_v<T>,
                   "tapeout: an empty value type carries no data and can only be an event payload (EventIn, EventOut)");
-    static_assert(std::is_trivially_default_constructible_v<T> && std::is_trivially_copyable_v<T> &&
-                      std::is_trivially_copy_assignable_v<T>,
+    static_assert(detail::ephemeral_value_v<T>,
                   "tapeout: EphemeralOut requires trivial default construction, copying and assignment; use Out otherwise");
 
 public:
@@ -383,6 +385,21 @@ private:
     }
 
     T* ptr_;
+};
+
+// Write every element before returning, or invalidate the whole tensor.
+template <detail::Tensor V, detail::FixedString Name>
+class EphemeralOut<V, Name> : public detail::WritePort<V> {
+    static_assert(detail::check_port_name<Name>());
+    static_assert(detail::ephemeral_value_v<typename detail::TensorTraits<V>::element>,
+                  "tapeout: EphemeralOut tensor elements require trivial default construction, copying and assignment");
+
+public:
+    static constexpr std::string_view port_name{Name.data, sizeof(Name.data) - 1};
+    using detail::WritePort<V>::WritePort;
+
+    template <detail::FixedTensorFor<V> U>
+    constexpr EphemeralOut(const EphemeralOut<U, Name>& arg) noexcept : detail::WritePort<V>(arg) {}
 };
 
 template <class T, detail::FixedString Name>
