@@ -46,6 +46,18 @@ tapeout_compile_fail(tensor_too_large "tapeout: fixed matrix is too large to add
 tapeout_compile_fail(tensor_size_overflow "tapeout: fixed matrix is too large to address")
 tapeout_compile_fail(tensor_drop_const "no viable conversion from .*Vector<const double.* to .*Vector<double")
 
+tapeout_doctest(tensor_port_test)
+tapeout_compile_fail(tensor_ephemeral_out "tapeout: EphemeralOut does not support tensors")
+tapeout_compile_fail(tensor_const_out "tapeout: ConstOut does not support tensors")
+tapeout_compile_fail(tensor_param "tapeout: Param does not support tensors")
+tapeout_compile_fail(tensor_event_out "tapeout: EventOut does not support tensors")
+foreach(port IN ITEMS in event_in out)
+    tapeout_compile_fail(tensor_const_element_${port} "tapeout: declare tensor ports without const on the element type")
+    tapeout_compile_fail(tensor_empty_element_${port} "tapeout: a tensor port cannot have an empty element type")
+endforeach()
+tapeout_compile_fail(tensor_missing_value_spec "tapeout: a tensor element type needs a ValueSpec specialization")
+tapeout_compile_fail(tensor_registration "tapeout: tensor ports cannot be registered yet")
+
 tapeout_doctest(port_test)
 add_test(NAME ephemeral_abi
     COMMAND ${CMAKE_COMMAND} "-DCOMMAND=${TAPEOUT_CF_COMMAND}" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/ephemeral_probe.cpp"
@@ -106,7 +118,7 @@ tapeout_compile_fail(init_listed_twice "tapeout: a node has at most one init.*2 
 tapeout_compile_fail(compute_listed_twice "tapeout: a node has at most one compute.*2 errors? generated")
 tapeout_compile_fail(method_name_reused "tapeout: listed methods have distinct names")
 tapeout_compile_fail(event_name_reused "tapeout: two event methods must have different EventIn names")
-foreach(conflict IN ITEMS port_value_type port_kind port_access port_ephemeral)
+foreach(conflict IN ITEMS port_value_type port_kind port_access port_ephemeral tensor_size tensor_rank)
     tapeout_compile_fail(${conflict}_conflict "tapeout: a port name has one access, kind, value type and ephemeral setting across the node's methods")
 endforeach()
 tapeout_compile_fail(param_name_reused "tapeout: the Param port's name is not used by a port of another method")
