@@ -177,8 +177,8 @@ elements of column 0 first, then column 1, then column 2. Use `m(r, c)` to index
 `Matrix<double, 2>` fixes the row count and leaves `m.cols()` dynamic. `Matrix<double>`
 leaves both `m.rows()` and `m.cols()` dynamic. Inside a node, `m.col(c)` is contiguous
 and `m.row(r)` steps by `m.rows()` elements. In Python, a column such as `m[:, 1]` can feed
-a tensor port. A row, transpose or stepped slice can't. Use a node to write the reordered
-elements into a new output.
+a tensor port. A row of a matrix with several rows, a transpose or a stepped slice can't,
+because its elements aren't next to each other. Use a node to write them into a new output.
 
 If a node header includes `<tapeout/eigen.hpp>`, make Eigen's include directory `PUBLIC`
 on the node library, for example `target_include_directories(my_nodes SYSTEM PUBLIC "${EIGEN_DIR}")`
