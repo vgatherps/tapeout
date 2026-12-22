@@ -277,7 +277,7 @@ void add_value_type(NodeDesc& node, std::vector<std::string_view>& seen_template
 }
 
 inline void check_output_dims(NodeDesc& node, const PortDesc& port) {
-    if (port.access == PortAccess::write &&
+    if (node.error.empty() && port.access == PortAccess::write &&
         std::ranges::find(port.dims, PortDimDesc{std::dynamic_extent}) != port.dims.end()) {
         node.error = "Node '" + node.name + "': output port '" + port.name +
                      "' has a dynamic dimension; use a literal or a template parameter.";

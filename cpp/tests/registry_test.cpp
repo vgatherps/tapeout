@@ -94,6 +94,11 @@ struct ChangingRank {
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ChangingRank, compute)>;
 };
 
+struct TwoDynamicOutputs {
+    static void compute(tapeout::Out<tapeout::Vector<double>, "left">, tapeout::Out<tapeout::Vector<double>, "right">) {}
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, TwoDynamicOutputs, compute)>;
+};
+
 struct Seed {
     static Seed init(tapeout::Param<tapeout_test::ConstantInit, "seed">) { return {}; }
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, Seed, init)>;
@@ -119,6 +124,7 @@ TAPEOUT_TYPE(registry_fixture::DynamicOutput, "registry_test.cpp");
 TAPEOUT_TEMPLATE(registry_fixture::ComputedOutput, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(registry_fixture::ComputedInput, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(registry_fixture::ChangingRank, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
+TAPEOUT_TYPE(registry_fixture::TwoDynamicOutputs, "registry_test.cpp");
 TAPEOUT_TYPE(registry_fixture::Seed, "registry_test.cpp");
 TAPEOUT_TYPE(registry_fixture::BidQuoter, "registry_test.cpp");
 TAPEOUT_TYPE(registry_fixture::AskQuoter, "registry_test.cpp");
@@ -179,6 +185,13 @@ TEST_CASE("an input dimension must not require solving an expression for the par
     const auto result = tapeout::registry_json({&desc, 1});
     CHECK(result.json.empty());
     CHECK(result.error.find("port 'padded' dimension 0 has an unrepresentable dependency") != std::string::npos);
+}
+
+TEST_CASE("the first of two dynamic outputs is reported") {
+    const auto desc = tapeout::describe<registry_fixture::TwoDynamicOutputs>();
+    const auto result = tapeout::registry_json({&desc, 1});
+    CHECK(result.error.find("left") != std::string::npos);
+    CHECK(result.error.find("right") == std::string::npos);
 }
 
 TEST_CASE("a tensor port must keep its rank across specializations") {
