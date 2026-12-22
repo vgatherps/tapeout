@@ -268,6 +268,45 @@ def test_wire_rejects_wrong_link_kinds() -> None:
             load_graph_dict({"schema_version": 2, "externals": [], "nodes": [node], "outputs": []})
 
 
+def test_wire_tensor_dimensions_cannot_round_to_the_producer_shape() -> None:
+    g = Graph()
+    g.declare_tensor_external("x", "F64", (1,))
+    x = ExternalRef("x")
+    rolling = g.add_node(
+        NodeCall(
+            "RollingTensor",
+            tensor_inputs=(("x", TensorSpec(x, (1,))),),
+            nttp_args=(("window", StructuralScalar("u64", 2)),),
+        )
+    )
+    sample = g.add_node(
+        NodeCall("Sample", tensor_events=(("x", EventTensorSpec(EventRef(x, x), (1,))),))
+    )
+    for node, bucket, dim in ((rolling, "tensor_inputs", 1.5), (sample, "tensor_events", True)):
+        payload = g.to_dict()
+        payload["nodes"][node][bucket]["x"]["shape"] = [dim]
+        with pytest.raises(GraphLoadError, match=rf"{bucket}\.x\.shape"):
+            load_graph_json(json.dumps(payload))
+
+
+def test_wire_tensor_coordinates_require_integers() -> None:
+    g = Graph()
+    g.declare_tensor_external("m", "F64", (2, 3))
+    m = TensorSpec(ExternalRef("m"), (2, 3))
+    index = g.add_node(TensorIndex(m, (0, 1), "F64"))
+    row = g.add_node(TensorSlice(m, (DimIndex(0), DimRange(0, 3)), (3,), "F64"))
+
+    payload = g.to_dict()
+    payload["nodes"][index]["indices"][0] = 0.5
+    with pytest.raises(GraphLoadError, match="indices"):
+        load_graph_json(json.dumps(payload))
+
+    payload = g.to_dict()
+    payload["nodes"][row]["dims"][1]["step"] = True
+    with pytest.raises(GraphLoadError, match="step"):
+        load_graph_json(json.dumps(payload))
+
+
 def test_wire_square_transpose_rejects_identity_axes() -> None:
     g = Graph()
     g.declare_tensor_external("m", "F32", (2, 2))

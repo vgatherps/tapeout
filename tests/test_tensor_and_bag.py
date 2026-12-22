@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import assert_type
 
 import numpy as np
@@ -475,6 +476,17 @@ def test_realized_tensor_views_reshape_unsqueeze_squeeze_and_stacking() -> None:
         return t[0]
 
     assert first_slice(v1).ref == data_of(a.ref)
+
+
+def test_numpy_slice_coordinates_round_trip_as_integers() -> None:
+    g = Graph()
+    m = g.add_external_tensor("m", Price, (4, 3))
+    column = m[np.int64(-3) : np.int64(4) : np.int64(2), np.int64(-1)]
+    assert column.shape == (2,)
+    assert json.loads(g.to_json())["nodes"][0]["dims"] == [
+        {"start": 1, "stop": 4, "step": 2},
+        {"index": 2},
+    ]
 
 
 def test_tensor_validation_rejections() -> None:

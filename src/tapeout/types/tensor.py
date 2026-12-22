@@ -140,13 +140,10 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
             if not (isinstance(cls_obj, type) and issubclass(cls_obj, Scalar)):
                 raise TypeError(f"Tensor requires a Scalar subclass, got {element_type!r}")
             _require_tensor_spec(spec, "Tensor")
-            if len(spec.shape) not in (1, 2):
-                raise ValueError(f"Tensor supports positive 1D/2D shapes, got {spec.shape}")
-            shape = tuple(_check_positive_int_dim(d, context="Tensor") for d in spec.shape)
             value_type = _resolve_value_type(
                 graph, spec.ref, element_type.type_name(), element_value_type
             )
-            data = _TensorData(element_type, graph, shape, value_type, spec)
+            data = _TensorData(element_type, graph, spec.shape, value_type, spec)
         self._data = data
         if isinstance(data, LazyBag):
             if tags is not None:
