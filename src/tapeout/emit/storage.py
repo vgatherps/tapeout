@@ -24,6 +24,7 @@ _MAX_LOCAL_TENSOR_ELEMENTS = 64
 class TensorSlot:
     element: Hashable
     size: int
+    builtin: bool
 
 
 @dataclass(frozen=True)
@@ -230,7 +231,8 @@ def _route(
     def needs_slot(life: _Lifetime) -> bool:
         kind = candidates[life.value]
         return life.first[0] != life.last[0] or (
-            isinstance(kind, TensorSlot) and kind.size > _MAX_LOCAL_TENSOR_ELEMENTS
+            isinstance(kind, TensorSlot)
+            and (not kind.builtin or kind.size > _MAX_LOCAL_TENSOR_ELEMENTS)
         )
 
     # Insertion order is writer order, so the coloring sweep needs no sort.

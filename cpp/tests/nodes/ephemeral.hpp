@@ -1,5 +1,6 @@
 #pragma once
 
+#include "structs.hpp"
 #include "tensors.hpp"
 
 #include <cstddef>
@@ -29,6 +30,13 @@ struct Scale {
 using ScaleVector = Scale<Out<Vector<double>, "y">>;
 using EphemeralScale = Scale<EphemeralOut<Vector<double>, "y">>;
 
+struct MakePoints {
+    static void compute(In<Vector<double, 2>, "x"> x, EphemeralOut<Vector<Point2D, 2>, "points"> points) {
+        for (std::size_t i = 0; i < x.size(); ++i) points[i] = {x[i], 2 * x[i]};
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, MakePoints, compute)>;
+};
+
 struct FillMatrix {
     static void compute(In<double, "x"> x, EphemeralOut<Matrix<double, 1000, 1000>, "out"> out) {
         if (!x.is_valid()) return out.invalidate();
@@ -43,4 +51,5 @@ TAPEOUT_TEMPLATE(tapeout_test::EphemeralMatMul, "nodes/ephemeral.hpp", tapeout::
                  tapeout::Nttp<std::size_t, "K">, tapeout::Nttp<std::size_t, "N">);
 TAPEOUT_TYPE(tapeout_test::ScaleVector, "nodes/ephemeral.hpp");
 TAPEOUT_TYPE(tapeout_test::EphemeralScale, "nodes/ephemeral.hpp");
+TAPEOUT_TYPE(tapeout_test::MakePoints, "nodes/ephemeral.hpp");
 TAPEOUT_TYPE(tapeout_test::FillMatrix, "nodes/ephemeral.hpp");

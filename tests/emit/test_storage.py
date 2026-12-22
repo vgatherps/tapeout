@@ -277,8 +277,8 @@ def test_scratch_groups_tensors_by_element_and_length() -> None:
         NodeId(3): Access(writes=(d,)),
     }
     kinds = {
-        a: TensorSlot("f64", 65), b: TensorSlot("f64", 66),
-        c: TensorSlot("f32", 65), d: TensorSlot("f64", 65),
+        a: TensorSlot("f64", 65, builtin=True), b: TensorSlot("f64", 66, builtin=True),
+        c: TensorSlot("f32", 65, builtin=True), d: TensorSlot("f64", 65, builtin=True),
     }
     schedule = plan(call(0), call(1), call(2), call(3))
     (route,) = plan_storage([schedule], access, kinds).entries

@@ -387,7 +387,8 @@ private:
     T* ptr_;
 };
 
-// Write every element before returning, or invalidate the whole tensor.
+// Storage starts uninitialized. Never read an element before writing it.
+// Write every element or call invalidate() before returning.
 template <detail::Tensor V, detail::FixedString Name>
 class EphemeralOut<V, Name> : public detail::WritePort<V> {
     static_assert(detail::check_port_name<Name>());

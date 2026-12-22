@@ -29,6 +29,7 @@ tapeout::Register<tapeout_test::Sum> sum{};
 tapeout::Register<tapeout_test::Add> add{};
 tapeout::Register<tapeout_test::ScaleVector> scale{};
 tapeout::Register<tapeout_test::EphemeralScale> ephemeral{};
+tapeout::Register<tapeout_test::MakePoints> points{};
 tapeout::Register<tapeout_test::FillMatrix> fill{};
 tapeout::RegisterFamily<tapeout_test::DotTensor> dot{};
 
@@ -44,6 +45,7 @@ def m(tmp_path_factory: pytest.TempPathFactory, registry: RegistrySpec) -> Any:
 def run(tmp_path: Path, body: str, **boards: dict[str, str]) -> None:
     compile_cpp(tmp_path, """\
 #include <host.hpp>
+#include <nodes/structs.hpp>
 #include <nodes/sum.cpp>
 #include <cmath>
 #include <limits>
@@ -94,6 +96,23 @@ def test_shape_function_at_local_and_scratch_sizes(
         h.run();
         assert(value(h.output("sum64")) == 2 * 64 * 65);
         assert(value(h.output("sum65")) == 65 * 66);
+    """, board=compile_board(g, registry, shared=False))
+
+
+def test_small_struct_tensor_uses_scratch_but_doubles_stay_local(
+    tmp_path: Path, registry: RegistrySpec, m: Any,
+) -> None:
+    with Graph() as g:
+        doubles = m.EphemeralScale(m.F64.external_tensor("x", (2,)))
+        points = m.MakePoints(doubles)
+        g.add_output("total", m.Add(a=points[0].x, b=points[1].y))
+    run(tmp_path, """
+        Host h(lookup("board"));
+        // The double input and Point2D output overlap in MakePoints.
+        assert(h.api.scratch_bytes == 2 * sizeof(tapeout_test::Point2D));
+        write(h, "x", 2);
+        h.run();
+        assert(value(h.output("total")) == 10);
     """, board=compile_board(g, registry, shared=False))
 
 

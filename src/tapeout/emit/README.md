@@ -72,7 +72,7 @@ Supply an `ExecutionPlan` with `CutContinuation` markers where the sorter wants 
 
 One method owns each `EphemeralOut`. For a scalar, call `set`, `emplace` or `invalidate` exactly once on normal return. For a tensor, write every element or call `invalidate()`. Never read unwritten elements or retain a reference after the call. `Out` and conditional `EventOut` payloads stay on the board. A trigger can have several writers; firing proves only the conditions common to all of them.
 
-[Rendering](render.py) also keeps exposed values and any output that can be read before its writer on the board. Other outputs use scratch if they cross a chunk boundary or have more than 64 elements. The rest stay local. The limit counts elements, not bytes, so a tensor of large structs can still use substantial stack space.
+[Rendering](render.py) also keeps exposed values and any output that can be read before its writer on the board. Other outputs use scratch if they cross a chunk boundary. Within one chunk, scalars stay local. A tensor stays local only if it has at most 64 elements of a built-in arithmetic type. Larger tensors and tensors of structs use scratch.
 
 The compiler chooses the smaller of mixed and type-grouped layouts. Construction uses separate heap storage. Use `reuse=False` for comparison.
 
