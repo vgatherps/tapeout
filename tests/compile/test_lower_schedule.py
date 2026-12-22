@@ -567,6 +567,48 @@ def test_indexed_reads_wait_for_selected_writer_and_copy_through_views() -> None
     assert board.instances[add].reads == {"a": Ref(BufferRef(buf), 1), "b": Ref(BufferRef(buf), 2)}
 
 
+def test_sliced_gather_waits_only_for_selected_copies_through_views() -> None:
+    reg = make_registry(node_def("Read", method(
+        "compute", "read",
+        port("x", "read", "tensor", "F64", ndim=2, dims=(None, None)),
+        port("out", "write", "scalar", "F64"),
+    )))
+    g = Graph()
+    x, y, z = (ExternalRef(g.declare_scalar_external(n, "F64").name) for n in "xyz")
+    g.declare_trigger_group("z_only", ["z"])
+    buf = g.add_node(TensorGather((x, y, z, x, z, y), (6,), "F64"))
+    vec = TensorSpec(OutputRef(buf, "value"), (6,))
+    matrix = g.add_node(TensorReshape(vec, (2, 3), "F64"))
+    trans = g.add_node(
+        TensorTranspose(TensorSpec(OutputRef(matrix, "value"), (2, 3)), (1, 0), (3, 2), "F64")
+    )
+    whole = TensorSpec(OutputRef(trans, "value"), (3, 2))
+    column = g.add_node(TensorSlice(whole, (DimRange(0, 3), DimIndex(1)), (3,), "F64"))
+    row = g.add_node(TensorReshape(TensorSpec(OutputRef(column, "value"), (3,)), (1, 3), "F64"))
+    part = TensorSpec(OutputRef(row, "value"), (1, 3))
+
+    def reader(name: str, tensor: TensorSpec) -> int:
+        nid = g.add_node(NodeCall("Read", tensor_inputs=(("x", tensor),)))
+        g.add_output_ref(name, OutputRef(nid, "out"), type_name="F64")
+        return nid
+
+    sliced, full = reader("sliced", part), reader("full", whole)
+    sched = lower_schedule(prepare_graph(g, reg))
+    (call,) = sched.prepared.access_table.calls_for_node(sliced)
+    assert call.upstream_reads == (y, x)
+    copies = {
+        b.copy.dest_index: nid
+        for nid, b in sched.call_bindings.items() if isinstance(b, ScheduledCopy)
+    }
+    subset, all_slots = _runtime_node(sched, sliced), _runtime_node(sched, full)
+    assert set(copies.values()).intersection(sched.graph.nodes[subset]) == {
+        copies[1], copies[3], copies[5]
+    }
+    assert set(copies.values()) <= set(sched.graph.nodes[all_slots])
+    z_only = sched.entries["z_only"].plan.all_nodes()
+    assert subset not in z_only and all_slots in z_only
+
+
 def test_nested_copy_follows_column_major_views_to_initialized_slot() -> None:
     g = Graph()
     for name in ("x", "y"):

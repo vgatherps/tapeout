@@ -47,6 +47,7 @@ tapeout::Register<tapeout_test::CornerDifference> corners{};
 tapeout::Register<tapeout_test::Snapshot> snapshot{};
 tapeout::Register<tapeout_test::ScalarSnapshot> scalar_snapshot{};
 tapeout::Register<tapeout_test::Add> add{};
+tapeout::Register<tapeout_test::ThresholdAlert> alert{};
 tapeout::Register<tapeout::RuntimeConstantF64> constant{};
 
 int main() { return tapeout::dump_registry(std::cout, std::cerr); }
@@ -452,6 +453,34 @@ def test_init_reads_element_only_after_its_producer(
     instances = {i: spec.instances[i] for i in (*early, reader, producer)}
     with pytest.raises(ValueError, match="init of instance .*before construction"):
         emit_board(registry, replace(spec, instances=instances))
+
+
+def test_gather_slice_ignores_updates_to_other_slots(
+    tmp_path: Path, registry: RegistrySpec, m: Any
+) -> None:
+    with Graph() as g:
+        x, y = m.F64.external("x"), m.F64.external("y")
+        dense = Tensor(m.F64, g, spec=Tensor.from_1d([x, y]).spec)
+        total = m.Sum(x=dense[:1])
+        alert = m.ThresholdAlert(value=total, threshold=m.RuntimeConstantF64(value=0.0))
+        g.add_output("alert", alert.alert)
+        g.add_output("both", dense)
+
+    run = build_server(
+        tmp_path, compile_board(g, registry), node_source=_CPP / "tests/nodes/sum.cpp"
+    )
+    read = {"cmd": "get_event", "name": "alert"}
+    check_transcript(
+        run,
+        ({"cmd": "set_external", "name": "x", "value": 3}, {}),
+        ({"cmd": "call_main_only"}, {}), (read, {"data": 3, "fired": True}),
+        ({"cmd": "set_external", "name": "y", "value": 7}, {}),
+        ({"cmd": "call_main_only"}, {}), (read, {"data": 3, "fired": False}),
+        ({"cmd": "get_output", "name": "both"}, {"data": [3, 7]}),
+        ({"cmd": "set_external", "name": "x", "value": 5}, {}),
+        ({"cmd": "call_main_only"}, {}), (read, {"data": 5, "fired": True}),
+        params=export_params_json(g),
+    )
 
 
 def test_init_checks_only_selected_gather_slots(

@@ -6,7 +6,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from tapeout.ir.nodes import GraphNode, NodeCall, TensorGather, TensorIndex
+from tapeout.ir.nodes import GraphNode, NodeCall, TensorGather, TensorIndex, TensorSlice
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, OutputRef
 from tapeout.prep._ir_walk import (
     NodeCallPortMaps,
@@ -83,10 +83,10 @@ def _dep_merge(nodes: Sequence[_DepNode]) -> _DepNode | None:
 class _TransparentResolver:
     """Stack-safe transparent view/gather resolver backed by shared ``_DepNode`` DAGs.
 
-    - Unary views share their parent's exact ``_DepNode`` references in O(1) time/space.
+    - Reshapes and transposes share their parent's ``_DepNode`` in O(1) time/space.
     - Multi-input gathers build a single shared ``_DepNode`` union without copying descendant
       prefixes, eliminating quadratic blowup on growing gather-view chains.
-    - Each ``TensorIndex`` traces its view chain to select one gather element.
+    - Indices and slices trace their view chains to select the gather elements they read.
     - Flattening happens lazily once per consuming method via an iterative visited-id DFS.
     """
 
@@ -95,18 +95,23 @@ class _TransparentResolver:
         self._memo: dict[int, _DepNode] = {}
         self._views: dict[OutputRef, TensorView] = {}
 
-    def _sources(self, node: GraphNode) -> tuple[Endpoint, ...]:
+    def _sources(self, nid: int) -> tuple[Endpoint, ...]:
+        node = self._nodes[nid]
         if isinstance(node, TensorGather):
             # A repeated slot needs a copy per destination but only one dependency.
             return tuple(dict.fromkeys(node.sources))
-        if isinstance(node, TensorIndex) and isinstance(base := node.source.ref, OutputRef):
+        if isinstance(node, (TensorIndex, TensorSlice)) and isinstance(node.source.ref, OutputRef):
+            base = node.source.ref if isinstance(node, TensorIndex) else OutputRef(nid, "value")
             if base not in self._views:
                 self._views[base] = tensor_view(self._nodes, base)
             view = self._views[base]
             if isinstance(view.source, OutputRef):
                 gather = self._nodes[view.source.node_id]
                 if isinstance(gather, TensorGather):
-                    return (gather.sources[view.source_index(node)],)
+                    if isinstance(node, TensorIndex):
+                        return (gather.sources[view.source_index(node)],)
+                    _, indices = view.source_indices()
+                    return tuple(dict.fromkeys(gather.sources[j] for j in indices))
             return (view.source,)
         return transparent_sources(node)
 
@@ -129,7 +134,7 @@ class _TransparentResolver:
             if nid in self._memo:
                 continue
             if sources is None:
-                sources = self._sources(self._nodes[nid])
+                sources = self._sources(nid)
                 stack.append((nid, sources))
                 for src in sources:
                     if (

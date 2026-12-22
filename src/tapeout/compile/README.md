@@ -47,8 +47,9 @@ column in place and `c.reshape(12)` exposes the same storage as a vector.
 `c[1, :]` and `c.T` don't have that order. Index them one element at a time,
 gather the elements, or use a node to reorder the data.
 
-A method reading `gather([x, y])[0]` waits for the copy of `x`, not `y`. A whole-tensor
-reader waits for every copy, including tensors in aggregate inputs and event payloads.
+A method reading `gather([x, y])[0]` or `gather([x, y])[:1]` waits for the copy of `x`,
+not `y`. Updating `y` alone won't run it. A whole-tensor reader waits for every copy,
+including tensors in aggregate inputs and event payloads.
 A scalar index through a slice, transpose or reshape selects the same physical element
 in scheduling and native code, including fields of that element. Two slots containing
 the same value still have distinct addresses. Construction waits for every producer in

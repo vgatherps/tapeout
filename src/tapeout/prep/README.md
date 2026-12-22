@@ -54,8 +54,8 @@ The single entry point `prepare_graph(graph, registry)` runs all four stages in 
   altering node IDs, returning a `ValidatedGraph` with `snapshot.dead_params` populated.
 - **`access_table.py`**: Dense per-method `AccessTable` and `MethodAccess` using canonical
   `tapeout.ir.refs.Endpoint` directly.
-- **`call_graph.py`**: transparent view/gather resolution (shared `_DepNode` DAGs
-  and indexed element selection through slices, transposes and reshapes), synthetic event-join and
+- **`call_graph.py`**: transparent view/gather resolution (indices and slices depend
+  only on the gather elements they read), synthetic event-join and
   external readiness markers, and deterministic runtime call dependency lowering.
 - **`pipeline.py`**: High-level `prepare_graph` facade.
 

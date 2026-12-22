@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from math import prod
 
 import numpy as np
+from numpy.typing import NDArray
 
 from tapeout.ir.nodes import (
     DimIndex,
@@ -104,6 +105,7 @@ def column_major_index(indices: tuple[int, ...], shape: tuple[int, ...]) -> int:
 class TensorView:
     source: Endpoint
     transforms: tuple[TensorSlice | TensorTranspose | TensorReshape, ...]
+    has_slice: bool
 
     def source_index(self, index: TensorIndex) -> int:
         """Map a flat index back to storage. Reshaping preserves column-major offsets."""
@@ -125,12 +127,10 @@ class TensorView:
                 flat = column_major_index(indices, view.source.shape)
         return flat
 
-    def contiguous_offset(self) -> int | None:
-        """Return the first storage index if the view occupies consecutive elements."""
-        if not self.transforms:
-            return 0
+    def source_indices(self) -> tuple[NDArray[np.intp], NDArray[np.intp]]:
+        """Return the root and the selected storage indices in column-major order."""
         shape = self.transforms[-1].source.shape
-        storage = np.arange(prod(shape))
+        storage = np.arange(prod(shape), dtype=np.intp)
         indices = storage.reshape(shape, order="F")
         for view in reversed(self.transforms):
             if isinstance(view, TensorReshape):
@@ -142,7 +142,13 @@ class TensorView:
                     d.index if isinstance(d, DimIndex) else slice(d.start, d.stop, d.step)
                     for d in view.dims
                 )]
-        flat = indices.ravel(order="F")
+        return storage, indices.ravel(order="F")
+
+    def contiguous_offset(self) -> int | None:
+        """Return the first storage index if the view occupies consecutive elements."""
+        if not self.transforms:
+            return 0
+        storage, flat = self.source_indices()
         start = int(flat[0])
         return start if np.array_equal(flat, storage[start:start + flat.size]) else None
 
@@ -150,13 +156,15 @@ class TensorView:
 def tensor_view(nodes: Mapping[int, GraphNode], ep: Endpoint) -> TensorView:
     """Collect the transforms shared by every index into this tensor."""
     transforms: list[TensorSlice | TensorTranspose | TensorReshape] = []
+    has_slice = False
     while isinstance(ep, OutputRef):
         node = nodes[ep.node_id]
         if not isinstance(node, (TensorSlice, TensorReshape, TensorTranspose)):
             break
+        has_slice = has_slice or isinstance(node, TensorSlice)
         transforms.append(node)
         ep = node.source.ref
-    return TensorView(ep, tuple(transforms))
+    return TensorView(ep, tuple(transforms), has_slice)
 
 
 def iter_node_call_links(
