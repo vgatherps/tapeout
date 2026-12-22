@@ -175,7 +175,10 @@ leaves both `m.rows()` and `m.cols()` dynamic. Inside a node, `m.col(c)` is cont
 and `m.row(r)` steps by `m.rows()` elements. A row, transpose or stepped slice can't
 feed a tensor port. Use a node to write the reordered elements into a new output.
 
-If you use Eigen, add its headers to your target and include `<tapeout/eigen.hpp>`.
+If a node header includes `<tapeout/eigen.hpp>`, make Eigen's include directory `PUBLIC`
+on the node library, for example `target_include_directories(my_nodes SYSTEM PUBLIC "${EIGEN_DIR}")`
+where `EIGEN_DIR` contains `Eigen/Core`. The generated board includes the node header too,
+so a `PRIVATE` include directory won't reach the board compiler.
 For example, the body of `Sum::compute` can be `out.set(tapeout::as_eigen(x).sum());`.
 The map shares the original storage and keeps fixed sizes in its type. Like `data()`,
 it requires an always-loadable input element type. See the [matrix product and row
