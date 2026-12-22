@@ -71,6 +71,11 @@ struct DynamicOutput {
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, DynamicOutput, compute)>;
 };
 
+struct DynamicEventOutput {
+    static void compute(tapeout::EventOut<tapeout::Vector<double>, "samples"> samples) { samples.trigger(); }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, DynamicEventOutput, compute)>;
+};
+
 template <std::size_t N>
 struct ComputedOutput {
     static void compute(tapeout::Out<tapeout::Vector<double, 2 * N>, "pairs"> pairs) { pairs.invalidate(); }
@@ -121,6 +126,7 @@ TAPEOUT_TEMPLATE(registry_fixture::Echo, "registry_test.cpp",
                  tapeout::Nttp<std::size_t, "rows", std::dynamic_extent, 4>,
                  tapeout::Nttp<std::size_t, "cols", 4, std::dynamic_extent>);
 TAPEOUT_TYPE(registry_fixture::DynamicOutput, "registry_test.cpp");
+TAPEOUT_TYPE(registry_fixture::DynamicEventOutput, "registry_test.cpp");
 TAPEOUT_TEMPLATE(registry_fixture::ComputedOutput, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(registry_fixture::ComputedInput, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(registry_fixture::ChangingRank, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
@@ -165,8 +171,9 @@ TEST_CASE("a dynamic extent in either example can identify an output size parame
     CHECK(ports[1]["dims"] == nlohmann::json::array({"rows", "cols"}));
 }
 
-TEST_CASE("a dynamic output dimension prevents the dump and names the port") {
-    const auto desc = tapeout::describe<registry_fixture::DynamicOutput>();
+TEST_CASE_TEMPLATE("a dynamic output dimension prevents the dump and names the port", Node,
+                   registry_fixture::DynamicOutput, registry_fixture::DynamicEventOutput) {
+    const auto desc = tapeout::describe<Node>();
     const auto result = tapeout::registry_json({&desc, 1});
     CHECK(result.json.empty());
     CHECK(result.error.find("samples") != std::string::npos);

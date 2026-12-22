@@ -169,6 +169,21 @@ static_assert(!UncheckedRead<EventIn<Matrix<Sample>, "x">>);
 static_assert(!WholeValidity<In<Vector<double>, "x">>);
 static_assert(!WholeValidity<EventIn<Matrix<double>, "x">>);
 
+TEST_CASE("A tensor event can publish partially valid nonassignable samples") {
+    Sample values[]{{1}, {2}};
+    bool fired = false;
+    EventOut<Vector<Sample, 2>, "samples"> out{values, fired};
+    const EventIn<Vector<Sample, 2>, "x"> in{values};
+    out.invalidate();
+    out[1].value = 7;
+    CHECK_FALSE(fired);
+    out.trigger();
+    CHECK(fired);
+    CHECK(in.valid_ref(0) == nullptr);
+    REQUIRE(in.valid_ref(1) != nullptr);
+    CHECK(in.valid_ref(1)->value == 7);
+}
+
 TEST_CASE("Checked inputs borrow only valid elements, even for nonassignable values") {
     Sample values[]{{1}, {-1}, {2}, {-1}};
     const In<Vector<Sample>, "v"> v{values + 1, 3};

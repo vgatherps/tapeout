@@ -39,6 +39,7 @@ def registry_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
 tapeout::RegisterFamily<tapeout_test::DotTensor> dot{};
 tapeout::RegisterFamily<tapeout_test::RollingTensor> rolling{};
 tapeout::RegisterFamily<tapeout_test::BarBuilder> bars{};
+tapeout::Register<tapeout_test::OrderBook> order_book{};
 tapeout::Register<tapeout_test::Quote> quote{};
 tapeout::RegisterFamily<tapeout_test::TensorWindowSum> window{};
 tapeout::RegisterFamily<tapeout_test::MatMul> matmul{};
@@ -73,6 +74,8 @@ def bar_board(tmp_path_factory: pytest.TempPathFactory, registry: RegistrySpec, 
     with Graph() as g:
         bar = m.BarBuilder(trade=m.F64.external_tensor("trade", (2,)))
         g.add_output("bar", bar)
+        g.add_output("first", bar[0])
+        g.add_output("values", bar[:])
         g.add_output("sum", m.RollingTensor(x=bar, window=2))
         g.add_output("dot", m.DotTensor(a=bar, b=bar))
     return build_server(tmp_path_factory.mktemp("bars"), compile_board(g, registry))
@@ -119,6 +122,58 @@ def test_plain_tensor_input_reads_untriggered_write(bar_board: Server) -> None:
         ({"cmd": "call"}, {}),
         ({"cmd": "get_output", "name": "dot"}, {"data": 49}),
     )
+
+
+def test_tensor_event_element_and_slice_export_plain_values(bar_board: Server) -> None:
+    first = {"cmd": "get_output", "name": "first"}
+    values = {"cmd": "get_output", "name": "values"}
+    check_transcript(
+        bar_board,
+        ({"cmd": "set_external", "name": "trade", "value": [2, 3]}, {}),
+        ({"cmd": "call_main_only"}, {}),
+        (first, {"data": 2}), (values, {"data": [2, 3]}),
+        ({"cmd": "set_external", "name": "trade", "value": [0, 7]}, {}),
+        ({"cmd": "call_main_only"}, {}),
+        (first, {"data": 0}), (values, {"data": [0, 7]}),
+    )
+
+
+def test_two_writers_fire_once_with_the_latest_column(
+    tmp_path: Path, registry: RegistrySpec, m: Any
+) -> None:
+    with Graph() as g:
+        bid = m.F64.external_tensor("bid", (2,))
+        ask = m.F64.external_tensor("ask", (2,))
+        book = m.OrderBook(bid=bid, ask=ask)
+        g.add_output("book", book)
+        g.add_output("sum", m.RollingTensor(x=book[:, 1].trigger_like(book), window=2))
+
+    run = build_server(tmp_path, compile_board(g, registry))
+    current = {"cmd": "get_event", "name": "book"}
+    total = {"cmd": "get_output", "name": "sum"}
+    check_transcript(
+        run,
+        ({"cmd": "set_external", "name": "bid", "value": [9, 2]}, {}),
+        ({"cmd": "set_external", "name": "ask", "value": [11, 4]}, {}),
+        ({"cmd": "call_main_only"}, {}),
+        (current, {"data": [9, 2, 11, 4], "fired": True}), (total, {"data": [11, 4]}),
+        ({"cmd": "set_external", "name": "bid", "value": [10, 3]}, {}),
+        ({"cmd": "call_main_only"}, {}),
+        (current, {"data": [10, 3, 11, 4], "fired": True}), (total, {"data": [22, 8]}),
+        ({"cmd": "set_external", "name": "ask", "value": [12, 5]}, {}),
+        ({"cmd": "call_main_only"}, {}),
+        (current, {"data": [10, 3, 12, 5], "fired": True}), (total, {"data": [23, 9]}),
+    )
+
+
+def test_tensor_event_cannot_be_placed_in_a_gather(registry: RegistrySpec, m: Any) -> None:
+    with Graph() as g:
+        bar = m.BarBuilder(trade=m.F64.external_tensor("trade", (2,)))
+        g.add_output("reversed", Tensor.from_1d([bar[1], bar[0]]))
+    spec = lower_board(g, registry)
+    (gather,) = spec.buffers
+    with pytest.raises(ValueError, match="cannot place (event|tensor) output"):
+        emit_board(registry, replace(spec, in_place={bar.ref.data: Ref(gather, 0)}))
 
 
 def test_scalar_and_matrix_event_outputs(tmp_path: Path, registry: RegistrySpec, m: Any) -> None:
