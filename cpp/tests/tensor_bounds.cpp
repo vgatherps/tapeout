@@ -47,6 +47,10 @@ int main(int argc, char** argv) {
     } else if (test == "row_element") {
         m.row(0)[3] = 42;
     } else if (test == "null_storage") {
-        (void)tapeout::In<tapeout::Matrix<double, 2>, "x">{nullptr, 1};
+        (void)tapeout::In<tapeout::Matrix<double, 2>, "x">{static_cast<double*>(nullptr), 1};
+    } else if (test == "null_vector_storage") {
+        (void)tapeout::In<tapeout::Vector<double, 4>, "x">{static_cast<double*>(nullptr)};
+    } else if (test == "large_matrix_port") {
+        (void)tapeout::In<tapeout::Matrix<double>, "x">{static_cast<double*>(nullptr), SIZE_MAX / 2 + 1, 2};
     }
 }

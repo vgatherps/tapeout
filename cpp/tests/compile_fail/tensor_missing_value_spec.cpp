@@ -7,3 +7,5 @@ using Element = int;
 #endif
 
 void compute(tapeout::In<tapeout::Matrix<Element>, "x">) {}
+
+template class tapeout::detail::TensorPort<tapeout::Matrix<Element>, true>;

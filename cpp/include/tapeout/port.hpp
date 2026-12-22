@@ -33,6 +33,11 @@ inline constexpr bool pass_by_value_v = false;
 template <ValueType T>
 inline constexpr bool pass_by_value_v<T> = Value<T>::pass_by_value;
 
+template <class T>
+inline constexpr bool always_loadable_v = false;
+template <ValueType T>
+inline constexpr bool always_loadable_v<T> = Value<T>::always_loadable;
+
 // Generated calls must pass addressable board storage. A const bit-field would bind through a temporary.
 template <class T>
 class ReadPort {
@@ -134,11 +139,10 @@ class TensorPort {
     using Element = std::conditional_t<Read, const T, T>;
     using View = std::conditional_t<Read, typename TensorTraits<V>::read_view, V>;
     static constexpr bool matrix = TensorTraits<V>::matrix;
-    static constexpr bool accessible = !Read || Value<T>::always_loadable;
+    static constexpr bool accessible = !Read || always_loadable_v<T>;
 
-    constexpr void check_storage() const noexcept {
-        assert(view_.data() != nullptr || view_.size() == 0);
-    }
+    template <class U>
+    static constexpr bool valid_storage = std::same_as<U, T> || (Read && std::same_as<U, const T>);
 
     static const T* valid_address(const T& value) noexcept {
         return Value<T>::is_valid(value) ? __builtin_addressof(value) : nullptr;
@@ -147,14 +151,15 @@ class TensorPort {
     View view_;
 
 public:
-    constexpr explicit TensorPort(Element* data) noexcept
-        requires std::constructible_from<View, Element*> : view_(data) { check_storage(); }
-    constexpr explicit TensorPort(Element* data, std::size_t size) noexcept
-        requires std::constructible_from<View, Element*, std::size_t> : view_(data, size) { check_storage(); }
-    constexpr explicit TensorPort(Element* data, std::size_t rows, std::size_t cols) noexcept
-        requires std::constructible_from<View, Element*, std::size_t, std::size_t> : view_(data, rows, cols) {
-        check_storage();
-    }
+    template <class U>
+        requires (valid_storage<U> && std::constructible_from<View, U*>)
+    constexpr explicit TensorPort(U* data) noexcept : view_(data) {}
+    template <class U>
+        requires (valid_storage<U> && std::constructible_from<View, U*, std::size_t>)
+    constexpr explicit TensorPort(U* data, std::size_t size) noexcept : view_(data, size) {}
+    template <class U>
+        requires (valid_storage<U> && std::constructible_from<View, U*, std::size_t, std::size_t>)
+    constexpr explicit TensorPort(U* data, std::size_t rows, std::size_t cols) noexcept : view_(data, rows, cols) {}
     constexpr TensorPort(const TensorPort&) = default;
     TensorPort& operator=(const TensorPort&) = delete;
 
@@ -182,7 +187,7 @@ public:
     bool is_valid(std::size_t r, std::size_t c) const noexcept requires (Read && matrix) {
         return valid_ref(r, c) != nullptr;
     }
-    constexpr void invalidate() noexcept requires (!Read) {
+    constexpr void invalidate() const noexcept requires (!Read) {
         for (T& value : view_.span()) Value<T>::invalidate(value);
     }
 };

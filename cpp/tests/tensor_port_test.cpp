@@ -80,8 +80,15 @@ TEST_CASE("An empty vector needs no backing storage") {
     const std::vector<double> values;
     const In<Vector<double>, "x"> input{values.data(), values.size()};
     CHECK(input.span().empty());
-    Out<Vector<double>, "y"> output{nullptr, 0};
+    double* storage = nullptr;
+    Out<Vector<double>, "y"> output{storage, 0};
     CHECK(output.span().empty());
+}
+
+TEST_CASE("matrix inputs with no columns have empty rows") {
+    constexpr In<Matrix<double, 2>, "x"> x{static_cast<const double*>(nullptr), 0};
+    static_assert(x.row(1).data() == nullptr);
+    static_assert(x.row(1).size() == 0);
 }
 
 TEST_CASE("Tensor handlers leave unwritten elements alone") {
@@ -100,7 +107,7 @@ TEST_CASE("Tensor handlers leave unwritten elements alone") {
 
 TEST_CASE("Matrix ports share column-major storage and inputs are read-only") {
     double values[]{0, 1, 2, 3, 4, 5};
-    Out<Matrix<double, 2>, "y"> y{values, 3};
+    const Out<Matrix<double, 2>, "y"> y{values, 3};
     const EventIn<Matrix<double>, "x"> x{values, 2, 3};
     const In<Matrix<double, std::dynamic_extent, 3>, "z"> z{values, 2};
     static_assert(std::is_same_v<decltype(x(0, 0)), const double&>);
@@ -154,6 +161,11 @@ TEST_CASE("Checked inputs borrow only valid elements, even for nonassignable val
 
 using FixedInput = In<Vector<double, 4>, "x">;
 using DynamicOutput = Out<Matrix<double>, "y">;
+struct Derived : Sample { double extra; };
+static_assert(!std::is_constructible_v<FixedInput, std::nullptr_t>);
+static_assert(!std::is_constructible_v<In<Vector<Sample, 2>, "x">, Derived*>);
+static_assert(!std::is_constructible_v<EventIn<Vector<Sample>, "x">, const Derived*, std::size_t>);
+static_assert(!std::is_constructible_v<Out<Matrix<Sample>, "y">, Derived*, std::size_t, std::size_t>);
 static_assert(!std::is_convertible_v<const double*, FixedInput>);
 static_assert(!std::is_constructible_v<FixedInput, double*, std::size_t>);
 static_assert(!std::is_constructible_v<DynamicOutput, double*, std::size_t>);
