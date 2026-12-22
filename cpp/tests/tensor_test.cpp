@@ -13,6 +13,15 @@ using tapeout::Vector;
 template <class T>
 concept HasSpan = requires(T view) { view.span(); };
 
+TEST_CASE("an empty row does not offset the storage pointer") {
+    constexpr Matrix<double, 2> m{nullptr, 0};
+    static_assert(m.row(1).data() == nullptr);
+    double data[1]{};
+    const Matrix<double> empty{data + 1, 2, 0};
+    CHECK(empty.row(1).data() == data + 1);
+    CHECK(empty.row(1).size() == 0);
+}
+
 TEST_CASE("a column-major matrix has stepped rows and contiguous columns") {
     int data[]{0, 1, 2, 3, 4, 5};
     Matrix<int, 2, 3> m{data};

@@ -7,13 +7,34 @@
 
 namespace tapeout {
 
+namespace detail {
+
+template <class T>
+constexpr bool tensor_size_fits(std::size_t rows, std::size_t cols = 1) noexcept {
+    return cols == 0 || rows <= PTRDIFF_MAX / sizeof(T) / cols;
+}
+
+template <class T>
+constexpr T* checked_tensor_data(T* data, [[maybe_unused]] std::size_t rows,
+                                [[maybe_unused]] std::size_t cols = 1) noexcept {
+    assert(tensor_size_fits<T>(rows, cols));
+    assert(data != nullptr || rows == 0 || cols == 0);
+    return data;
+}
+
+}  // namespace detail
+
 template <class T, std::size_t N = std::dynamic_extent>
 class Vector {
     static_assert(N > 0, "tapeout: a vector length must be positive");
+    static_assert(N == std::dynamic_extent || detail::tensor_size_fits<T>(N),
+                  "tapeout: fixed vector is too large to address");
 
 public:
-    constexpr explicit Vector(T* data) noexcept requires (N != std::dynamic_extent) : values_(data, N) {}
-    constexpr Vector(T* data, std::size_t size) noexcept requires (N == std::dynamic_extent) : values_(data, size) {}
+    constexpr explicit Vector(T* data) noexcept requires (N != std::dynamic_extent)
+        : values_(detail::checked_tensor_data(data, N), N) {}
+    constexpr Vector(T* data, std::size_t size) noexcept requires (N == std::dynamic_extent)
+        : values_(detail::checked_tensor_data(data, size), size) {}
 
     constexpr T* data() const noexcept { return values_.data(); }
     constexpr std::size_t size() const noexcept { return values_.size(); }
@@ -69,18 +90,19 @@ class Matrix {
     static constexpr bool dynamic_rows = R == std::dynamic_extent;
     static constexpr bool dynamic_cols = C == std::dynamic_extent;
     static_assert(R > 0 && C > 0, "tapeout: matrix dimensions must be positive");
-    static_assert(dynamic_rows || dynamic_cols || R <= PTRDIFF_MAX / sizeof(T) / C,
+    static_assert(detail::tensor_size_fits<T>(dynamic_rows ? 1 : R, dynamic_cols ? 1 : C),
                   "tapeout: fixed matrix is too large to address");
     static constexpr std::size_t extent = dynamic_rows || dynamic_cols ? std::dynamic_extent : R * C;
 
 public:
-    constexpr explicit Matrix(T* data) noexcept requires (!dynamic_rows && !dynamic_cols) : data_(data) {}
+    constexpr explicit Matrix(T* data) noexcept requires (!dynamic_rows && !dynamic_cols)
+        : data_(detail::checked_tensor_data(data, R, C)) {}
     constexpr Matrix(T* data, std::size_t rows) noexcept requires (dynamic_rows && !dynamic_cols)
-        : data_(data), rows_{rows} {}
+        : data_(detail::checked_tensor_data(data, rows, C)), rows_{rows} {}
     constexpr Matrix(T* data, std::size_t cols) noexcept requires (!dynamic_rows && dynamic_cols)
-        : data_(data), cols_{cols} {}
+        : data_(detail::checked_tensor_data(data, R, cols)), cols_{cols} {}
     constexpr Matrix(T* data, std::size_t rows, std::size_t cols) noexcept requires (dynamic_rows && dynamic_cols)
-        : data_(data), rows_{rows}, cols_{cols} {}
+        : data_(detail::checked_tensor_data(data, rows, cols)), rows_{rows}, cols_{cols} {}
 
     constexpr T* data() const noexcept { return data_; }
     constexpr std::size_t rows() const noexcept { return rows_.value; }
@@ -95,7 +117,7 @@ public:
 
     constexpr detail::SteppedRow<T, C, R> row(std::size_t r) const noexcept {
         assert(r < rows());
-        return {data_ + r, cols_, rows_};
+        return {cols() == 0 ? data_ : data_ + r, cols_, rows_};
     }
 
     constexpr Vector<T, R> col(std::size_t c) const noexcept {
