@@ -431,6 +431,12 @@ def test_supplied_headers_require_safe_relative_paths(section: str, header: obje
         load_registry_schema(payload)
 
 
+def test_event_tensor_cannot_be_ephemeral() -> None:
+    with pytest.raises(ValueError, match="only non-event write ports"):
+        PortSpec(name="bar", type="F64", kind="event_tensor", access="write",
+                 dims=(4,), ephemeral=True)
+
+
 def test_nonassignable_type_allows_ordinary_but_not_ephemeral_output() -> None:
     payload = _base_registry(nodes=[_minimal_node("Producer")])
     payload["types"][0]["copy_assignable"] = False

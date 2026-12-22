@@ -391,7 +391,8 @@ private:
 template <detail::Tensor V, detail::FixedString Name>
 class EphemeralOut<V, Name> : public detail::WritePort<V> {
     static_assert(detail::check_port_name<Name>());
-    static_assert(detail::ephemeral_value_v<typename detail::TensorTraits<V>::element>,
+    using T = typename detail::TensorTraits<V>::element;
+    static_assert(detail::ephemeral_value_v<T>,
                   "tapeout: EphemeralOut tensor elements require trivial default construction, copying and assignment");
 
 public:
@@ -400,6 +401,14 @@ public:
 
     template <detail::FixedTensorFor<V> U>
     constexpr EphemeralOut(const EphemeralOut<U, Name>& arg) noexcept : detail::WritePort<V>(arg) {}
+
+    constexpr void invalidate() const noexcept {
+        // In-place invalidation can leave fields of an uninitialized element unwritten.
+        for (T& element : this->span()) {
+            const T invalid = Value<T>::invalid();
+            element = invalid;
+        }
+    }
 };
 
 template <class T, detail::FixedString Name>

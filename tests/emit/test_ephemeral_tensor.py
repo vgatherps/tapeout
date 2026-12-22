@@ -8,7 +8,7 @@ import pytest
 
 from tapeout import Graph
 from tapeout.compile import compile_board
-from tapeout.registry import PortSpec, RegistrySpec, load_registry_schema
+from tapeout.registry import RegistrySpec, load_registry_schema
 from tapeout.sort import CutConfig
 from tapeout.types import Tensor
 from tests.emit import compile_cpp, dump_registry
@@ -186,13 +186,6 @@ def test_million_elements_during_creation_and_update(
             assert(std::isnan(value(h.output("total"))));
         }).join();
     """, board=compile_board(g, registry, shared=False))
-
-
-def test_event_tensor_cannot_be_ephemeral(registry: RegistrySpec) -> None:
-    node = next(n for n in registry.nodes if n.name == "EphemeralScale")
-    output = next(p for p in node.methods[0].ports if p.access == "write")
-    with pytest.raises(ValueError, match="only non-event write ports"):
-        PortSpec.model_validate({**output.model_dump(), "kind": "event_tensor"})
 
 
 def test_random_guarded_tensor_updates_match_out(

@@ -17,6 +17,8 @@ from tapeout.sort.types import (
     NodeItem,
 )
 
+_MAX_LOCAL_TENSOR_ELEMENTS = 64
+
 
 @dataclass(frozen=True)
 class TensorSlot:
@@ -227,7 +229,9 @@ def _route(
 ) -> Routes:
     def needs_slot(life: _Lifetime) -> bool:
         kind = candidates[life.value]
-        return life.first[0] != life.last[0] or (isinstance(kind, TensorSlot) and kind.size > 64)
+        return life.first[0] != life.last[0] or (
+            isinstance(kind, TensorSlot) and kind.size > _MAX_LOCAL_TENSOR_ELEMENTS
+        )
 
     # Insertion order is writer order, so the coloring sweep needs no sort.
     scratch = [life for life in lives.values() if life.value in off_board and needs_slot(life)]
