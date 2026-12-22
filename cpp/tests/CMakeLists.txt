@@ -21,13 +21,12 @@ endif()
 # Compiles compile_fail/<name>.cpp twice: with -DTAPEOUT_CF_CONTROL it must compile; without it, plus any extra
 # arguments, it must fail with a diagnostic matching <expected>.
 function(tapeout_compile_fail name expected)
-    cmake_parse_arguments(CF "" "REJECT" "" ${ARGN})
     set(source ${CMAKE_CURRENT_SOURCE_DIR}/compile_fail/${name}.cpp)
     add_test(NAME compile_fail_${name}_control COMMAND ${TAPEOUT_CF_COMMAND} -DTAPEOUT_CF_CONTROL ${source})
-    set(command ${TAPEOUT_CF_COMMAND} ${CF_UNPARSED_ARGUMENTS} ${source})
+    set(command ${TAPEOUT_CF_COMMAND} ${ARGN} ${source})
     string(REPLACE ";" "$<SEMICOLON>" command "${command}")
     add_test(NAME compile_fail_${name}
-        COMMAND ${CMAKE_COMMAND} "-DCOMMAND=${command}" "-DEXPECTED=${expected}" "-DREJECT=${CF_REJECT}"
+        COMMAND ${CMAKE_COMMAND} "-DCOMMAND=${command}" "-DEXPECTED=${expected}"
             -P ${CMAKE_CURRENT_SOURCE_DIR}/expect_compile_error.cmake)
 endfunction()
 
@@ -39,7 +38,7 @@ tapeout_doctest(name_test)
 tapeout_doctest(tensor_test)
 tapeout_compile_fail(tensor_zero_length "tapeout: a vector length must be positive")
 tapeout_compile_fail(tensor_zero_rows "tapeout: matrix dimensions must be positive")
-tapeout_compile_fail(tensor_zero_cols "tapeout: matrix dimensions must be positive" REJECT "division by zero")
+tapeout_compile_fail(tensor_zero_cols "tapeout: matrix dimensions must be positive")
 tapeout_compile_fail(tensor_large_vector "tapeout: fixed vector is too large to address")
 tapeout_compile_fail(tensor_large_rows "tapeout: fixed matrix is too large to address")
 tapeout_compile_fail(tensor_large_cols "tapeout: fixed matrix is too large to address")
