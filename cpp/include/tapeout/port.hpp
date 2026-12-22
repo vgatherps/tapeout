@@ -263,7 +263,6 @@ private:
 template <Tensor V>
 class EventOutPort<V> : public TensorPort<V, false> {
     using Base = TensorPort<V, false>;
-    using T = typename TensorTraits<V>::element;
 
     template <class>
     friend class EventOutPort;
@@ -273,15 +272,15 @@ protected:
     constexpr explicit EventOutPort(const EventOutPort<U>& arg) noexcept : Base(arg), trigger_(arg.trigger_) {}
 
 public:
-    template <std::same_as<bool> B>
-    constexpr explicit EventOutPort(T* data, B& trigger) noexcept
-        requires std::constructible_from<Base, T*> : Base(data), trigger_(trigger) {}
-    template <std::same_as<bool> B>
-    constexpr explicit EventOutPort(T* data, std::size_t size, B& trigger) noexcept
-        requires std::constructible_from<Base, T*, std::size_t> : Base(data, size), trigger_(trigger) {}
-    template <std::same_as<bool> B>
-    constexpr explicit EventOutPort(T* data, std::size_t rows, std::size_t cols, B& trigger) noexcept
-        requires std::constructible_from<Base, T*, std::size_t, std::size_t>
+    template <class U, std::same_as<bool> B>
+    constexpr explicit EventOutPort(U* data, B& trigger) noexcept
+        requires std::constructible_from<Base, U*> : Base(data), trigger_(trigger) {}
+    template <class U, std::same_as<bool> B>
+    constexpr explicit EventOutPort(U* data, std::size_t size, B& trigger) noexcept
+        requires std::constructible_from<Base, U*, std::size_t> : Base(data, size), trigger_(trigger) {}
+    template <class U, std::same_as<bool> B>
+    constexpr explicit EventOutPort(U* data, std::size_t rows, std::size_t cols, B& trigger) noexcept
+        requires std::constructible_from<Base, U*, std::size_t, std::size_t>
         : Base(data, rows, cols), trigger_(trigger) {}
 
     constexpr void trigger() noexcept { trigger_ = true; }

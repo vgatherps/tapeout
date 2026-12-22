@@ -89,6 +89,16 @@ static_assert(!std::is_constructible_v<EventOut<Vector<double, 2>, "v">, double*
 static_assert(!std::is_constructible_v<EventOut<Vector<double>, "v">, double*, std::size_t, FlagProxy&>);
 static_assert(!std::is_constructible_v<EventOut<Matrix<double>, "m">, double*, std::size_t, std::size_t, FlagProxy>);
 
+struct DerivedSample : Sample {};
+static_assert(std::is_constructible_v<EventOut<Vector<Sample, 2>, "v">, Sample*, bool&>);
+static_assert(!std::is_constructible_v<EventOut<Vector<Sample, 2>, "v">, DerivedSample*, bool&>);
+static_assert(!std::is_constructible_v<EventOut<Vector<Sample>, "v">, DerivedSample*, std::size_t, bool&>);
+static_assert(!std::is_constructible_v<EventOut<Matrix<Sample>, "m">, DerivedSample*, std::size_t, std::size_t, bool&>);
+static_assert(!std::is_constructible_v<EventOut<Vector<double, 2>, "v">, std::nullptr_t, bool&>);
+static_assert(std::is_convertible_v<EventOut<Vector<double, 5>, "y">, EventOut<Vector<double>, "y">>);
+static_assert(!std::is_convertible_v<EventOut<Vector<double, 5>, "y">, EventOut<Vector<double, 4>, "y">>);
+static_assert(!std::is_convertible_v<EventOut<Matrix<double, 2, 3>, "y">, EventOut<Matrix<double, 4>, "y">>);
+
 TEST_CASE("A dynamic tensor event writes and triggers the original fixed argument") {
     bool fired = false;
     double values[6]{};
