@@ -32,6 +32,7 @@ tapeout::Register<tapeout_test::EphemeralScale> ephemeral{};
 tapeout::Register<tapeout_test::MakePoints> points{};
 tapeout::Register<tapeout_test::Round> round_{};
 tapeout::Register<tapeout_test::SumCounts> counts{};
+tapeout::Register<tapeout_test::CheckAlignment> alignment{};
 tapeout::Register<tapeout_test::FillMatrix> fill{};
 tapeout::RegisterFamily<tapeout_test::DotTensor> dot{};
 
@@ -61,6 +62,28 @@ void write(Host& h, const char* name, int n, double first = 1) {
 
 int main() {
 """ + body + "\n}\n", shared=False, link_host=False, **boards)
+
+
+def test_tensor_alignment_during_construction_and_update(
+    tmp_path: Path, registry: RegistrySpec, m: Any,
+) -> None:
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (5,))
+        gather = Tensor.from_1d([x[i] for i in reversed(range(5))])
+        y = m.CheckAlignment(x=x, gather=gather)
+        g.add_output("values", y.values)
+        g.add_output("floats", y.floats)
+        g.add_output("local", m.Sum(y.local))
+        g.add_output("local2", m.Sum(y.local2))
+        g.add_output("scratch", m.Add(a=m.Sum(y.large), b=y.points[0].x))
+    run(tmp_path, """
+        Host h(lookup("board"));
+        write(h, "x", 5);
+        h.run();
+        assert(value(h.output("local")) == 30);
+        assert(value(h.output("local2")) == 30);
+        assert(value(h.output("scratch")) == 65 * 5 + 1);
+    """, board=compile_board(g, registry, shared=False))
 
 
 def test_matmul_sum_uses_less_board_storage(tmp_path: Path, registry: RegistrySpec, m: Any) -> None:
@@ -93,7 +116,8 @@ def test_shape_function_at_local_and_scratch_sizes(
     run(tmp_path, """
         Host h(lookup("board"));
         // The two lifetimes overlap, so this only fits when the 64-element tensor is local.
-        assert(h.api.scratch_bytes == 65 * sizeof(double));
+        struct alignas(32) Scratch { double large[65]; };
+        assert(h.api.scratch_bytes == sizeof(Scratch));
         write(h, "x", 65);
         h.run();
         assert(value(h.output("sum64")) == 2 * 64 * 65);

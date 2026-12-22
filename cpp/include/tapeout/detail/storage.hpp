@@ -9,6 +9,10 @@
 
 namespace tapeout::detail {
 
+template <class Array>
+inline constexpr std::size_t tensor_alignment =
+    sizeof(Array) >= 32 && alignof(Array) < 32 ? 32 : alignof(Array);
+
 template <class T, std::size_t N>
 class FixedBuffer {
     // Starting the byte array's lifetime implicitly creates the enclosing T[N]
