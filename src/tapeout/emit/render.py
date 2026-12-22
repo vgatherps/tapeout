@@ -185,10 +185,11 @@ class Render:
             if node.has_state or node.has_immutable_outputs:
                 self.headers.update(hdrs)
 
-        # Unlike read ports, erased exports and assignments don't enforce the source type.
+        # Exports erase types, and assignments and input pointers can convert implicitly.
         projections: dict[tuple[ValueType, tuple[str, ...]], ValueType] = {}
         sources = (call.source for call in spec.calls.values() if isinstance(call, Copy))
-        for ref in chain(spec.outputs.values(), sources):
+        inputs = (ref for node in spec.instances.values() for ref in node.reads.values())
+        for ref in chain(spec.outputs.values(), sources, inputs):
             if ref.fields:
                 key = (bound.types[ref.base], ref.fields)
                 if key not in projections:
@@ -393,17 +394,16 @@ class Render:
             if not node.has_immutable_outputs:
                 continue
             init_m = node.methods[0]
-            outs = [port for port in init_m.ports if port.access == "write"]
             inits: list[str] = []
             self.constants.append(f"struct Const{i} {{")
-            for idx, port in enumerate(outs):
+            for idx, port in enumerate(init_m.ports):
                 root = OutputRef(i, port.name)
                 out_t = self.cpp[root]
                 self.constants.append(f"    {out_t} o{idx};")
                 inits.append(f"o{idx}(tapeout::Value<{out_t}>::invalid())")
                 self._values[root] = f"c{i}.o{idx}"
             call = f"(void){self._call(i, init_m, None)};"
-            out_names = ", ".join(port.name for port in outs)
+            out_names = ", ".join(port.name for port in init_m.ports)
             self.constants.extend([
                 f"    constexpr Const{i}() : {', '.join(inits)} {{",
                 f"        {call}",

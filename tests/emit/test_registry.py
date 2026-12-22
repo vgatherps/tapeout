@@ -1,15 +1,31 @@
 """Native boards require public C++ names and headers only for the entries they use."""
 
+import json
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tapeout.emit import BoardSpec, Buffer, BufferRef, Copy, Entry, Instance, Ref, emit_board
+from tapeout.emit import (
+    BoardSpec,
+    Buffer,
+    BufferRef,
+    Copy,
+    Entry,
+    Instance,
+    Method,
+    Ref,
+    emit_board,
+)
 from tapeout.ir.refs import ExternalRef
 from tapeout.registry import load_registry_schema
 from tapeout.sort.types import ExecutionPlan, NodeId, NodeItem, PlainNode
-from tests.emit import _compile_init_expect_failure, _compile_init_expect_success, compile_cpp
+from tests.emit import (
+    REGISTRY_PATH,
+    _compile_init_expect_failure,
+    _compile_init_expect_success,
+    compile_cpp,
+)
 
 _EMPTY = ExecutionPlan((), {}, {}, frozenset())
 _READ = BoardSpec(
@@ -181,6 +197,41 @@ int main() {
     path.write_text(header.replace("double price", "float price"))
     stderr = _compile_init_expect_failure(tmp_path, bundle)
     assert "projected field Book.bid.price type does not match registry" in stderr
+
+
+def test_projected_node_input_rejects_a_derived_field_type(tmp_path: Path) -> None:
+    registry = json.loads(REGISTRY_PATH.read_text())
+    registry["types"].append({
+        "name": "Feed", "cpp_type": "Feed", "kind": "struct", "cpp_header": "feed.hpp",
+        "fields": [{"name": "book", "type": "BBO"}],
+    })
+    call = NodeId(0)
+    plan = ExecutionPlan((NodeItem(call),), {call: PlainNode()}, {}, frozenset())
+    book = Ref(ExternalRef("feed"), fields=("book",))
+    spec = BoardSpec(
+        instances={0: Instance("MidPrice", {"bbo": book})}, externals={"feed": "Feed"},
+        buffers={}, calls={call: Method(0, "compute")}, events={}, outputs={},
+        entries={"all": Entry(plan, ("feed",))}, propagation=plan,
+    )
+    bundle = emit_board(load_registry_schema(registry), spec)
+    header = """\
+#pragma once
+#include <nodes/structs.hpp>
+using tapeout_test::BBO;
+struct ExtendedBBO : BBO {};
+struct Feed { BBO book; };
+template<> struct tapeout::ValueSpec<Feed> {
+    static Feed invalid() noexcept { return {}; }
+    static void invalidate(Feed& f) noexcept { f = {}; }
+    static bool is_valid(const Feed& f) noexcept { return f.book.bid.price > 0; }
+};
+"""
+    path = tmp_path / "feed.hpp"
+    path.write_text(header)
+    _compile_init_expect_success(tmp_path, bundle)
+    path.write_text(header.replace("BBO book", "ExtendedBBO book"))
+    stderr = _compile_init_expect_failure(tmp_path, bundle)
+    assert "projected field Feed.book type does not match registry" in stderr
 
 
 def test_external_values_use_public_spellings_and_only_their_providers(tmp_path: Path) -> None:

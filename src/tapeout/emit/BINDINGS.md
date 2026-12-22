@@ -10,7 +10,7 @@ Two inputs to one method can share storage, including overlapping slices. An out
 
 A gather can repeat an output by copying it to another element of the same buffer. For example, `Copy(Ref(point), Ref(points, 0))` copies element 1 to element 0. A copy cannot target its own source element. Multi-element copies require distinct buffers and explicit indices on both operands.
 
-When you export or copy `books[1].bid.price`, the board compiler checks the C++ type of `price` against the registry. It doesn't check unused fields or need a separate header for `bid`. Runtime and template parameter structs must match the registry's field count, even if a new field has a C++ default.
+When you pass `books[1].bid.price` to a node, export it or copy it, the board compiler checks the exact C++ type of `price` against the registry. It doesn't check unused fields or need a separate header for `bid`. Runtime and template parameter structs must match the registry's field count, even if a new field has a C++ default.
 
 `calls` maps schedule IDs to `Method`, `Copy` or an explicit synthetic `None`. After construction, `propagation` runs every compute and copy in order, ignoring guards and skipping handlers. Runtime `entries` contain reachable calls. Each entry clears the externals it tests, and the first clears all externals. `events` binds triggers independently of the payloads handlers read.
 

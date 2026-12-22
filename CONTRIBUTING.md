@@ -62,6 +62,10 @@ The registry's `methods` array and `Counter::tapeout_methods::pointer<I>` use th
 overload, supply the exact pointer type with `TAPEOUT_OVERLOAD(kind, Owner, member, Signature)`.
 See the [overloaded node](cpp/tests/nodes/overloads.hpp) and [registry tests](cpp/tests/registry_test.cpp).
 
+Never keep a pointer or reference to a port's storage after the call, even inside a value
+you write to an output. Generated calls mark pointers to trivially copyable scalars and
+tensor elements `__restrict__`. This includes plain structs, even if they contain pointers.
+
 At global scope in the header, declare each node, custom value and parameter struct once. Use a public
 alias for a template specialization. For a value, list only the fields Python may project, in any
 order. Omit the list to keep the value opaque. For a parameter struct, name its defining header.
@@ -82,8 +86,7 @@ See [custom values](cpp/tests/nodes/structs.hpp) and [Registry and Python bindin
 ### Tensor ports
 
 Use `Vector<T, N>` or `Matrix<T, Rows, Cols>` inside `In`, `Out`, `EventIn` or `EventOut`.
-The port borrows the board's storage for the duration of the call. Write `double`, not
-`const double`, even on an input. Tapeout makes inputs read-only.
+Write `double`, not `const double`, even on an input. Tapeout makes inputs read-only.
 
 Use `EphemeralOut` instead of `Out` when one method writes the whole tensor on every call.
 The same members are available, but storage may be uninitialized. Write each element
@@ -222,9 +225,6 @@ The compiler rejects non-finite scalar examples. The registry dumper checks stru
 Registration uses the examples to infer port types. They don't restrict graph arguments:
 `FFT<32>` still works.
 
-Generated calls use `__restrict__` only for trivially copyable scalars and tensor elements,
-since other types can hold pointers into their own storage.
-
 For compile-time constants that should live in shared `inline constexpr` storage rather than
 per-board memory, use a stateless `init`-only node with `tapeout::ConstOut<T, Name>` (such as
 `tapeout::ConstantF32` / `tapeout::ConstantF64` in `<tapeout/constant.hpp>`). Migrating from the
@@ -236,7 +236,7 @@ Node and value destructors must not throw, including when a later initializer fa
 
 Use scalar `EphemeralOut` only when one method owns the output and writes it exactly once on every normal
 return. Call `set`, `invalidate` or `emplace`. Only `emplace` returns a reference to the initialized
-value. Never retain it after the call. Use `Out` if several methods write the same port.
+value. Use `Out` if several methods write the same port.
 
 Compile the board and node library with matching `NDEBUG` settings. Debug builds check for double
 writes and for missed writes outside exception unwinding. Release ports are trivially destructible.

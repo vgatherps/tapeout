@@ -326,6 +326,7 @@ public:
     constexpr In(const In<U, Name>& arg) noexcept : detail::ReadPort<T>(arg) {}
 };
 
+// Never keep a pointer or reference to a port's storage after the call.
 template <class T, detail::FixedString Name>
 class Out : public detail::WritePort<T> {
     static_assert(detail::check_port_name<Name>());
