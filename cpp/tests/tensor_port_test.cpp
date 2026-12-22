@@ -148,12 +148,27 @@ TEST_CASE("Checked inputs borrow only valid elements, even for nonassignable val
 }
 
 using FixedInput = In<Vector<double, 4>, "x">;
+static_assert(!std::is_convertible_v<In<Vector<double, 5>, "x">, FixedInput>);
+static_assert(!std::is_convertible_v<Out<Matrix<double, 2, 3>, "y">, Out<Matrix<double, 3, 2>, "y">>);
+static_assert(!std::is_convertible_v<EventIn<Matrix<double, 2, 3>, "x">, EventIn<Matrix<double, 4>, "x">>);
+static_assert(!std::is_convertible_v<In<Matrix<double, 2, 3>, "x">, In<Matrix<double, std::dynamic_extent, 4>, "x">>);
 static_assert(!std::is_convertible_v<In<Vector<double>, "x">, FixedInput>);
 static_assert(!std::is_convertible_v<In<Matrix<double, 3>, "x">, In<Matrix<double>, "x">>);
 static_assert(!std::is_convertible_v<FixedInput, In<Vector<double>, "y">>);
 static_assert(!std::is_convertible_v<FixedInput, EventIn<Vector<double>, "x">>);
 static_assert(!std::is_convertible_v<FixedInput, In<Vector<float>, "x">>);
 static_assert(!std::is_convertible_v<FixedInput, In<Matrix<double>, "x">>);
+
+TEST_CASE("only a matching fixed input competes with the dynamic overload") {
+    struct Overloads {
+        static bool dynamic(FixedInput) { return false; }
+        static bool dynamic(In<Vector<double>, "x">) { return true; }
+    };
+    double values[5]{};
+    CHECK_FALSE(Overloads::dynamic(FixedInput{values}));
+    CHECK(Overloads::dynamic(In<Vector<double, 5>, "x">{values}));
+}
+
 using DynamicOutput = Out<Matrix<double>, "y">;
 struct Derived : Sample { double extra; };
 static_assert(!std::is_constructible_v<FixedInput, std::nullptr_t>);

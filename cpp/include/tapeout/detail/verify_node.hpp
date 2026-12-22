@@ -36,10 +36,17 @@ struct methods_tuple<methods<Ms...>> {
 };
 
 template <class Arg, class Declared>
+consteval bool verify_tensor_size() {
+    static_assert(tensor_size_matches<Arg, Declared>(),
+                  "tapeout: tensor size in the graph differs from the size this port declares");
+    return true;
+}
+
+template <class Arg, class Declared>
 inline constexpr bool port_matches = std::is_same_v<Arg, Declared>;
 
 template <template <class, FixedString> class Port, FixedString Name, class Arg, class Declared>
-    requires FixedTensorFor<Arg, Declared>
+    requires FixedTensorArgument<Arg, Declared>
 inline constexpr bool port_matches<Port<Arg, Name>, Port<Declared, Name>> = verify_tensor_size<Arg, Declared>();
 
 template <class F>

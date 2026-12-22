@@ -133,23 +133,24 @@ template <class V>
 concept Tensor = requires { typename TensorTraits<V>::read_view; };
 
 template <class Arg, class Port>
-concept FixedTensorFor = Tensor<Arg> && Tensor<Port> &&
+concept FixedTensorArgument = Tensor<Arg> && Tensor<Port> &&
     std::same_as<typename TensorTraits<Arg>::element, typename TensorTraits<Port>::element> &&
     (TensorTraits<Arg>::matrix == TensorTraits<Port>::matrix) &&
     std::constructible_from<Arg, typename TensorTraits<Arg>::element*>;
 
 template <class Arg, class Port>
-consteval bool verify_tensor_size() {
-    constexpr auto sizes = TensorTraits<Arg>::extents;
-    constexpr auto declared = TensorTraits<Port>::extents;
-    static_assert([=] {
-        for (std::size_t i = 0; i < sizes.size(); ++i) {
-            if (declared[i] != std::dynamic_extent && declared[i] != sizes[i]) return false;
-        }
-        return true;
-    }(), "tapeout: tensor size in the graph differs from the size this port declares");
+consteval bool tensor_size_matches() {
+    constexpr auto& sizes = TensorTraits<Arg>::extents;
+    constexpr auto& declared = TensorTraits<Port>::extents;
+    for (std::size_t i = 0; i < sizes.size(); ++i) {
+        if (declared[i] != std::dynamic_extent && declared[i] != sizes[i]) return false;
+    }
     return true;
 }
+
+template <class Arg, class Port>
+concept FixedTensorFor = FixedTensorArgument<Arg, Port> && (!std::same_as<Arg, Port>) &&
+    tensor_size_matches<Arg, Port>();
 
 template <Tensor V, bool Read>
 class TensorPort {
@@ -179,10 +180,8 @@ protected:
     template <FixedTensorFor<V> U>
     constexpr explicit TensorPort(const TensorPort<U, Read>& arg) noexcept
         : view_([&] {
-            static_assert(verify_tensor_size<U, V>());
             auto* data = arg.view_.data();
-            if constexpr (std::constructible_from<View, Element*>) return View{data};
-            else if constexpr (!matrix) return View{data, arg.size()};
+            if constexpr (!matrix) return View{data, arg.size()};
             else if constexpr (TensorTraits<V>::extents[0] != std::dynamic_extent) return View{data, arg.cols()};
             else if constexpr (TensorTraits<V>::extents[1] != std::dynamic_extent) return View{data, arg.rows()};
             else return View{data, arg.rows(), arg.cols()};
