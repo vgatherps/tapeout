@@ -66,6 +66,14 @@ struct Snapshot {
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, Snapshot, init)>;
 };
 
+struct ScalarSnapshot {
+    static ScalarSnapshot init(In<double, "x"> x, Out<double, "out"> out) {
+        out.set(*x);
+        return {};
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, ScalarSnapshot, init)>;
+};
+
 struct Sum {
     static void compute(In<Vector<double>, "x"> x, Out<double, "out"> out);
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Sum, compute)>;
@@ -151,6 +159,7 @@ TAPEOUT_TEMPLATE(tapeout_test::TensorWindowSum, "nodes/tensors.hpp", tapeout::Nt
 TAPEOUT_TEMPLATE(tapeout_test::RollingTensor, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">,
                  tapeout::Nttp<std::size_t, "window">);
 TAPEOUT_TYPE(tapeout_test::Snapshot, "nodes/tensors.hpp");
+TAPEOUT_TYPE(tapeout_test::ScalarSnapshot, "nodes/tensors.hpp");
 TAPEOUT_TYPE(tapeout_test::Sum, "nodes/tensors.hpp");
 TAPEOUT_TYPE(tapeout_test::CornerDifference, "nodes/tensors.hpp");
 TAPEOUT_TYPE(tapeout_test::ReverseThree, "nodes/tensors.hpp");

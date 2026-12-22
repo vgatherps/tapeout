@@ -18,10 +18,13 @@ from tapeout.emit import (
 from tapeout.emit.bindings import check_board
 from tapeout.ir.graph import Graph
 from tapeout.ir.nodes import (
+    DimIndex,
     FieldAccess,
     NodeCall,
     TensorGather,
     TensorIndex,
+    TensorReshape,
+    TensorTranspose,
 )
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, OutputRef, data_of
 from tapeout.prep import (
@@ -36,8 +39,31 @@ from tapeout.registry import RegistrySpec, ValueType
 from tapeout.sort import CutConfig, NodeId, SchedulerFactory
 
 
+def _view_name(view: TensorView) -> str:
+    source = view.source
+    name = (
+        source.name if isinstance(source, ExternalRef) else f"node {source.node_id}.{source.port}"
+    )
+    for transform in reversed(view.transforms):
+        if isinstance(transform, TensorTranspose):
+            name += ".T"
+        elif isinstance(transform, TensorReshape):
+            name += f".reshape({', '.join(map(str, transform.shape))})"
+        else:
+            parts = []
+            for dim, size in zip(transform.dims, transform.source.shape, strict=True):
+                if isinstance(dim, DimIndex):
+                    parts.append(str(dim.index))
+                else:
+                    stop = "" if dim.stop == size else str(dim.stop)
+                    step = "" if dim.step == 1 else f":{dim.step}"
+                    parts.append(f"{dim.start or ''}:{stop}{step}")
+            name += f"[{', '.join(parts)}]"
+    return name
+
+
 def _resolve_ref(
-    validated: ValidatedGraph, ep: Endpoint, views: dict[Endpoint, TensorView]
+    validated: ValidatedGraph, ep: Endpoint, views: dict[Endpoint, TensorView], port: str
 ) -> Ref:
     """Resolve a data endpoint through fields and indices to an emit ``Ref``."""
     if isinstance(ep, ExternalRef):
@@ -47,33 +73,32 @@ def _resolve_ref(
     node = nodes[ep.node_id]
     if isinstance(node, FieldAccess):
         res = validated.field_resolutions[ep.node_id]
-        base_ref = _resolve_ref(validated, res.base, views)
+        base_ref = _resolve_ref(validated, res.base, views, port)
         return Ref(base_ref.base, base_ref.index, base_ref.fields + res.field_path)
-
-    if isinstance(node, TensorIndex):
-        base = node.source.ref
-        view = views.get(base)
-        if view is None:
-            views[base] = view = tensor_view(nodes, base)
-        src_ep = view.source
-        flat = view.source_index(node)
-        if isinstance(src_ep, ExternalRef):
-            return Ref(src_ep, flat)
-        src_node = nodes[src_ep.node_id]
-        if isinstance(src_node, TensorGather):
-            return Ref(BufferRef(src_ep.node_id), flat)
-        raise ValueError(
-            f"unsupported native TensorIndex source node {src_ep.node_id}: "
-            f"{type(src_node).__name__}"
-        )
-
-    if isinstance(node, TensorGather):
-        return Ref(BufferRef(ep.node_id))
 
     if isinstance(node, NodeCall):
         return Ref(ep)
+    if isinstance(node, TensorGather):
+        return Ref(BufferRef(ep.node_id))
 
-    raise ValueError(f"unsupported native view node {ep.node_id}: {type(node).__name__}")
+    base = node.source.ref if isinstance(node, TensorIndex) else ep
+    view = views.get(base)
+    if view is None:
+        views[base] = view = tensor_view(nodes, base)
+    root: Endpoint | BufferRef = view.source
+    if isinstance(root, OutputRef) and isinstance(nodes[root.node_id], TensorGather):
+        root = BufferRef(root.node_id)
+    if isinstance(node, TensorIndex):
+        return Ref(root, view.source_index(node))
+
+    shape = node.shape if isinstance(node, TensorReshape) else node.output_shape
+    offset = view.contiguous_offset()
+    if offset is None:
+        raise ValueError(
+            f"{port}: non-contiguous tensor view {_view_name(view)}; "
+            "use a node that reorders the data or gather the elements"
+        )
+    return Ref(root, offset, shape=shape)
 
 
 def _build_instance(
@@ -88,13 +113,17 @@ def _build_instance(
         )
     reads: dict[str, Ref] = {}
     for port_name, link in node.inputs:
-        reads[port_name] = _resolve_ref(validated, link, views)
+        reads[port_name] = _resolve_ref(validated, link, views, port_name)
     for port_name, ev_link in node.events:
-        reads[port_name] = _resolve_ref(validated, ev_link.data, views)
+        reads[port_name] = _resolve_ref(validated, ev_link.data, views, port_name)
     for port_name, tensor in node.tensor_inputs:
-        reads[port_name] = _resolve_ref(validated, tensor.ref, views)
+        reads[port_name] = _resolve_ref(
+            validated, tensor.ref, views, f"{node.definition}.{port_name}"
+        )
     for port_name, event in node.tensor_events:
-        reads[port_name] = _resolve_ref(validated, event.ref.data, views)
+        reads[port_name] = _resolve_ref(
+            validated, event.ref.data, views, f"{node.definition}.{port_name}"
+        )
     resolved = dict(validated.resolved_nttp_args.get(nid, {}))
     return Instance(node.definition, reads, resolved)
 
@@ -144,7 +173,7 @@ def _assemble_board(
         if binding is None:
             calls[call_nid] = None
         elif isinstance(binding, ScheduledCopy):
-            src_ref = _resolve_ref(validated, binding.copy.source, views)
+            src_ref = _resolve_ref(validated, binding.copy.source, views, "gather")
             dst_ref = Ref(BufferRef(binding.copy.dest_buffer_id), binding.copy.dest_index)
             calls[call_nid] = Copy(src_ref, dst_ref)
         else:
@@ -155,7 +184,9 @@ def _assemble_board(
     outputs: dict[str, Ref] = {}
     output_events: dict[str, Endpoint] = {}
     for out_decl in snapshot.outputs:
-        outputs[out_decl.name] = _resolve_ref(validated, data_of(out_decl.ref), views)
+        outputs[out_decl.name] = _resolve_ref(
+            validated, data_of(out_decl.ref), views, f"output {out_decl.name!r}"
+        )
         if isinstance(out_decl.ref, EventRef):
             output_events[out_decl.name] = out_decl.ref.trigger
 

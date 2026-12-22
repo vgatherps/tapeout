@@ -287,11 +287,12 @@ class Render:
             return f'tapeout::Param<{cpp_type(params.cpp_type)}, "{port.name}">'
         t = self.types[self.bound.port_types[i, port.name]]
         if port.is_tensor:
-            root = (
-                OutputRef(i, port.name) if port.access == "write"
-                else self.spec.instances[i].reads[port.name].base
+            ref = (
+                Ref(OutputRef(i, port.name)) if port.access == "write"
+                else self.spec.instances[i].reads[port.name]
             )
-            shape = self.bound.buffers[root].shape
+            shape = self.bound.shape_of(ref)
+            assert shape is not None
             view = "Vector" if len(shape) == 1 else "Matrix"
             t = f"tapeout::{view}<{t}, {', '.join(map(str, shape))}>"
         if port.access == "read":
@@ -550,7 +551,10 @@ class Render:
                 if port.kind == "event":
                     value += f", {self.flag(root)}"
             else:
-                value = self.value(instance.reads[port.name], entry)
+                ref = instance.reads[port.name]
+                value = self.value(ref, entry)
+                if port.is_tensor and ref.index is not None:
+                    value = f"std::addressof({value})"
             args.append(f"{self._port_wrapper_type(i, port)}{{{value}}}")
         index = node.methods.index(method)
         pointer = f"{self.node_cpp_type(i)}::tapeout_methods::pointer<{index}>"

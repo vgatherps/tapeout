@@ -36,13 +36,26 @@ class BufferRef:
 type _Root = Endpoint | BufferRef
 
 
+def _buffer_shape(shape: tuple[int, ...]) -> tuple[int, ...]:
+    if len(shape) not in (1, 2) or any(
+        isinstance(d, bool) or not isinstance(d, int) or d < 1 for d in shape
+    ):
+        raise ValueError(f"invalid buffer size {shape}")
+    return tuple(map(int, shape))
+
+
 @dataclass(frozen=True)
 class Ref:
-    """Select an element, then its fields. A bare buffer names the whole array."""
+    """An index selects a scalar unless a shape describes a slice starting there."""
 
     base: _Root
     index: int | None = None
     fields: tuple[str, ...] = ()
+    shape: tuple[int, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.shape is not None:
+            object.__setattr__(self, "shape", _buffer_shape(self.shape))
 
 
 @dataclass(frozen=True, init=False)
@@ -53,12 +66,7 @@ class Buffer:
 
     def __init__(self, type: ValueType | str, size: int | tuple[int, ...]) -> None:
         vt = coerce_value_type_input(type, context="Buffer.type")
-        shape = size if isinstance(size, tuple) else (size,)
-        if len(shape) not in (1, 2) or any(
-            isinstance(d, bool) or not isinstance(d, int) or d < 1 for d in shape
-        ):
-            raise ValueError(f"invalid buffer size {shape}")
-        shape = tuple(map(int, shape))
+        shape = _buffer_shape(size if isinstance(size, tuple) else (size,))
         count = math.prod(shape)
         if count > sys.maxsize:
             raise ValueError(f"invalid buffer size {shape}")
@@ -166,15 +174,22 @@ class BoundBoard:
         dest = self._in_place[ref.base]
         return Ref(dest.base, dest.index, ref.fields) if ref.fields else dest
 
+    def shape_of(self, ref: Ref) -> tuple[int, ...] | None:
+        if ref.index is not None:
+            return ref.shape
+        buffer = self.buffers.get(ref.base)
+        return buffer.shape if buffer is not None else None
+
     def type_of(self, ref: Ref, *, scalar: bool = False) -> ValueType:
         buffer = self.buffers.get(ref.base)
         if ref.index is not None:
-            if (
-                isinstance(ref.base, OutputRef) or buffer is None
-                or type(ref.index) is not int or not 0 <= ref.index < buffer.size
-            ):
+            if buffer is None or type(ref.index) is not int or not 0 <= ref.index < buffer.size:
                 raise ValueError(f"invalid element index for {ref}")
-        elif buffer is not None and (scalar or ref.fields):
+            if ref.shape is not None and ref.index + math.prod(ref.shape) > buffer.size:
+                raise ValueError(f"slice out of bounds for {ref}")
+        elif ref.shape is not None:
+            raise ValueError(f"missing slice offset for {ref}")
+        if (scalar or ref.fields) and self.shape_of(ref) is not None:
             raise ValueError(f"expected element index for {ref}")
         vt = self.types.get(ref.base)
         if vt is None:
@@ -261,7 +276,7 @@ def _claim_storage(
     def claim(dest: Ref, expected: ValueType, count: int = 1, stride: int = 1) -> None:
         if not isinstance(dest.base, BufferRef) or dest.index is None or dest.fields:
             raise ValueError(f"expected a whole owned buffer element: {dest}")
-        if board.type_of(dest) != expected:
+        if board.type_of(dest, scalar=True) != expected:
             raise ValueError(f"type mismatch: expected {expected.format_display()} at {dest}")
         if dest.index + (count - 1) * stride >= board.buffers[dest.base].size:
             raise ValueError(f"copy out of bounds at {dest}")
@@ -307,11 +322,14 @@ def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, 
     ready = _claim_storage(spec, board, types)
 
     def initialized(source: Ref, context: str) -> bool:
-        if isinstance(source.base, BufferRef) and source.index is None:
+        if isinstance(source.base, BufferRef) and (shape := board.shape_of(source)) is not None:
+            start = source.index or 0
             return all(
                 initialized(Ref(source.base, j), context)
-                for j in range(board.buffers[source.base].size)
+                for j in range(start, start + math.prod(shape))
             )
+        if isinstance(source.base, OutputRef) and source.index is not None:
+            source = Ref(source.base)
         state = ready.get(source, True)
         if state is None:
             raise ValueError(f"{context} reads {source} before construction")
@@ -348,8 +366,8 @@ def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, 
                         raise ValueError(f"missing input {i}:{port.name}")
                     ref = instance.reads[port.name]
                     expected_type = board.port_types[(i, port.name)]
-                    if port.is_tensor and (ref.base not in board.buffers or ref.index is not None):
-                        raise ValueError(f"input {i}:{port.name} expects a whole tensor, got {ref}")
+                    if port.is_tensor and board.shape_of(ref) is None:
+                        raise ValueError(f"input {i}:{port.name} expects a tensor, got {ref}")
                     if board.type_of(ref, scalar=not port.is_tensor) != expected_type:
                         raise ValueError(
                             f"input {i}:{port.name} expects {expected_type.format_display()}, "

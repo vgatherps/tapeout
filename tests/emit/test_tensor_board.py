@@ -1,5 +1,6 @@
-"""Whole tensor ports from a C++ registry through the Python graph and native server."""
+"""Tensor ports from a C++ registry through the Python graph and native server."""
 
+from collections.abc import Callable
 from dataclasses import replace
 from enum import IntEnum
 from pathlib import Path
@@ -29,6 +30,7 @@ from tests.test_codegen import _import_module_from_path
 @pytest.fixture(scope="module")
 def registry_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return dump_registry(tmp_path_factory.mktemp("tensor_boards"), """\
+#include "nodes/basic.hpp"
 #include "nodes/tensors.hpp"
 #include <tapeout/constant.hpp>
 #include <tapeout/registry.hpp>
@@ -43,6 +45,8 @@ tapeout::Register<tapeout_test::Sum> sum{};
 tapeout::Register<tapeout_test::ReverseThree> reverse{};
 tapeout::Register<tapeout_test::CornerDifference> corners{};
 tapeout::Register<tapeout_test::Snapshot> snapshot{};
+tapeout::Register<tapeout_test::ScalarSnapshot> scalar_snapshot{};
+tapeout::Register<tapeout_test::Add> add{};
 tapeout::Register<tapeout::RuntimeConstantF64> constant{};
 
 int main() { return tapeout::dump_registry(std::cout, std::cerr); }
@@ -251,6 +255,254 @@ def test_output_buffer_is_column_major_and_separate_from_inputs(
         ({"cmd": "get_output", "name": "square"}, {"data": [7, 10, 15, 22]}),
         ({"cmd": "get_output", "name": "rows"}, {"data": [31, 44]}),
     )
+
+
+def test_matmul_elements_columns_and_reshape(
+    tmp_path: Path, registry: RegistrySpec, m: Any
+) -> None:
+    with Graph() as g:
+        a = m.F64.external_tensor("a", (3, 1))
+        b = m.F64.external_tensor("b", (1, 4))
+        c = m.MatMul(a=a, b=b)
+        g.add_output("element", c[1, 2])
+        g.add_output("column_sum", m.Sum(x=c[:, 1]))
+        g.add_output("total", m.Sum(x=c.reshape(12)))
+        g.add_output("corners", Tensor.from_1d([c[0, 0], c[2, 3]]))
+        g.add_output("c", c)
+        g.add_output("col", c[:, 1])
+        g.add_output("one", c[1:2, 2])
+        g.add_output("block", c[:, 1:3].reshape(6)[1:5])
+
+    run = build_server(
+        tmp_path, compile_board(g, registry), node_source=_CPP / "tests/nodes/sum.cpp"
+    )
+    values = [1, 2, 3, 10, 20, 30, 100, 200, 300, 1000, 2000, 3000]
+    check_transcript(
+        run,
+        ({"cmd": "set_external", "name": "a", "value": [1, 2, 3]}, {}),
+        ({"cmd": "set_external", "name": "b", "value": [1, 10, 100, 1000]}, {}),
+        ({"cmd": "call"}, {}),
+        ({"cmd": "get_output", "name": "element"}, {"data": 200}),
+        ({"cmd": "get_output", "name": "column_sum"}, {"data": 60}),
+        ({"cmd": "get_output", "name": "total"}, {"data": 6666}),
+        ({"cmd": "get_output", "name": "corners"}, {"data": [1, 3000]}),
+        ({"cmd": "get_output", "name": "c"}, {"data": values}),
+        ({"cmd": "get_output", "name": "col"}, {"data": [10, 20, 30]}),
+        ({"cmd": "get_output", "name": "one"}, {"data": [200]}),
+        ({"cmd": "get_output", "name": "block"}, {"data": [20, 30, 100, 200]}),
+    )
+
+
+def test_gather_from_output_refreshes_in_both_groups(
+    tmp_path: Path, registry: RegistrySpec, m: Any
+) -> None:
+    with Graph() as g:
+        a = m.F64.external_tensor("a", (3, 1))
+        b = m.F64.external_tensor("b", (1, 4))
+        c = m.MatMul(a=a, b=b)
+        g.add_trigger_group("left", [a])
+        g.add_trigger_group("right", [b])
+        g.add_output("pair", Tensor.from_1d([c.T[2, 1], c[2, 3]]))
+
+    run = build_server(tmp_path, compile_board(g, registry))
+    pair = {"cmd": "get_output", "name": "pair"}
+    check_transcript(
+        run,
+        ({"cmd": "set_external", "name": "a", "value": [1, 2, 3]}, {}),
+        ({"cmd": "set_external", "name": "b", "value": [1, 10, 100, 1000]}, {}),
+        ({"cmd": "call"}, {}), (pair, {"data": [200, 3000]}),
+        ({"cmd": "set_external", "name": "a", "value": [4, 5, 6]}, {}),
+        ({"cmd": "call_group", "name": "left"}, {}), (pair, {"data": [500, 6000]}),
+        ({"cmd": "set_external", "name": "b", "value": [2, 20, 200, 2000]}, {}),
+        ({"cmd": "call_group", "name": "right"}, {}), (pair, {"data": [1000, 12000]}),
+    )
+
+
+@pytest.mark.parametrize("export", [False, True], ids=["input", "export"])
+@pytest.mark.parametrize(("name", "select"), [
+    ("m.T", lambda x: x.T),
+    ("m[1, :]", lambda x: x[1, :]),
+    ("m[::2, 0]", lambda x: x[::2, 0]),
+    ("m.T[:, 0]", lambda x: x.T.view[:, 0]),
+    ("m.T.reshape(12)", lambda x: x.T.reshape(12)),
+    ("m[:2, :2].reshape(4)", lambda x: x[0:2, 0:2].reshape(4)),
+])
+def test_noncontiguous_view_names_port_and_view(
+    registry: RegistrySpec, m: Any, name: str, select: Callable[[Any], Any], export: bool
+) -> None:
+    with Graph() as g:
+        x = m.F64.external_tensor("m", (3, 4))
+        view = select(x)
+        if export:
+            result, port = view, "output 'bad'"
+        elif view.ndim == 2:
+            result, port = m.MatMul(a=view, b=x), "MatMul.a"
+        else:
+            result, port = m.Sum(x=view), "Sum.x"
+        g.add_output("bad", result)
+
+    with pytest.raises(ValueError, match="non-contiguous") as exc:
+        compile_board(g, registry)
+    message = str(exc.value)
+    assert port in message and name in message
+    assert "reorders the data" in message and "gather the elements" in message
+
+
+def test_scalar_through_transpose_and_irregular_reshape(
+    tmp_path: Path, registry: RegistrySpec, m: Any
+) -> None:
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (3, 4))
+        g.add_output("transposed", x.T[0, 1])
+        g.add_output("flat", x.T.reshape(12)[5])
+        g.add_output("run", x[:2, 1:3].reshape(4)[2:])
+
+    run = build_server(tmp_path, compile_board(g, registry))
+    check_transcript(
+        run,
+        ({"cmd": "set_external", "name": "x", "value": list(range(1, 13))}, {}),
+        ({"cmd": "call"}, {}),
+        ({"cmd": "get_output", "name": "transposed"}, {"data": 2}),
+        ({"cmd": "get_output", "name": "flat"}, {"data": 5}),
+        ({"cmd": "get_output", "name": "run"}, {"data": [7, 8]}),
+    )
+
+
+def test_double_transpose_and_one_row_are_contiguous(
+    tmp_path: Path, registry: RegistrySpec, m: Any
+) -> None:
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (3, 4))
+        row = m.F64.external_tensor("row", (1, 4))
+        g.add_output("matrix", x.T.T)
+        g.add_output("middle", x.T[1:3, :].T)
+        g.add_output("row", row[0, :])
+        c = m.MatMul(a=x[:, 1:2], b=row)
+        g.add_output("c", c)
+        g.add_output("col", c[:, 2])
+        g.add_output("element", c[1, 2])
+
+    compile_cpp(tmp_path, """\
+#include <host.hpp>
+int main() {
+    Host board(lookup("views"));
+    auto x = board.input("x"), row = board.input("row");
+    auto* matrix = static_cast<double*>(x.data);
+    for (int i = 0; i < 12; ++i) matrix[i] = i + 1;
+    for (int i = 0; i < 4; ++i) static_cast<double*>(row.data)[i] = 1 << i;
+    x.mark();
+    row.mark();
+    board.run();
+    assert(board.output("matrix").data == matrix);
+    assert(board.output("middle").data == matrix + 3);
+    assert(board.output("row").data == row.data);
+    auto* c = static_cast<const double*>(board.output("c").data);
+    assert(board.output("col").data == c + 6);
+    assert(board.output("element").data == c + 7);
+    assert(value(board.output("element")) == 20);
+}
+""", views=compile_board(g, registry, name="views", shared=False))
+
+
+def test_event_samples_column_and_scalar_node_reads_element(
+    tmp_path: Path, registry: RegistrySpec, m: Any
+) -> None:
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (3, 4))
+        tick = m.F64.external("tick")
+        y = m.RollingTensor(x=x[:, 1:3].reshape(6).trigger_like(tick), window=1)
+        g.add_output("sample", y)
+        g.add_output("sum", m.Add(a=y[3], b=y[0]))
+
+    run = build_server(tmp_path, compile_board(g, registry))
+    check_transcript(
+        run,
+        ({"cmd": "set_external", "name": "x", "value": list(range(1, 13))}, {}),
+        ({"cmd": "call"}, {}), ({"cmd": "get_output", "name": "sum"}, {"data": None}),
+        ({"cmd": "set_external", "name": "tick", "value": 1}, {}),
+        ({"cmd": "call"}, {}),
+        ({"cmd": "get_output", "name": "sample"}, {"data": [4, 5, 6, 7, 8, 9]}),
+        ({"cmd": "get_output", "name": "sum"}, {"data": 11}),
+    )
+
+
+def test_reject_row_as_tensor_event_data(registry: RegistrySpec, m: Any) -> None:
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (3, 4))
+        tick = m.F64.external("tick")
+        g.add_output("bad", m.RollingTensor(x=x[1, :].trigger_like(tick), window=1))
+    with pytest.raises(ValueError, match=r"RollingTensor.x: non-contiguous .*x\[1, :\]"):
+        compile_board(g, registry)
+
+
+def test_init_reads_element_only_after_its_producer(
+    tmp_path: Path, registry: RegistrySpec, m: Any
+) -> None:
+    with Graph() as g:
+        values = [m.RuntimeConstantF64(value=float(i)) for i in range(4)]
+        y = m.Snapshot(Tensor.from_1d(values))
+        g.add_output("last", m.ScalarSnapshot(y[3]))
+    spec = lower_board(g, registry)
+    run = build_server(tmp_path, emit_board(registry, spec))
+    check_transcript(
+        run, ({"cmd": "get_output", "name": "last"}, {"data": 3}), params=export_params_json(g)
+    )
+
+    *early, producer, reader = spec.instances
+    instances = {i: spec.instances[i] for i in (*early, reader, producer)}
+    with pytest.raises(ValueError, match="init of instance .*before construction"):
+        emit_board(registry, replace(spec, instances=instances))
+
+
+def test_init_checks_only_selected_gather_slots(
+    tmp_path: Path, registry: RegistrySpec, m: Any
+) -> None:
+    with Graph() as g:
+        values = [m.RuntimeConstantF64(value=float(i)) for i in range(4)]
+        late = m.Add(a=values[0], b=values[1])
+        gathered = Tensor.from_1d([late, *values, late])
+        dense = Tensor(m.F64, g, spec=gathered.materialize())
+        g.add_output("copy", m.Snapshot(dense[1:5]))
+        g.add_output("tail", dense[3:5])
+
+    spec = lower_board(g, registry)
+    run = build_server(tmp_path, emit_board(registry, spec))
+    check_transcript(
+        run,
+        ({"cmd": "get_output", "name": "copy"}, {"data": [0, 1, 2, 3]}),
+        ({"cmd": "get_output", "name": "tail"}, {"data": [2, 3]}),
+        params=export_params_json(g),
+    )
+
+
+def test_export_slice_must_fit_its_storage(registry: RegistrySpec, m: Any) -> None:
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (3, 4))
+        g.add_output("last", x[:, 3])
+    spec = lower_board(g, registry)
+    oversized = replace(spec.outputs["last"], shape=(4,))
+    with pytest.raises(ValueError, match="slice out of bounds"):
+        emit_board(registry, replace(spec, outputs={"last": oversized}))
+
+
+def test_init_rejects_late_tensor_slice(registry: RegistrySpec, m: Any) -> None:
+    with Graph() as g:
+        y = m.Snapshot(m.F64.external_tensor("x", (4,)))
+        g.add_output("copy", m.Snapshot(y[:]))
+    spec = lower_board(g, registry)
+    with pytest.raises(ValueError, match="init of instance .*before construction"):
+        emit_board(registry, replace(spec, instances=dict(reversed(list(spec.instances.items())))))
+
+
+def test_init_rejects_uninitialized_slot_in_slice(registry: RegistrySpec, m: Any) -> None:
+    with Graph() as g:
+        values = [m.RuntimeConstantF64(value=float(i)) for i in range(4)]
+        late = m.Add(a=values[0], b=values[1])
+        gathered = Tensor.from_1d([*values, late])
+        dense = Tensor(m.F64, g, spec=gathered.materialize())
+        g.add_output("copy", m.Snapshot(dense[1:5]))
+    with pytest.raises(ValueError, match="without an initializing writer"):
+        compile_board(g, registry)
 
 
 def test_init_reads_gather_and_node_output(tmp_path: Path, registry: RegistrySpec, m: Any) -> None:

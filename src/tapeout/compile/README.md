@@ -39,8 +39,13 @@ Registered `ConstOut` nodes (such as `tapeout::ConstantF64` and `tapeout::Consta
 Native nodes can read a whole external tensor, gather or node output without a copy.
 For example, `DotTensor(a=x, b=RollingTensor(x=x, window=100))` reads the current
 vector and its rolling sum. The [tensor board tests](../../../tests/emit/test_tensor_board.py)
-cover fixed and dynamic input dimensions. Output shapes must be fixed. Tensor ports
-and whole exports don't accept slices, reshapes or transposes.
+cover fixed and dynamic input dimensions. Output shapes must be fixed.
+
+Tensor inputs and exports can also use views that occupy consecutive elements in
+column-major order. For a 3-by-4 matrix `c`, `Sum(x=c[:, 1])` reads the second
+column in place and `c.reshape(12)` exposes the same storage as a vector.
+`c[1, :]` and `c.T` don't have that order. Index them one element at a time,
+gather the elements, or use a node to reorder the data.
 
 A method reading `gather([x, y])[0]` waits for the copy of `x`, not `y`. A whole-tensor
 reader waits for every copy, including tensors in aggregate inputs and event payloads.
