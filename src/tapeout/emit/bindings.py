@@ -7,7 +7,8 @@ from dataclasses import KW_ONLY, dataclass, field
 from itertools import chain
 from types import MappingProxyType
 
-from tapeout.emit.storage import Access
+from tapeout.emit._cpp import is_arithmetic_cpp_type
+from tapeout.emit.storage import Access, TensorSlot
 from tapeout.ir.nodes import _canonical_output_shapes
 from tapeout.ir.refs import Endpoint, ExternalRef, OutputRef, invalid_node_id_message
 from tapeout.registry import (
@@ -170,7 +171,7 @@ class BoundBoard:
     nodes: Mapping[int, NodeSpec]
     methods: Mapping[NodeId, MethodSpec]
     access: Mapping[NodeId, Access | None]
-    candidates: Mapping[OutputRef, ValueType]
+    candidates: Mapping[OutputRef, ValueType | TensorSlot]
     types: Mapping[_Root, ValueType]
     _in_place: Mapping[OutputRef, Ref]
     buffers: Mapping[_Root, Buffer]
@@ -497,7 +498,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
     nodes: dict[int, NodeSpec] = {}
     methods: dict[NodeId, MethodSpec] = {}
     access: dict[NodeId, Access | None] = {}
-    candidates: dict[OutputRef, ValueType] = {}
+    candidates: dict[OutputRef, ValueType | TensorSlot] = {}
     port_types: dict[tuple[int, str], ValueType] = {}
     resolved_nttp_by_inst: dict[int, Mapping[str, StructuralValue]] = {}
     events = {trigger: event for event, trigger in spec.events.items()}
@@ -514,7 +515,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
             if method.kind == "cleanup":
                 raise ValueError(f"native boards do not support cleanup methods on {nodes[i].name}")
             for port in method.ports:
-                if port.is_aggregate or (port.is_tensor and (port.ephemeral or port.dims is None)):
+                if port.is_aggregate or (port.is_tensor and port.dims is None):
                     raise ValueError(f"unsupported native port {port.name!r}: {port.kind}")
                 if port.is_param:
                     continue
@@ -538,6 +539,11 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
                     if shape is None:
                         raise ValueError(f"tensor output {output} needs a fixed shape")
                     buffers[output] = Buffer(concrete, shape)
+                    if port.ephemeral:
+                        candidates[output] = TensorSlot(
+                            concrete, buffers[output].size,
+                            arithmetic=is_arithmetic_cpp_type(types[concrete.family].cpp_type),
+                        )
                     continue
                 if port.immutable:
                     if output in spec.in_place:

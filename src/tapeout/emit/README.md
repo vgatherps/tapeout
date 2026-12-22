@@ -70,8 +70,10 @@ Supply an `ExecutionPlan` with `CutContinuation` markers where the sorter wants 
 
 [`plan_storage`](storage.py) lowers validated runtime plans to forward continuations. Each nonempty entry starts at chunk 0. After its calls, follow `next` unless `event` is present and false, in which case follow `skip`. A missing target returns. Every writer of a flag must precede its first test.
 
-One method owns each `EphemeralOut`. It must call `set`, `emplace` or `invalidate` exactly once on normal return. Never retain a reference after the call. `Out` and conditional `EventOut` payloads stay on the board. A trigger can have several writers; firing proves only the conditions common to all of them.
+One method owns each `EphemeralOut`. For a scalar, call `set`, `emplace` or `invalidate` exactly once on normal return. For a tensor, write every element or call `invalidate()`. Never read unwritten elements or retain a reference after the call. `Out` and conditional `EventOut` payloads stay on the board. A trigger can have several writers; firing proves only the conditions common to all of them.
 
-[Rendering](render.py) also keeps exposed values and any output that can be read before its writer on the board. For other outputs, the entry's slots map each `OutputRef` that crosses a chunk boundary to scratch. The rest stay local. The compiler chooses the smaller of mixed and type-grouped layouts. Construction uses separate temporaries. Use `reuse=False` for comparison.
+[Rendering](render.py) also keeps exposed values and any output that can be read before its writer on the board. Other outputs use scratch if they cross a chunk boundary. Within one chunk, scalars stay local. A tensor stays local only if it has at most 64 elements of a built-in arithmetic type or a standard integer alias such as `std::int64_t`. Larger tensors and tensors of structs use scratch.
+
+The compiler chooses the smaller of mixed and type-grouped layouts. Construction uses separate heap storage. Use `reuse=False` for comparison.
 
 See [construction](../../../tests/emit/test_construction.py), [group execution](../../../tests/emit/test_execution.py), [storage planning](../../../tests/emit/test_storage.py), [scratch reuse](../../../tests/emit/test_scratch.py), [native lifetimes](../../../tests/emit/test_native.py) and [loading](../../../tests/emit/test_loader.py).

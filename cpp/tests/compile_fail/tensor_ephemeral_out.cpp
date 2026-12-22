@@ -1,9 +1,9 @@
-#include <tapeout/port.hpp>
+#include "nodes/tensors.hpp"
 
 #ifdef TAPEOUT_CF_CONTROL
-using Value = double;
+using Element = double;
 #else
-using Value = tapeout::Vector<double, 2>;
+using Element = tapeout_test::Vec<2>;
 #endif
 
-void compute(tapeout::EphemeralOut<Value, "y">) {}
+void compute(tapeout::EphemeralOut<tapeout::Vector<Element, 2>, "y">) {}

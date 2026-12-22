@@ -17,6 +17,15 @@ from tapeout.sort.types import (
     NodeItem,
 )
 
+_MAX_LOCAL_TENSOR_ELEMENTS = 64
+
+
+@dataclass(frozen=True)
+class TensorSlot:
+    element: Hashable
+    size: int
+    arithmetic: bool
+
 
 @dataclass(frozen=True)
 class Access:
@@ -37,7 +46,7 @@ class Chunk:
 
 @dataclass(frozen=True)
 class Routes:
-    """Two colorings of the same cross-chunk lifetimes, keyed by output root."""
+    """Two colorings of the same scratch lifetimes, keyed by output root."""
 
     chunks: tuple[Chunk, ...]
     slots: Mapping[OutputRef, int]
@@ -219,17 +228,21 @@ def _route(
     runs: tuple[Chunk, ...], lives: dict[OutputRef, _Lifetime],
     off_board: frozenset[OutputRef], candidates: Mapping[OutputRef, Hashable],
 ) -> Routes:
+    def needs_slot(life: _Lifetime) -> bool:
+        kind = candidates[life.value]
+        return life.first[0] != life.last[0] or (
+            isinstance(kind, TensorSlot)
+            and (not kind.arithmetic or kind.size > _MAX_LOCAL_TENSOR_ELEMENTS)
+        )
+
     # Insertion order is writer order, so the coloring sweep needs no sort.
-    crossing = [
-        life for life in lives.values()
-        if life.first[0] != life.last[0] and life.value in off_board
-    ]
-    slots = _color(crossing, None)
+    scratch = [life for life in lives.values() if life.value in off_board and needs_slot(life)]
+    slots = _color(scratch, None)
     kinds: dict[int, Hashable] = {}
     for value, slot in slots.items():
         kind = candidates[value]
         if kinds.setdefault(slot, kind) != kind:
-            return Routes(runs, slots, _color(crossing, candidates))
+            return Routes(runs, slots, _color(scratch, candidates))
     return Routes(runs, slots, slots)
 
 

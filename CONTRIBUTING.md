@@ -85,6 +85,11 @@ Use `Vector<T, N>` or `Matrix<T, Rows, Cols>` inside `In`, `Out`, `EventIn` or `
 The port borrows the board's storage for the duration of the call. Write `double`, not
 `const double`, even on an input. Tapeout makes inputs read-only.
 
+Use `EphemeralOut` instead of `Out` when one method writes the whole tensor on every call.
+The same members are available, but storage may be uninitialized. Write each element
+before reading it and fill the entire tensor or call `invalidate()` before returning.
+Tapeout can reuse the storage after the last reader in the update.
+
 Here are two nodes for `nodes/tensors.hpp`. `RollingTensor` keeps a running sum of the last
 `window` vectors. Each event subtracts the oldest sample and adds the new one. It expects
 finite samples. Update history in an event handler: `compute` can run any number of times,
@@ -226,7 +231,7 @@ node (or bind operator literals via `ConstantF64` in your magic-method module).
 
 Node and value destructors must not throw, including when a later initializer fails.
 
-Use `EphemeralOut` only when one method owns the output and writes it exactly once on every normal
+Use scalar `EphemeralOut` only when one method owns the output and writes it exactly once on every normal
 return. Call `set`, `invalidate` or `emplace`. Only `emplace` returns a reference to the initialized
 value. Never retain it after the call. Use `Out` if several methods write the same port.
 

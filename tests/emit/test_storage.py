@@ -6,7 +6,7 @@ from typing import cast
 
 import pytest
 
-from tapeout.emit.storage import Access, Chunk, chunks, plan_storage
+from tapeout.emit.storage import Access, Chunk, TensorSlot, chunks, plan_storage
 from tapeout.ir.refs import OutputRef
 from tapeout.sort.types import (
     CutContinuation,
@@ -266,6 +266,25 @@ def test_write_only_and_construction_only_values_need_no_board_or_scratch() -> N
     assert not local.slots and not writer.slots and not absent.slots
     assert split.slots.keys() == {a}
     assert split.slots is split.typed_slots
+
+
+def test_scratch_groups_tensors_by_element_and_length() -> None:
+    d = OutputRef(2, "out")
+    access = {
+        NodeId(0): Access(writes=(a,)),
+        NodeId(1): Access(writes=(b,)),
+        NodeId(2): Access(writes=(c,)),
+        NodeId(3): Access(writes=(d,)),
+    }
+    kinds = {
+        a: TensorSlot("f64", 65, arithmetic=True), b: TensorSlot("f64", 66, arithmetic=True),
+        c: TensorSlot("f32", 65, arithmetic=True), d: TensorSlot("f64", 65, arithmetic=True),
+    }
+    schedule = plan(call(0), call(1), call(2), call(3))
+    (route,) = plan_storage([schedule], access, kinds).entries
+    assert len(set(route.slots.values())) == 1
+    assert len(set(route.typed_slots.values())) == 3
+    assert route.typed_slots[a] == route.typed_slots[d]
 
 
 def test_distinct_writers_across_entries_pin_even_dead_results() -> None:

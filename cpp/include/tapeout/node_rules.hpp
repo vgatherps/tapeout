@@ -93,7 +93,8 @@ struct port_traits<In<T, Name>> : PortInfo<T, PortAccess::read, Tensor<T> ? Port
 template <class T, FixedString Name>
 struct port_traits<Out<T, Name>> : PortInfo<T, PortAccess::write, Tensor<T> ? PortKind::tensor : PortKind::scalar> {};
 template <class T, FixedString Name>
-struct port_traits<EphemeralOut<T, Name>> : PortInfo<T, PortAccess::write, PortKind::scalar, true> {};
+struct port_traits<EphemeralOut<T, Name>>
+    : PortInfo<T, PortAccess::write, Tensor<T> ? PortKind::tensor : PortKind::scalar, true> {};
 template <class T, FixedString Name>
 struct port_traits<ConstOut<T, Name>> : PortInfo<T, PortAccess::write, PortKind::scalar, false, true> {};
 template <class T, FixedString Name>

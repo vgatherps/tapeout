@@ -287,6 +287,15 @@ TEST_CASE("EphemeralOut replaces every field even when in-place invalidation wou
     CHECK(storage.y == -1.0);
 }
 
+TEST_CASE("EphemeralOut invalidation replaces every field of every tensor element") {
+    SmallPoint points[]{{3.0, 4.0}, {5.0, 6.0}};
+    tapeout::EphemeralOut<tapeout::Vector<SmallPoint, 2>, "points">{points}.invalidate();
+    for (const auto& point : points) {
+        CHECK(point.x == -1.0);
+        CHECK(point.y == -1.0);
+    }
+}
+
 TEST_CASE("EphemeralOut emplace constructs the value and returns it for further writes") {
     using Output = tapeout::EphemeralOut<SmallPoint, "point">;
     SmallPoint storage{5.0, 6.0};

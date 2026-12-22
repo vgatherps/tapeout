@@ -1,6 +1,6 @@
 """Lower resolved calls and storage routes to addressable C++ expressions."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from itertools import chain
 
 from tapeout.emit._cpp import (
@@ -136,10 +136,12 @@ def _maximum(op: str, types: list[str]) -> str:
     return "std::max({" + ", ".join(f"{op}({t})" for t in types) + "})"
 
 
-def _cells(slots: Mapping[OutputRef, int], cpp: Mapping[Root, str]) -> list[list[str]]:
+def _cells(
+    slots: Mapping[OutputRef, int], slot_type: Callable[[OutputRef], str],
+) -> list[list[str]]:
     cells: list[set[str]] = [set() for _ in range(max(slots.values()) + 1)]
     for root, index in slots.items():
-        cells[index].add(cpp[root])
+        cells[index].add(slot_type(root))
     return [sorted(cell) for cell in cells]
 
 
@@ -437,19 +439,27 @@ class Render:
             if root in spec.in_place or root in self._values:
                 continue
             name = f"v{index}"
-            if isinstance(root, OutputRef) and root in self.layout.off_board:
-                self._temps[root] = name
-                self.init_members.append(f"{t} {name} = (tapeout::Value<{t}>::invalid());")
-                continue
-            self._values[root] = f"b->{name}"
             buffer = self.bound.buffers.get(root)
             if buffer is None:
-                scalars.append(f"{t} {name} = (tapeout::Value<{t}>::invalid());")
-                continue
-            buffers.append(f"tapeout::detail::FixedBuffer<{t}, {buffer.size}> {name};")
-            self._values[root] += ".values()"
+                member = f"{t} {name} = (tapeout::Value<{t}>::invalid());"
+            else:
+                member = f"tapeout::detail::FixedBuffer<{t}, {buffer.size}> {name};"
+            if isinstance(root, OutputRef) and root in self.layout.off_board:
+                self._temps[root] = name
+                # Construction skips event writers, but propagation can still read their outputs.
+                self.init_members.append(member)
+            else:
+                self._values[root] = f"b->{name}" + (".values()" if buffer else "")
+                (buffers if buffer else scalars).append(member)
         self.members.extend(sorted(scalars))
         self.members.extend(buffers)
+
+    def _extent(self, root: OutputRef) -> str:
+        buffer = self.bound.buffers.get(root)
+        return f"[{buffer.size}]" if buffer else ""
+
+    def _slot_type(self, root: OutputRef) -> str:
+        return self.cpp[root] + self._extent(root)
 
     def _scratch(self) -> None:
         """Select the smaller packing per entry using the target's size and alignment."""
@@ -458,11 +468,12 @@ class Render:
         for i, routes in enumerate(self.layout.entries):
             if not routes.slots:
                 continue
-            mixed = _cells(routes.slots, self.cpp)
+            mixed = _cells(routes.slots, self._slot_type)
             self.packings.extend(_packing(f"Mixed{i}", mixed))
             if routes.typed_slots is not routes.slots:
                 self._typed.add(i)
-                self.packings.extend(_packing(f"Typed{i}", _cells(routes.typed_slots, self.cpp)))
+                typed = _cells(routes.typed_slots, self._slot_type)
+                self.packings.extend(_packing(f"Typed{i}", typed))
                 self.packings.extend([
                     f"inline constexpr bool typed{i} = sizeof(Typed{i}) < sizeof(Mixed{i});",
                     f"using Scratch{i} = std::conditional_t<typed{i}, Typed{i}, Mixed{i}>;",
@@ -497,7 +508,7 @@ class Render:
             assert access is not None
             for root in access.writes:
                 if root in self._temps and root not in slots:
-                    locals_.append(f"{self.cpp[root]} {self._temps[root]};")
+                    locals_.append(f"{self.cpp[root]} {self._temps[root]}{self._extent(root)};")
         return locals_
 
     def _root(self, root: Root, entry: int | None, write: bool) -> str:
@@ -505,7 +516,7 @@ class Render:
             return self._values[root]
         name = self._temps[root]
         if entry is None:
-            return f"init.{name}"
+            return f"init.{name}" + (".values()" if root in self.bound.buffers else "")
         route = self.layout.entries[entry]
         if root not in route.slots:
             return name
@@ -514,11 +525,12 @@ class Render:
             typed = f"offsetof(Typed{entry}, s{route.typed_slots[root]})"
             offset = f"(typed{entry} ? {typed} : {offset})"
         address = f"b->scratch + {offset}"
-        t = self.cpp[root]
-        # Start the trivial object's lifetime at the executed writer, never before a guard.
+        # Start the lifetime at the executed writer. Array new returns the first element.
         if write:
-            return f"(*::new ({address}) {t})"
-        return f"(*std::launder(reinterpret_cast<{t}*>({address})))"
+            ptr = f"::new ({address}) {self._slot_type(root)}"
+        else:
+            ptr = f"std::launder(reinterpret_cast<{self.cpp[root]}*>({address}))"
+        return f"({ptr})" if root in self.bound.buffers else f"(*{ptr})"
 
     def value(
         self,
