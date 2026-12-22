@@ -71,6 +71,10 @@ Tensor dimensions, indices, slice coordinates and transpose axes must be integer
 in both [raw IR](../ir/nodes.py) and JSON. Neither accepts `True` or `1.5` as `1`.
 Typed indexing (`x[i]`) also accepts NumPy integers.
 
+`NodeCall.output_shapes` records the result for every output with a
+[shape function](../codegen/README.md#tensor-output-shapes). Prep checks those shapes
+without importing the functions. It rejects missing entries and entries for other ports.
+
 `EventLogger(x.trigger_like(tick))` samples `x` when `tick` fires. An ordinary reader
 of `x` waits for `x`, not `tick`. A reader of the logger's `last` waits for the handler
 that writes it. See the [call graph tests](../../../tests/prep/test_access_table_and_call_graph.py).

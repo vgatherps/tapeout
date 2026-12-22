@@ -39,7 +39,8 @@ Registered `ConstOut` nodes (such as `tapeout::ConstantF64` and `tapeout::Consta
 Native nodes can read a whole external tensor, gather or node output without a copy.
 For example, `DotTensor(a=x, b=RollingTensor(x=x, window=100))` reads the current
 vector and its rolling sum. The [tensor board tests](../../../tests/emit/test_tensor_board.py)
-cover fixed and dynamic input dimensions. Output shapes must be fixed.
+cover fixed and dynamic input dimensions. Output sizes come from the C++ declarations
+or a [Python shape function](../codegen/README.md#tensor-output-shapes) at graph construction.
 
 Tensor inputs and exports can also use views that occupy consecutive elements in
 column-major order. For a 3-by-4 matrix `c`, `Sum(x=c[:, 1])` reads the second

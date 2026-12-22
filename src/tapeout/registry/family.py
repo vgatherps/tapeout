@@ -195,7 +195,7 @@ def resolve_port_shape(
     resolved_nttp: Mapping[str, StructuralValue],
 ) -> tuple[int, ...] | None:
     """Substitute ``resolved_nttp`` into a tensor port's ``dims``, returning concrete shape."""
-    if not port.is_tensor or port.dims is None:
+    if not port.is_tensor or port.dims is None or port.shape_fn is not None:
         return None
     out: list[int] = []
     for d in port.dims:
@@ -216,6 +216,38 @@ def resolve_port_shape(
         else:
             out.append(d)
     return tuple(out)
+
+
+def check_output_shape(
+    shape: tuple[int, ...], dims: tuple[int | str | None, ...], context: str
+) -> None:
+    if len(shape) != len(dims):
+        raise ValueError(f"{context} must have rank {len(dims)}, got {shape!r}")
+    for axis, dim in enumerate(dims):
+        if isinstance(dim, int) and shape[axis] != dim:
+            raise ValueError(f"{context} requires size {dim} on axis {axis}, got {shape!r}")
+
+
+def recorded_output_shapes(
+    node: NodeSpec, shapes: tuple[tuple[str, tuple[int, ...]], ...]
+) -> dict[str, tuple[int, ...]]:
+    """Match saved dimensions to the outputs that need a Python shape function."""
+    recorded = dict(shapes)
+    if len(recorded) != len(shapes):
+        raise ValueError(f"duplicate output shape on {node.name!r}")
+    required = {
+        p.name: p for m in node.methods for p in m.ports if p.shape_fn is not None
+    }
+    for name in recorded.keys() - required.keys():
+        raise ValueError(f"node {node.name!r}: unexpected recorded shape for port {name!r}")
+    for name, port in required.items():
+        if name not in recorded:
+            raise ValueError(f"node {node.name!r}: missing recorded shape for output {name!r}")
+        assert port.dims is not None
+        check_output_shape(
+            recorded[name], port.dims, f"node {node.name!r}: recorded shape for output {name!r}"
+        )
+    return recorded
 
 
 @dataclass(frozen=True, slots=True)

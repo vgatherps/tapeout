@@ -86,10 +86,22 @@ def _node_docstring_block(node: NodeSpec, ports: ResolvedNodePorts) -> str:
     return "\n".join(lines)
 
 
+def add_shape_imports(
+    header: list[str], resolved: list[tuple[NodeSpec, ResolvedNodePorts]]
+) -> dict[str, str]:
+    paths = {p.shape_fn for _, ports in resolved for p in ports.outputs if p.shape_fn}
+    aliases = {path: f"_to_shape_fn_{i}" for i, path in enumerate(sorted(paths))}
+    for path, alias in aliases.items():
+        module, function = path.rsplit(".", 1)
+        header.append(f"from {module} import {function} as {alias}")
+    return aliases
+
+
 def render_node_block(
     node: NodeSpec,
     ports: ResolvedNodePorts,
     type_py_names: dict[str, str],
+    shape_aliases: dict[str, str],
 ) -> tuple[str, list[str]]:
     """Render a node's factory function (and ``Outputs`` class if multi-output).
 
@@ -274,6 +286,27 @@ def render_node_block(
             ]
         )
 
+    tensor_outputs = [p for p in ports.outputs if p.is_tensor]
+    computed: list[str] = []
+    for i, out in enumerate(tensor_outputs):
+        if out.shape_fn is None:
+            fn_lines.append(f"    _to_shape_{i} = _to_fam.port_shapes[{out.name!r}]")
+            fn_lines.append(f"    assert _to_shape_{i} is not None")
+            continue
+        assert out.dims is not None
+        alias = shape_aliases[out.shape_fn]
+        context = f"node {node.name!r} output {out.name!r}: {out.shape_fn}"
+        fn_lines.extend([
+            f"    _to_shape_{i} = _to_rt.checked_shape(",
+            f"        {alias}(",
+            *(f"    {line}" for line in _fmt_dict(in_shape_entries)),
+            "            _to_rt.shape_params(_to_fam),",
+            "        ),",
+            f"        {out.dims!r}, {context!r},",
+            "    )",
+        ])
+        computed.append(f"({out.name!r}, _to_shape_{i})")
+
     if node.params is not None:
         assert ports.param_port_name is not None
         pname = ports.param_port_name
@@ -296,6 +329,8 @@ def render_node_block(
     fn_lines.append("    _to_nid = _to_g._add_generated_call(")
     fn_lines.append("        _to.NodeCall(")
     fn_lines.append(f"            definition={node.name!r},")
+    if computed:
+        fn_lines.append(f"            output_shapes=({', '.join(computed)},),")
     if ports.scalar_inputs:
         fn_lines.append("            inputs=(")
         for p in ports.scalar_inputs:
@@ -343,11 +378,6 @@ def render_node_block(
         fn_lines.append(f"        _to_OUTPUT_TYPES_{node.name},")
     fn_lines.append("    )")
 
-    tensor_outputs = [p.name for p in ports.outputs if p.is_tensor]
-    for i, name in enumerate(tensor_outputs):
-        fn_lines.append(f"    _to_shape_{i} = _to_fam.port_shapes[{name!r}]")
-        fn_lines.append(f"    assert _to_shape_{i} is not None")
-
     if len(ports.outputs) == 0:
         fn_lines.append("    return _to.NodeOutputs(_to_g, _to_nid)")
     elif len(ports.outputs) == 1:
@@ -370,7 +400,7 @@ def render_node_block(
                 "        _to_g,",
                 "        _to_nid,",
                 "        port_shapes={",
-                *(f"            {name!r}: _to_shape_{i}," for i, name in enumerate(tensor_outputs)),
+                *(f"            {p.name!r}: _to_shape_{i}," for i, p in enumerate(tensor_outputs)),
                 "        },",
                 "    )",
             ]
@@ -447,6 +477,7 @@ def generate_nodes_code(
             else:
                 header.extend([f"from {mod} import (", *(f"    {s}," for s in syms), ")"])
 
+    shape_aliases = add_shape_imports(header, resolved)
     if rel_from:
         header.append("")
         for mod, syms in sorted(rel_from, key=lambda kv: kv[0]):
@@ -477,7 +508,7 @@ def generate_nodes_code(
         )
     all_exports = ["REGISTRY_HASH"]
     for node, ports in resolved:
-        code, exports = render_node_block(node, ports, type_py_names)
+        code, exports = render_node_block(node, ports, type_py_names, shape_aliases)
         body_blocks.append(code)
         all_exports.extend(exports)
 

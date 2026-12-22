@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <string_view>
 #include <tuple>
@@ -538,6 +539,52 @@ consteval bool eval_const_out_init(PortList<Ports...>) {
     return true;
 }
 
+constexpr bool valid_shape_path(std::string_view path) {
+    if (path.find('.') == std::string_view::npos) return false;
+    for (;;) {
+        const auto dot = path.find('.');
+        const auto part = path.substr(0, dot);
+        if (!is_identifier(part) || is_python_keyword(part) || part == "__debug__") return false;
+        if (dot == std::string_view::npos) return true;
+        path.remove_prefix(dot + 1);
+    }
+}
+
+template <class T>
+inline constexpr bool is_shape_list = false;
+template <class... Ss>
+inline constexpr bool is_shape_list<shapes<Ss...>> = true;
+
+template <class T>
+inline constexpr bool is_shape = false;
+template <FixedString Output, FixedString Function>
+inline constexpr bool is_shape<Shape<Output, Function>> = true;
+
+template <class S, class... Ms>
+consteval bool check_shape() {
+    constexpr bool output = std::ranges::any_of(all_port_facts<Ms...>(), [](const PortFact& port) {
+        return port.name == S::name && port.access == PortAccess::write &&
+               (port.kind == PortKind::tensor || port.kind == PortKind::event_tensor);
+    });
+    static_assert(output, "tapeout: Shape must name a tensor output of the node");
+    static_assert(valid_shape_path(S::function), "tapeout: Shape requires a dotted Python function path");
+    return output && valid_shape_path(S::function);
+}
+
+template <class... Ms, class... Ss>
+consteval bool check_shapes(shapes<Ss...>) {
+    constexpr bool valid = (is_shape<Ss> && ...);
+    static_assert(valid, "tapeout: each entry in tapeout_shapes must be a tapeout::Shape");
+    if constexpr (!valid) {
+        return false;
+    } else {
+        constexpr std::array<std::string_view, sizeof...(Ss)> names{Ss::name...};
+        constexpr bool duplicate = any_pair(names, std::equal_to<>{});
+        static_assert(!duplicate, "tapeout: each tensor output has at most one Shape");
+        return !duplicate && all_of(check_shape<Ss, Ms...>()...);
+    }
+}
+
 template <class N, class... Ms>
 consteval bool check_across() {
     constexpr std::array<MethodFact, sizeof...(Ms)> listed{method_fact<Ms>()...};
@@ -562,6 +609,15 @@ consteval bool check_across() {
                 return false;
             } else {
                 constexpr auto ports = all_port_facts<Ms...>();
+                if constexpr (requires { typename N::tapeout_shapes; }) {
+                    using Shapes = typename N::tapeout_shapes;
+                    static_assert(is_shape_list<Shapes>, "tapeout: declare tapeout_shapes as tapeout::shapes<...>");
+                    if constexpr (!is_shape_list<Shapes>) {
+                        return false;
+                    } else if (!check_shapes<Ms...>(Shapes{})) {
+                        return false;
+                    }
+                }
                 constexpr bool nttp_port_collision =
                     nttp_collides_with_ports(static_cast<nttp_params_of<N>*>(nullptr), ports);
                 static_assert(!nttp_port_collision,

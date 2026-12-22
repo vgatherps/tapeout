@@ -41,6 +41,7 @@ from tapeout.registry import (
     validate_value_type,
     verify_family_contracts,
 )
+from tapeout.registry.family import recorded_output_shapes
 
 PTRDIFF_MAX = (1 << 63) - 1
 MAX_TENSOR_ELEMENTS = 1 << 62
@@ -887,6 +888,7 @@ class _GraphValidator:
                 aggregate_input_types=agg_types,
                 aggregate_input_shapes=agg_shapes,
             )
+            resolved.port_shapes.update(recorded_output_shapes(node_def.spec, node.output_shapes))
         except (TypeError, ValueError) as exc:
             raise GraphValidationError(str(exc), node_id=nid) from exc
         if resolved.nttp_args:

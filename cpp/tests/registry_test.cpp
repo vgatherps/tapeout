@@ -77,6 +77,14 @@ struct DynamicEventOutput {
 };
 
 template <std::size_t N>
+struct MissingShapes {
+    static void compute(tapeout::Out<tapeout::Vector<double>, "first">,
+                        tapeout::Out<tapeout::Vector<double>, "second">,
+                        tapeout::Out<tapeout::Vector<double, 2 * N>, "pairs">) {}
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, MissingShapes, compute)>;
+};
+
+template <std::size_t N>
 struct ComputedOutput {
     static void compute(tapeout::Out<tapeout::Vector<double, 2 * N>, "pairs"> pairs) { pairs.invalidate(); }
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ComputedOutput, compute)>;
@@ -127,6 +135,7 @@ TAPEOUT_TEMPLATE(registry_fixture::Echo, "registry_test.cpp",
                  tapeout::Nttp<std::size_t, "cols", 4, std::dynamic_extent>);
 TAPEOUT_TYPE(registry_fixture::DynamicOutput, "registry_test.cpp");
 TAPEOUT_TYPE(registry_fixture::DynamicEventOutput, "registry_test.cpp");
+TAPEOUT_TEMPLATE(registry_fixture::MissingShapes, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(registry_fixture::ComputedOutput, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(registry_fixture::ComputedInput, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(registry_fixture::ChangingRank, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
@@ -180,11 +189,18 @@ TEST_CASE_TEMPLATE("a dynamic output dimension prevents the dump and names the p
     CHECK(result.error.find("dynamic dimension") != std::string::npos);
 }
 
+TEST_CASE("a family reports the first output missing a Shape") {
+    const auto desc = tapeout::describe_family<registry_fixture::MissingShapes>();
+    const auto result = tapeout::registry_json({&desc, 1});
+    CHECK(result.error.find("'first'") != std::string::npos);
+}
+
 TEST_CASE("a computed output dimension prevents the dump and names the port") {
     const auto desc = tapeout::describe_family<registry_fixture::ComputedOutput>();
     const auto result = tapeout::registry_json({&desc, 1});
     CHECK(result.json.empty());
     CHECK(result.error.find("port 'pairs' dimension 0 has an unrepresentable dependency") != std::string::npos);
+    CHECK(result.error.find("Shape") != std::string::npos);
 }
 
 TEST_CASE("an input dimension must not require solving an expression for the parameter") {
@@ -192,6 +208,7 @@ TEST_CASE("an input dimension must not require solving an expression for the par
     const auto result = tapeout::registry_json({&desc, 1});
     CHECK(result.json.empty());
     CHECK(result.error.find("port 'padded' dimension 0 has an unrepresentable dependency") != std::string::npos);
+    CHECK(result.error.find("Shape") == std::string::npos);
 }
 
 TEST_CASE("the first of two dynamic outputs is reported") {

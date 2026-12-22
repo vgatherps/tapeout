@@ -3,6 +3,7 @@
 #include <tapeout/node.hpp>
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -14,6 +15,66 @@ using tapeout::In;
 using tapeout::Matrix;
 using tapeout::Out;
 using tapeout::Vector;
+
+struct Softmax {
+    static void compute(In<Vector<double>, "x"> x, Out<Vector<double>, "y"> y) {
+        double sum = 0;
+        for (std::size_t i = 0; i < x.size(); ++i) sum += std::exp(x[i]);
+        for (std::size_t i = 0; i < y.size(); ++i) y[i] = std::exp(x[i]) / sum;
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Softmax, compute)>;
+    using tapeout_shapes = tapeout::shapes<tapeout::Shape<"y", "tensor_shapes.like_x">>;
+};
+
+template <std::size_t N>
+struct Repeat {
+    static void compute(In<Vector<double, N>, "x"> x, Out<Vector<double, 2 * N>, "y"> y) {
+        for (std::size_t i = 0; i < N; ++i) y[i] = y[i + N] = x[i];
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Repeat, compute)>;
+    using tapeout_shapes = tapeout::shapes<tapeout::Shape<"y", "tensor_shapes.repeated">>;
+};
+
+template <std::size_t N, std::size_t M>
+struct Longer {
+    static void compute(In<Vector<double, N>, "a"> a, In<Vector<double, M>, "b"> b,
+                        Out<Vector<double, (N > M ? N : M)>, "y"> y) {
+        for (std::size_t i = 0; i < y.size(); ++i) y[i] = N > M ? a[i] : b[i];
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Longer, compute)>;
+    using tapeout_shapes = tapeout::shapes<tapeout::Shape<"y", "tensor_shapes.longer">>;
+};
+
+struct ThreeRows {
+    static void compute(In<Matrix<double>, "x"> x, Out<Matrix<double, 3>, "y"> y) {
+        for (std::size_t i = 0; i < y.size(); ++i) y.span()[i] = x.span()[i];
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ThreeRows, compute)>;
+    using tapeout_shapes = tapeout::shapes<tapeout::Shape<"y", "tensor_shapes.like_x">>;
+};
+
+struct TileConfig {
+    std::size_t copies;
+    double scale;
+    bool reverse;
+};
+
+template <std::size_t N, TileConfig Cfg>
+struct TilePrefix {
+    static void on_x(EventIn<Vector<double, N>, "x"> x, Out<Vector<double, N>, "copy"> copy,
+                     EventOut<Matrix<double, N / 2 + 1>, "tiles"> tiles) {
+        for (std::size_t i = 0; i < N; ++i) copy[i] = x[i];
+        for (std::size_t j = 0; j < tiles.cols(); ++j) {
+            for (std::size_t i = 0; i < tiles.rows(); ++i) {
+                tiles(i, j) = Cfg.scale * x[Cfg.reverse ? N - 1 - i : i];
+            }
+        }
+        tiles.trigger();
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, TilePrefix, on_x)>;
+    using tapeout_shapes = tapeout::shapes<tapeout::Shape<"copy", "tensor_shapes.like_x">,
+                                           tapeout::Shape<"tiles", "tensor_shapes.tiles">>;
+};
 
 template <std::size_t N>
 struct DotTensor {
@@ -192,6 +253,14 @@ struct Unpack {
 
 }  // namespace tapeout_test
 
+TAPEOUT_TYPE(tapeout_test::Softmax, "nodes/tensors.hpp");
+TAPEOUT_TYPE(tapeout_test::ThreeRows, "nodes/tensors.hpp");
+TAPEOUT_TEMPLATE(tapeout_test::Repeat, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "N">);
+TAPEOUT_TEMPLATE(tapeout_test::Longer, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "N", 2, 3>,
+                 tapeout::Nttp<std::size_t, "M", 2, 3>);
+TAPEOUT_TYPE(tapeout_test::TileConfig, "nodes/tensors.hpp");
+TAPEOUT_TEMPLATE(tapeout_test::TilePrefix, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "N", 2, 6>,
+                 tapeout::Nttp<tapeout_test::TileConfig, "cfg">);
 TAPEOUT_TEMPLATE(tapeout_test::DotTensor, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(tapeout_test::TensorWindowSum, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">,
                  tapeout::Nttp<std::size_t, "window">);

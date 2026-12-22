@@ -29,3 +29,18 @@ If one row contains only externals and another contains events, mypy can infer `
 For a commutative operator, convert literals first, then call `a, b = tapeout.order(lhs, rhs)` in the handwritten function before `Add(a=a, b=b)`. It compares payloads only, so `a + b` and `b + a` can share a node regardless of triggers. `commutative=True` controls reflected dispatch only.
 
 [Codegen tests](../../../tests/test_codegen.py) cover the [C++ dump](../../../cpp/tests/golden/basic_registry.json), hand-written registries and generated factories. [Magic method tests](../../../tests/test_magic_spec.py) show how to add operators.
+
+## Tensor output shapes
+
+The generated module imports the functions named in [the node's `tapeout_shapes`](../../../cpp/README.md). For `Repeat` with input `x` of length `N`, `my_shapes.py` can define:
+
+```python
+def repeated(inputs: dict[str, tuple[int, ...]], params: dict[str, int]) -> tuple[int]:
+    return (2 * params["N"],)
+```
+
+The factory passes `inputs` with a shape tuple for each tensor input, including events. `params` contains all explicit and inferred template arguments as Python numbers, booleans or dictionaries of fields. Runtime parameters aren't included.
+
+Put `my_shapes.py` on `PYTHONPATH`. Don't name the module after the generated file: `my_nodes.shapes` can't be imported when `my_nodes.py` is a single file.
+
+Return a tuple of positive integers, one per output dimension. For a non-template node, Python checks the result against any fixed sizes in the registry. For a template node, the board won't compile if the result disagrees with a fixed C++ size. Saved graphs include the result, so you can compile them without installing the shape module. See the [output shape tests](../../../tests/emit/test_output_shapes.py).

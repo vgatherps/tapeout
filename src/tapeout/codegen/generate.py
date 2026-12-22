@@ -9,7 +9,7 @@ from typing import Any
 
 from tapeout.codegen.magic_gen import render_type_methods, resolve_magic_spec
 from tapeout.codegen.magic_spec import MagicSpec, load_magic_spec
-from tapeout.codegen.nodes_gen import generate_nodes_code, render_node_block
+from tapeout.codegen.nodes_gen import add_shape_imports, generate_nodes_code, render_node_block
 from tapeout.codegen.params_gen import (
     collect_param_structs,
     generate_params_code,
@@ -84,6 +84,7 @@ def generate_bundle(
         third_party.append("import pydantic as _to_pydantic")
     if has_types:
         third_party.append("from typing_extensions import TypeVar as _to_TypeVar")
+    shape_aliases = add_shape_imports(third_party, resolved)
     if third_party:
         header.append("")
         header.extend(third_party)
@@ -125,7 +126,7 @@ def generate_bundle(
         all_exports.append(pspec.python_struct_name)
 
     for node, ports in resolved:
-        code, exports = render_node_block(node, ports, type_py_names)
+        code, exports = render_node_block(node, ports, type_py_names, shape_aliases)
         body_blocks.append(code)
         all_exports.extend(exports)
 

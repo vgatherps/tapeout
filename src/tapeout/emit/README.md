@@ -62,6 +62,8 @@ Use `board.output_buffer<double>("square").values()` to read an `F64` tensor or 
 
 Generated calls include the graph's exact dimensions, for example `tapeout::In<tapeout::Vector<double, 5>, "x">{ptr}`. A node that declares `Vector<double>` reads `5` from `size()`. A node that declares `Vector<double, 4>` fails to compile.
 
+For outputs with a [shape function](../codegen/README.md#tensor-output-shapes), the board allocates the number of elements recorded in the graph.
+
 ## Execution and storage
 
 Supply an `ExecutionPlan` with `CutContinuation` markers where the sorter wants to split straight-line work. Only the sorter owns that decision. Tail calls bound the number of active frames, not the stack space needed by one chunk. `chunks_per_tu` changes file grouping only.
