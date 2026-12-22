@@ -21,6 +21,65 @@ from tests.emit import compile_cpp, dump_registry
 _EMPTY = ExecutionPlan((), {}, {}, frozenset())
 
 
+def test_state_and_output_can_point_into_themselves(tmp_path: Path) -> None:
+    (tmp_path / "self.hpp").write_text("""\
+#pragma once
+#include <tapeout/node.hpp>
+
+struct Cell {
+    double value = 1;
+    double* current = &value;
+    Cell() = default;
+    Cell(const Cell& other) : value(other.value) {}
+    Cell& operator=(const Cell&) = delete;
+};
+template<> struct tapeout::ValueSpec<Cell> {
+    static Cell invalid() noexcept { return {}; }
+    static void invalidate(Cell& c) noexcept { c.value = 0; }
+    static bool is_valid(const Cell& c) noexcept { return c.value != 0; }
+};
+struct Update {
+    double value = 1;
+    double* current = &value;
+    void compute(tapeout::Out<Cell, "cell"> cell, tapeout::Out<double, "state"> state,
+                 tapeout::Out<double, "observed"> observed) {
+        value = 2;
+        *current = 5;
+        state.set(value);
+        (*cell).value = 3;
+        *(*cell).current = 7;
+        observed.set((*cell).value);
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Update, compute)>;
+};
+TAPEOUT_TYPE(Cell, "self.hpp");
+TAPEOUT_TYPE(Update, "self.hpp");
+""")
+    registry = load_registry_schema(dump_registry(tmp_path, """\
+#include "self.hpp"
+#include <tapeout/registry.hpp>
+#include <iostream>
+tapeout::Register<Update> update{};
+int main() { return tapeout::dump_registry(std::cout, std::cerr); }
+"""))
+    key = NodeId(0)
+    plan = ExecutionPlan((NodeItem(key),), {key: PlainNode()}, {}, frozenset())
+    spec = BoardSpec(
+        instances={0: Instance("Update", {})}, externals={}, buffers={}, events={},
+        calls={key: Method(0, "compute")}, propagation=plan, entries={"all": Entry(plan, ())},
+        outputs={name: Ref(OutputRef(0, name)) for name in ("state", "observed")},
+    )
+    compile_cpp(tmp_path, """\
+#include <host.hpp>
+int main() {
+    Host h(lookup("board"));
+    h.run();
+    assert(value(h.output("state")) == 5);
+    assert(value(h.output("observed")) == 7);
+}
+""", optimization="-O3", board=emit_board(registry, spec, shared=False))
+
+
 def test_out_of_line_ephemeral_chain_on_small_stack(tmp_path: Path) -> None:
     # The initialization outputs alone need 640 KB. Runtime stack use depends
     # on the largest scheduled chunk, not the number of continuations.

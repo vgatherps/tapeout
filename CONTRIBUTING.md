@@ -222,6 +222,9 @@ The compiler rejects non-finite scalar examples. The registry dumper checks stru
 Registration uses the examples to infer port types. They don't restrict graph arguments:
 `FFT<32>` still works.
 
+Generated calls use `__restrict__` only for trivially copyable scalars and tensor elements,
+since other types can hold pointers into their own storage.
+
 For compile-time constants that should live in shared `inline constexpr` storage rather than
 per-board memory, use a stateless `init`-only node with `tapeout::ConstOut<T, Name>` (such as
 `tapeout::ConstantF32` / `tapeout::ConstantF64` in `<tapeout/constant.hpp>`). Migrating from the

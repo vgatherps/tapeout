@@ -302,6 +302,12 @@ def _claim_storage(
     for output, dest in spec.in_place.items():
         if output not in board.types or output.node_id not in board.nodes:
             raise ValueError(f"expected registered method output for {output}")
+        if isinstance(dest.base, BufferRef) and dest in ready:
+            other = next(key for key, target in spec.in_place.items() if target == dest)
+            raise ValueError(
+                f"overlapping writes to {dest} by {board.nodes[other.node_id].name}.{other.port} "
+                f"and {board.nodes[output.node_id].name}.{output.port}"
+            )
         claim(dest, board.types[output])
     for call in spec.calls.values():
         if not isinstance(call, Copy):
@@ -327,6 +333,15 @@ def _claim_storage(
                 raise ValueError(f"copy out of bounds at {src}")
         claim(dst, vt, call.count, call.target_stride)
     return ready
+
+
+def _overlaps_output(source: Ref, dest: Ref) -> bool:
+    if source.base != dest.base:
+        return False
+    # A write covers the whole root or one gather element, including all its fields.
+    if source.index is None or dest.index is None:
+        return True
+    return source.index <= dest.index < source.index + math.prod(source.shape or ())
 
 
 def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, TypeSpec]) -> None:
@@ -369,27 +384,37 @@ def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, 
         inputs: set[str] = set()
         writes: dict[Ref, bool] = {}
         for method in board.nodes[i].methods:
+            outputs = {
+                board.resolve(Ref(OutputRef(i, port.name))): port.name
+                for port in method.ports if port.access == "write"
+            }
+            for dest in outputs:
+                writes[dest] = method.kind == "init" or writes.get(dest, False)
             for port in method.ports:
-                if port.access == "write":
-                    dest = board.resolve(Ref(OutputRef(i, port.name)))
-                    writes[dest] = method.kind == "init" or writes.get(dest, False)
-                elif port.kind != "param":
-                    inputs.add(port.name)
-                    if port.name not in instance.reads:
-                        raise ValueError(f"missing input {i}:{port.name}")
-                    ref = instance.reads[port.name]
-                    expected_type = board.port_types[(i, port.name)]
-                    if port.is_tensor and board.shape_of(ref) is None:
-                        raise ValueError(f"input {i}:{port.name} expects a tensor, got {ref}")
-                    if board.type_of(ref, scalar=not port.is_tensor) != expected_type:
+                if port.access == "write" or port.is_param:
+                    continue
+                inputs.add(port.name)
+                if port.name not in instance.reads:
+                    raise ValueError(f"missing input {i}:{port.name}")
+                ref = instance.reads[port.name]
+                expected_type = board.port_types[(i, port.name)]
+                if port.is_tensor and board.shape_of(ref) is None:
+                    raise ValueError(f"input {i}:{port.name} expects a tensor, got {ref}")
+                if board.type_of(ref, scalar=not port.is_tensor) != expected_type:
+                    raise ValueError(
+                        f"input {i}:{port.name} expects {expected_type.format_display()}, got {ref}"
+                    )
+                source = board.resolve(ref)
+                for dest, name in outputs.items():
+                    if _overlaps_output(source, dest):
                         raise ValueError(
-                            f"input {i}:{port.name} expects {expected_type.format_display()}, "
-                            f"got {ref}"
+                            f"instance {i} ({instance.definition}.{method.name}): "
+                            f"input {port.name!r} overlaps output {name!r}"
                         )
-                    if method.kind == "init":
-                        context = f"init of instance {i}"
-                        if not initialized(_cell(board.resolve(ref)), context):
-                            raise ValueError(f"{context}: {ref} without an initializing writer")
+                if method.kind == "init":
+                    context = f"init of instance {i}"
+                    if not initialized(_cell(source), context):
+                        raise ValueError(f"{context}: {ref} without an initializing writer")
         if extra := instance.reads.keys() - inputs:
             raise ValueError(f"unknown inputs on {i}: {sorted(extra)}")
         ready.update(writes)

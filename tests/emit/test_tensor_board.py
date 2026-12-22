@@ -14,8 +14,9 @@ import pytest
 from tapeout import Graph
 from tapeout.codegen import generate_bundle
 from tapeout.compile import compile_board, export_params_json, lower_board
-from tapeout.emit import Buffer, Ref, emit_board
-from tapeout.ir.refs import ExternalRef
+from tapeout.emit import Buffer, BufferRef, Ref, emit_board
+from tapeout.emit.bindings import check_board
+from tapeout.ir.refs import ExternalRef, OutputRef
 from tapeout.registry import RegistrySpec, StructuralScalar, load_registry_schema
 from tapeout.types import Tensor
 from tests.compile.test_compile_board import check_transcript
@@ -178,6 +179,36 @@ def test_tensor_event_cannot_be_placed_in_a_gather(registry: RegistrySpec, m: An
     (gather,) = spec.buffers
     with pytest.raises(ValueError, match="cannot place (event|tensor) output"):
         emit_board(registry, replace(spec, in_place={bar.ref.data: Ref(gather, 0)}))
+
+
+@pytest.mark.parametrize("method", ["Snapshot.init", "RollingTensor.on_x"])
+def test_tensor_input_cannot_read_its_own_output(
+    registry: RegistrySpec, m: Any, method: str,
+) -> None:
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (4,))
+        y = m.Snapshot(x) if method == "Snapshot.init" else m.RollingTensor(x=x, window=2)
+        g.add_output("y", y)
+    spec = lower_board(g, registry)
+    (i, node), = spec.instances.items()
+    node = replace(node, reads={"x": Ref(OutputRef(i, "out"))})
+    with pytest.raises(ValueError, match=rf"{method}.*input 'x' overlaps output 'out'"):
+        check_board(registry, replace(spec, instances={i: node}))
+
+
+def test_in_place_sum_must_write_outside_its_input_slice(registry: RegistrySpec, m: Any) -> None:
+    with Graph() as g:
+        g.add_output("sum", m.Sum(m.F64.external_tensor("x", (2,))))
+    spec = lower_board(g, registry)
+    (i, node), = spec.instances.items()
+    gather = BufferRef(0)
+    node = replace(node, reads={"x": Ref(gather, 1, shape=(2,))})
+    spec = replace(spec, instances={i: node}, buffers={gather: Buffer("F64", 4)})
+    out = OutputRef(i, "out")
+    with pytest.raises(ValueError, match="Sum.compute.*input 'x' overlaps output 'out'"):
+        check_board(registry, replace(spec, in_place={out: Ref(gather, 2)}))
+    board = replace(spec, in_place={out: Ref(gather, 3)})
+    assert check_board(registry, board).resolve(Ref(out)) == Ref(gather, 3)
 
 
 def test_scalar_and_matrix_event_outputs(tmp_path: Path, registry: RegistrySpec, m: Any) -> None:

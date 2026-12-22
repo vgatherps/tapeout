@@ -394,7 +394,6 @@ class Render:
                 continue
             init_m = node.methods[0]
             outs = [port for port in init_m.ports if port.access == "write"]
-            args: list[str] = []
             inits: list[str] = []
             self.constants.append(f"struct Const{i} {{")
             for idx, port in enumerate(outs):
@@ -402,10 +401,8 @@ class Render:
                 out_t = self.cpp[root]
                 self.constants.append(f"    {out_t} o{idx};")
                 inits.append(f"o{idx}(tapeout::Value<{out_t}>::invalid())")
-                args.append(f'tapeout::ConstOut<{out_t}, "{port.name}">{{o{idx}}}')
                 self._values[root] = f"c{i}.o{idx}"
-            pointer = f"{self.node_cpp_type(i)}::tapeout_methods::pointer<0>"
-            call = f"(void){pointer}({', '.join(args)});"
+            call = f"(void){self._call(i, init_m, None)};"
             out_names = ", ".join(port.name for port in outs)
             self.constants.extend([
                 f"    constexpr Const{i}() : {', '.join(inits)} {{",
@@ -557,26 +554,32 @@ class Render:
     def _call(self, i: int, method: MethodSpec, entry: int | None) -> str:
         instance = self.spec.instances[i]
         assert isinstance(instance, Instance)
-        node = self.bound.nodes[i]
-        args = []
-        for port in method.ports:
+        index = self.bound.nodes[i].methods.index(method)
+        types = [f"{self.node_cpp_type(i)}::tapeout_methods::pointer<{index}>"]
+        state = "nullptr" if method.is_static else f"std::addressof(b->state{i})"
+        flags = "nullptr"
+        data = []
+        for j, port in enumerate(method.ports):
+            flag = ""
             if port.is_param:
                 value = f"params.p{i}"
+            elif port.immutable:
+                value = f"o{j}"
             elif port.access == "write":
                 root = OutputRef(i, port.name)
                 value = self.value(Ref(root), entry, write=True)
                 if port.is_event:
-                    value += f", {self.flag(root)}"
+                    flags = "b->flags"
+                    flag = f", {self.flags[root]}"
             else:
                 ref = instance.reads[port.name]
                 value = self.value(ref, entry)
                 if port.is_tensor and ref.index is not None:
                     value = f"std::addressof({value})"
-            args.append(f"{self._port_wrapper_type(i, port)}{{{value}}}")
-        index = node.methods.index(method)
-        pointer = f"{self.node_cpp_type(i)}::tapeout_methods::pointer<{index}>"
-        target = pointer if method.is_static else f"(b->state{i}.*{pointer})"
-        return f"{target}({', '.join(args)})"
+            types.append(f"tapeout::detail::CallPort<{self._port_wrapper_type(i, port)}{flag}>")
+            data.append(value if port.is_tensor else f"std::addressof({value})")
+        args = ", ".join([state, flags, *data])
+        return f"tapeout::detail::call<{', '.join(types)}>({args})"
 
     def initialize(self, i: int) -> str | None:
         for method in self.bound.nodes[i].methods:

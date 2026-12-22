@@ -106,7 +106,7 @@ def _compile_init_expect_success(tmp_path: Path, bundle: dict[str, str]) -> None
 
 def compile_cpp(
     tmp_path: Path, source: str, *, shared: bool = False, link_host: bool = False,
-    **boards: dict[str, str],
+    optimization: str = "-O2", **boards: dict[str, str],
 ) -> None:
     """Compile the host and named bundles. Pass shared library paths to main in order."""
     compiler = _compiler()
@@ -127,7 +127,7 @@ def compile_cpp(
         subprocess.run([
             *compiler, "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-UNDEBUG",
             "-fPIC", "-fvisibility=hidden", "-fvisibility-inlines-hidden",
-            "-O0" if unit.name == "create.cpp" else "-O2",
+            "-O0" if unit.name == "create.cpp" else optimization,
             "-iquote", str(unit.parent), f"-I{tmp_path}", f"-I{Path(__file__).parent}",
             f"-I{_CPP / 'include'}", f"-I{_CPP / 'tests'}",
             "-c", str(unit), "-o", str(obj),

@@ -335,8 +335,23 @@ def test_in_place_outputs_cannot_share_an_element() -> None:
     distinct = {left: Ref(PRICES, 1), right: Ref(PRICES, 2)}
     board = check_board(REGISTRY, replace(spec, in_place=distinct))
     assert board.resolve(Ref(right)) == Ref(PRICES, 2)
-    with pytest.raises(ValueError, match="overlapping writes"):
+    with pytest.raises(ValueError, match="overlapping writes.*Interleaved.negated.*doubled"):
         check_board(REGISTRY, replace(spec, in_place={**distinct, right: Ref(PRICES, 1)}))
+
+
+def test_in_place_output_cannot_overwrite_an_input_element() -> None:
+    spec = _copy_board()
+    node = Instance("Interleaved", {"input": Ref(PRICES, 1)})
+    dest = {OutputRef(0, "negated"): Ref(PRICES, 1)}
+    with pytest.raises(ValueError, match="Interleaved.*input 'input' overlaps output 'negated'"):
+        check_board(REGISTRY, replace(spec, instances={0: node}, outputs={}, in_place=dest))
+
+
+def test_handler_cannot_sample_its_own_output() -> None:
+    spec = _linked()
+    logger = Instance("EventLogger", {"log": Ref(LAST)})
+    with pytest.raises(ValueError, match="EventLogger.on_log.*input 'log' overlaps output 'last'"):
+        check_board(REGISTRY, replace(spec, instances={**spec.instances, 1: logger}))
 
 
 @pytest.mark.parametrize("initialize", [True, False])

@@ -61,7 +61,23 @@ void write(Host& h, const char* name, int n, double first = 1) {
 }
 
 int main() {
-""" + body + "\n}\n", shared=False, link_host=False, **boards)
+""" + body + "\n}\n", shared=False, link_host=False, optimization="-O2", **boards)
+
+
+def test_dot_reads_identical_and_overlapping_vectors(
+    tmp_path: Path, registry: RegistrySpec, m: Any,
+) -> None:
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (9,))
+        g.add_output("same", m.DotTensor(a=x, b=x))
+        g.add_output("shifted", m.DotTensor(a=x[:8], b=x[1:]))
+    run(tmp_path, """
+        Host h(lookup("board"));
+        write(h, "x", 9);
+        h.run();
+        assert(value(h.output("same")) == 285);
+        assert(value(h.output("shifted")) == 240);
+    """, board=compile_board(g, registry, shared=False))
 
 
 def test_tensor_alignment_during_construction_and_update(

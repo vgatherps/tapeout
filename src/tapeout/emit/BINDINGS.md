@@ -6,6 +6,8 @@ Pass [`check_board`](bindings.py) a registry and a `BoardSpec` with typed IDs an
 
 `in_place={point: Ref(points, 1)}` makes output `point` write element 1 of the owned buffer `points`. Each element has at most one writer, either an output or a `Copy`. Writers must target whole elements. Reads, exports and copy sources can select fields: `Ref(point, fields=("x",))` resolves to `Ref(points, 1, ("x",))`.
 
+Two inputs to one method can share storage, including overlapping slices. An output must not overlap any input or other output of the same call. Different elements of the same gather are fine.
+
 A gather can repeat an output by copying it to another element of the same buffer. For example, `Copy(Ref(point), Ref(points, 0))` copies element 1 to element 0. A copy cannot target its own source element. Multi-element copies require distinct buffers and explicit indices on both operands.
 
 When you export or copy `books[1].bid.price`, the board compiler checks the C++ type of `price` against the registry. It doesn't check unused fields or need a separate header for `bid`. Runtime and template parameter structs must match the registry's field count, even if a new field has a C++ default.
