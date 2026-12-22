@@ -874,14 +874,7 @@ def test_template_family_contract_schema() -> None:
             _minimal_node(
                 "RollingTensor",
                 has_state=True,
-                nttp_params=[
-                    {"name": "n", "cpp_type": "std::size_t", "type": "u64"},
-                    {
-                        "name": "window",
-                        "cpp_type": "std::size_t",
-                        "type": "u64",
-                    },
-                ],
+                nttp_params=[{"name": "n", "cpp_type": "std::size_t", "type": "u64"}],
                 methods=[
                     {
                         "kind": "compute",
@@ -917,9 +910,7 @@ def test_template_family_contract_schema() -> None:
     assert [p.name for p in rv.inferred_nttp_params()] == ["n"]
     assert [p.name for p in rv.explicit_nttp_params()] == ["window"]
     rt = spec.nodes[1]
-    assert [p.source for p in rt.nttp_params] == ["inferred", "explicit"]
     assert [p.name for p in rt.inferred_nttp_params()] == ["n"]
-    assert [p.name for p in rt.explicit_nttp_params()] == ["window"]
 
     # Bare parameterized ValueType without type_args is rejected (fixes bare Vec trap)
     with pytest.raises(RegistryError, match="expecting 1 type_args, got 0"):

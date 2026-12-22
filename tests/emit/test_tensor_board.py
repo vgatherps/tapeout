@@ -41,6 +41,7 @@ def registry_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 tapeout::RegisterFamily<tapeout_test::DotTensor> dot{};
 tapeout::RegisterFamily<tapeout_test::RollingTensor> rolling{};
+tapeout::Register<tapeout_test::SwapPair> swap_pair{};
 tapeout::RegisterFamily<tapeout_test::BarBuilder> bars{};
 tapeout::Register<tapeout_test::OrderBook> order_book{};
 tapeout::Register<tapeout_test::Quote> quote{};
@@ -265,6 +266,25 @@ def test_zero_window_rejected_at_board_creation(rolling_board: tuple[Server, str
         run([], params=json.dumps(params))
     assert failure.value.returncode == 1
     assert "RollingTensor window must be positive" in failure.value.stderr
+
+
+def test_float_vector_samples_on_double_tick(
+    tmp_path: Path, registry: RegistrySpec, m: Any
+) -> None:
+    with Graph() as g:
+        x = m.F32.external_tensor("x", (2,))
+        tick = m.F64.external("tick")
+        g.add_output("swapped", m.SwapPair(x=x.trigger_like(tick)))
+
+    run = build_server(tmp_path, compile_board(g, registry))
+    swapped = {"cmd": "get_output", "name": "swapped"}
+    check_transcript(
+        run,
+        ({"cmd": "set_external", "name": "x", "value": [1.5, -2.25]}, {}),
+        ({"cmd": "call"}, {}), (swapped, {"data": [None, None]}),
+        ({"cmd": "set_external", "name": "tick", "value": 1}, {}),
+        ({"cmd": "call"}, {}), (swapped, {"data": [-2.25, 1.5]}),
+    )
 
 
 def test_window_samples_current_data_once_per_tick(

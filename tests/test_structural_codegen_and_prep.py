@@ -812,13 +812,7 @@ def _family_registry_payload() -> dict[str, Any]:
                         "cpp_type": "std::size_t",
                         "type": "u64",
                         "source": "inferred",
-                    },
-                    {
-                        "name": "window",
-                        "cpp_type": "std::size_t",
-                        "type": "u64",
-                        "source": "explicit",
-                    },
+                    }
                 ],
                 "methods": [
                     {
@@ -978,7 +972,7 @@ def test_family_resolution_inferred_nttps_and_propagation_live_and_wire(tmp_path
 
     # Inferred parameter 'n' is omitted from RollingVector and RollingTensor signatures.
     assert list(inspect.signature(mod.RollingVector).parameters) == ["x", "window", "graph"]
-    assert list(inspect.signature(mod.RollingTensor).parameters) == ["x", "window", "graph"]
+    assert list(inspect.signature(mod.RollingTensor).parameters) == ["x", "graph"]
     assert list(inspect.signature(mod.DotVec).parameters) == ["a", "b", "graph"]
 
     from tapeout.registry import StructuralScalar, ValueType
@@ -1008,7 +1002,7 @@ def test_family_resolution_inferred_nttps_and_propagation_live_and_wire(tmp_path
         # Symbolic tensor dims share the same inference/propagation machinery.
         t32 = g.add_external_tensor("t32", mod.F64, (32,))
         t16 = g.add_external_tensor("t16", mod.F64, (16,))
-        rt32 = mod.RollingTensor(x=t32, window=100)
+        rt32 = mod.RollingTensor(x=t32)
         assert rt32.shape == (32,)
         dt32 = mod.DotTensor(a=t32, b=rt32)
         with pytest.raises(ValueError, match="conflicting bindings"):
@@ -1037,7 +1031,7 @@ def test_family_resolution_inferred_nttps_and_propagation_live_and_wire(tmp_path
     assert ("RollingVector", {"n": u(7), "window": u(4)}) in resolved_by_def
     assert ("DotVec", {"n": u(3)}) in resolved_by_def
     assert ("DotVec", {"n": u(7)}) in resolved_by_def
-    assert ("RollingTensor", {"n": u(32), "window": u(100)}) in resolved_by_def
+    assert ("RollingTensor", {"n": u(32)}) in resolved_by_def
     assert ("DotTensor", {"n": u(32)}) in resolved_by_def
 
     # Conflicting sizes must also fail in prep when bypassing the factories.

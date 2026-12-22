@@ -114,6 +114,14 @@ struct RollingTensor {
                                              TAPEOUT_METHOD(event, RollingTensor, on_x)>;
 };
 
+struct SwapPair {
+    static void on_x(EventIn<Vector<float, 2>, "x"> x, Out<Vector<float, 2>, "out"> out) {
+        out[0] = x[1];
+        out[1] = x[0];
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, SwapPair, on_x)>;
+};
+
 template <std::size_t N>
 struct BarBuilder {
     static void on_trade(EventIn<Vector<double, N>, "trade"> trade, EventOut<Vector<double, N>, "bar"> bar) {
@@ -258,6 +266,7 @@ TAPEOUT_TEMPLATE(tapeout_test::TilePrefix, "nodes/tensors.hpp", tapeout::Nttp<st
                  tapeout::Nttp<tapeout_test::TileConfig, "cfg">);
 TAPEOUT_TEMPLATE(tapeout_test::DotTensor, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(tapeout_test::RollingTensor, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">);
+TAPEOUT_TYPE(tapeout_test::SwapPair, "nodes/tensors.hpp");
 TAPEOUT_TEMPLATE(tapeout_test::BarBuilder, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TYPE(tapeout_test::OrderBook, "nodes/tensors.hpp");
 TAPEOUT_TYPE(tapeout_test::Quote, "nodes/tensors.hpp");
