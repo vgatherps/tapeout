@@ -40,21 +40,49 @@ struct TensorWindowSum {
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, TensorWindowSum, on_x)>;
 };
 
-struct Sum {
-    static void compute(In<Vector<double>, "x"> x, Out<double, "out"> out) {
-        double sum = 0;
-        for (double v : x.span()) sum += v;
-        out.set(sum);
+template <std::size_t N, std::size_t Window>
+struct RollingTensor {
+    std::array<std::array<double, N>, Window> history{};
+    std::array<double, N> total{};
+    std::size_t next = 0;
+
+    void on_x(EventIn<Vector<double, N>, "x"> x, Out<Vector<double, N>, "out"> out) {
+        for (std::size_t i = 0; i < N; ++i) {
+            total[i] += x[i] - history[next][i];
+            history[next][i] = x[i];
+            out[i] = total[i];
+        }
+        next = (next + 1) % Window;
     }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, RollingTensor, on_x)>;
+};
+
+struct Snapshot {
+    static constexpr std::size_t width = 4;
+    static Snapshot init(In<Vector<double, width>, "x"> x, Out<Vector<double, width>, "out"> out) {
+        for (std::size_t i = 0; i < width; ++i) out[i] = x[i];
+        return {};
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, Snapshot, init)>;
+};
+
+struct Sum {
+    static void compute(In<Vector<double>, "x"> x, Out<double, "out"> out);
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Sum, compute)>;
 };
 
-struct ReversePair {
-    static void compute(In<Vector<double, 2>, "x"> x, Out<Vector<double, 2>, "out"> out) {
-        out[0] = x[1];
-        out[1] = x[0];
+struct CornerDifference {
+    static void compute(In<Matrix<double>, "m"> m, Out<double, "out"> out) {
+        out.set(m(0, m.cols() - 1) - m(m.rows() - 1, 0));
     }
-    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ReversePair, compute)>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, CornerDifference, compute)>;
+};
+
+struct ReverseThree {
+    static void compute(In<Vector<double, 3>, "x"> x, Out<Vector<double, 3>, "out"> out) {
+        for (std::size_t i = 0; i < out.size(); ++i) out[i] = x[x.size() - i - 1];
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ReverseThree, compute)>;
 };
 
 template <std::size_t M, std::size_t K, std::size_t N>
@@ -120,8 +148,12 @@ struct Unpack {
 TAPEOUT_TEMPLATE(tapeout_test::DotTensor, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(tapeout_test::TensorWindowSum, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">,
                  tapeout::Nttp<std::size_t, "window">);
+TAPEOUT_TEMPLATE(tapeout_test::RollingTensor, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">,
+                 tapeout::Nttp<std::size_t, "window">);
+TAPEOUT_TYPE(tapeout_test::Snapshot, "nodes/tensors.hpp");
 TAPEOUT_TYPE(tapeout_test::Sum, "nodes/tensors.hpp");
-TAPEOUT_TYPE(tapeout_test::ReversePair, "nodes/tensors.hpp");
+TAPEOUT_TYPE(tapeout_test::CornerDifference, "nodes/tensors.hpp");
+TAPEOUT_TYPE(tapeout_test::ReverseThree, "nodes/tensors.hpp");
 TAPEOUT_TEMPLATE(tapeout_test::MatMul, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "M">,
                  tapeout::Nttp<std::size_t, "K">, tapeout::Nttp<std::size_t, "N">);
 TAPEOUT_TEMPLATE(tapeout_test::RowSums, "nodes/tensors.hpp", tapeout::Nttp<std::int64_t, "R">);

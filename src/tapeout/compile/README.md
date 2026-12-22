@@ -36,6 +36,12 @@ LoweredSchedule  (construction order, init_copies, full + per-trigger-group Exec
 
 Registered `ConstOut` nodes (such as `tapeout::ConstantF64` and `tapeout::ConstantF32`) fix outputs at compile time as `inline constexpr` storage. A board can expose them directly or copy them into a gather before a consumer initializes, with no runtime assignment. See the [gather test](../../../tests/compile/test_compile_board.py).
 
+Native nodes can read a whole external tensor, gather or node output without a copy.
+For example, `DotTensor(a=x, b=RollingTensor(x=x, window=100))` reads the current
+vector and its rolling sum. The [tensor board tests](../../../tests/emit/test_tensor_board.py)
+cover fixed and dynamic input dimensions. Output shapes must be fixed. Tensor ports
+and whole exports don't accept slices, reshapes or transposes.
+
 A method reading `gather([x, y])[0]` waits for the copy of `x`, not `y`. A whole-tensor
 reader waits for every copy, including tensors in aggregate inputs and event payloads.
 A scalar index through a slice, transpose or reshape selects the same physical element

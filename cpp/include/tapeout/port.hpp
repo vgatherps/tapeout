@@ -132,6 +132,26 @@ struct TensorTraits<Matrix<T, R, C>> {
 template <class V>
 concept Tensor = requires { typename TensorTraits<V>::read_view; };
 
+template <class Arg, class Port>
+concept FixedTensorArgument = Tensor<Arg> && Tensor<Port> &&
+    std::same_as<typename TensorTraits<Arg>::element, typename TensorTraits<Port>::element> &&
+    (TensorTraits<Arg>::matrix == TensorTraits<Port>::matrix) &&
+    std::constructible_from<Arg, typename TensorTraits<Arg>::element*>;
+
+template <class Arg, class Port>
+consteval bool tensor_size_matches() {
+    constexpr auto& sizes = TensorTraits<Arg>::extents;
+    constexpr auto& declared = TensorTraits<Port>::extents;
+    for (std::size_t i = 0; i < sizes.size(); ++i) {
+        if (declared[i] != std::dynamic_extent && declared[i] != sizes[i]) return false;
+    }
+    return true;
+}
+
+template <class Arg, class Port>
+concept FixedTensorFor = FixedTensorArgument<Arg, Port> && (!std::same_as<Arg, Port>) &&
+    tensor_size_matches<Arg, Port>();
+
 template <Tensor V, bool Read>
 class TensorPort {
     using T = typename TensorTraits<V>::element;
@@ -152,6 +172,20 @@ class TensorPort {
     }
 
     View view_;
+
+    template <Tensor, bool>
+    friend class TensorPort;
+
+protected:
+    template <FixedTensorFor<V> U>
+    constexpr explicit TensorPort(const TensorPort<U, Read>& arg) noexcept
+        : view_([&] {
+            auto* data = arg.view_.data();
+            if constexpr (!matrix) return View{data, arg.size()};
+            else if constexpr (TensorTraits<V>::extents[0] != std::dynamic_extent) return View{data, arg.cols()};
+            else if constexpr (TensorTraits<V>::extents[1] != std::dynamic_extent) return View{data, arg.rows()};
+            else return View{data, arg.rows(), arg.cols()};
+        }()) {}
 
 public:
     template <class U>
@@ -255,6 +289,9 @@ class In : public detail::ReadPort<T> {
 public:
     static constexpr std::string_view port_name{Name.data, sizeof(Name.data) - 1};
     using detail::ReadPort<T>::ReadPort;
+
+    template <detail::FixedTensorFor<T> U>
+    constexpr In(const In<U, Name>& arg) noexcept : detail::ReadPort<T>(arg) {}
 };
 
 template <class T, detail::FixedString Name>
@@ -264,6 +301,9 @@ class Out : public detail::WritePort<T> {
 public:
     static constexpr std::string_view port_name{Name.data, sizeof(Name.data) - 1};
     using detail::WritePort<T>::WritePort;
+
+    template <detail::FixedTensorFor<T> U>
+    constexpr Out(const Out<U, Name>& arg) noexcept : detail::WritePort<T>(arg) {}
 };
 
 // Storage may be uninitialized. Every invocation that returns normally must set, emplace or invalidate
@@ -324,6 +364,9 @@ class EventIn : public detail::ReadPort<T> {
 public:
     static constexpr std::string_view port_name{Name.data, sizeof(Name.data) - 1};
     using detail::ReadPort<T>::ReadPort;
+
+    template <detail::FixedTensorFor<T> U>
+    constexpr EventIn(const EventIn<U, Name>& arg) noexcept : detail::ReadPort<T>(arg) {}
 };
 
 template <class T, detail::FixedString Name>

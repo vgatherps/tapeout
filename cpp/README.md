@@ -32,7 +32,9 @@ Use [`Vector` or `Matrix`](include/tapeout/tensor.hpp) to index a flat buffer wi
 
 In a node, write `In<Vector<double, 4>, "x">` without `const`. `In` and `EventIn` make the elements read-only. Use `valid_ref(i)` or `valid_ref(r, c)` to get a pointer or null. Direct reads require an always-loadable element type. `Out` writes the original buffer and leaves untouched elements alone. `invalidate()` marks every element invalid. See the [port tests](tests/tensor_port_test.cpp).
 
-Register [tensor nodes](tests/nodes/tensors.hpp) like scalar nodes. Use a literal or a template parameter for each dimension. Inputs can also leave a dimension dynamic: `In<Matrix<double, R>, "x">` has `R` rows and accepts any column count. Python infers `R` from the input. Avoid expressions like `2 * R`: registration rejects them when the examples reveal the dependency. You can build these graphs in Python, but native board generation doesn't support tensor ports yet.
+Register [tensor nodes](tests/nodes/tensors.hpp) like scalar nodes. Use a literal or a template parameter for each dimension. Inputs can also leave a dimension dynamic: `In<Matrix<double, R>, "x">` has `R` rows and accepts any column count. Python infers `R` from the input. Avoid expressions like `2 * R`: registration rejects them when the examples reveal the dependency.
+
+Native boards pass whole external tensors, gathers and node outputs directly to tensor inputs. Each tensor output has its own buffer. See the [native tensor tests](../tests/emit/test_tensor_board.py) for examples.
 
 `board.name()`, `inputs()`, `outputs()` and `groups()` borrow the [C++20 descriptor](include/tapeout/board_abi.hpp). A port lists its registry type, C++ RTTI name, element count (zero for scalars) and whether the output is an event. Type arguments follow declaration order: a `Grid<Rows, Cols>` with three rows and five columns reports `Grid<3,5>` for both scalars and buffers. Creation and group errors throw `std::runtime_error`. Only the exported symbol names use C linkage.
 

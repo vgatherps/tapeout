@@ -13,7 +13,6 @@ from tapeout.emit._cpp import (
 )
 from tapeout.emit.bindings import (
     BoardSpec,
-    Buffer,
     BufferRef,
     Copy,
     Entry,
@@ -26,7 +25,6 @@ from tapeout.emit.storage import Chunk, plan_storage
 from tapeout.ir.refs import ExternalRef, OutputRef
 from tapeout.registry import (
     MethodSpec,
-    NodeSpec,
     NttpParamSpec,
     ParamFieldSpec,
     PortSpec,
@@ -130,29 +128,6 @@ def _render_value_cpp_type(
         assert isinstance(arg_val, (StructuralScalar, StructuralStruct))
         rendered_args.append(_render_nttp_literal(np_spec, arg_val))
     return f"{base}<{', '.join(rendered_args)}>"
-
-
-def _port_wrapper_type(
-    port: PortSpec,
-    node: NodeSpec,
-    port_cpp: str | None,
-) -> str:
-    if port.kind == "param":
-        assert node.params is not None
-        return f'tapeout::Param<{cpp_type(node.params.cpp_type)}, "{port.name}">'
-    assert port_cpp is not None
-    if port.access == "write":
-        if port.immutable:
-            wrapper = "ConstOut"
-        elif port.kind == "event":
-            wrapper = "EventOut"
-        elif port.ephemeral:
-            wrapper = "EphemeralOut"
-        else:
-            wrapper = "Out"
-    else:
-        wrapper = "EventIn" if port.kind == "event_payload" else "In"
-    return f'tapeout::{wrapper}<{port_cpp}, "{port.name}">'
 
 
 def _maximum(op: str, types: list[str]) -> str:
@@ -305,6 +280,30 @@ class Render:
                             f'{expected_field_cpp}>(), "{fmsg}");'
                         )
 
+    def _port_wrapper_type(self, i: int, port: PortSpec) -> str:
+        if port.is_param:
+            params = self.bound.nodes[i].params
+            assert params is not None
+            return f'tapeout::Param<{cpp_type(params.cpp_type)}, "{port.name}">'
+        t = self.types[self.bound.port_types[i, port.name]]
+        if port.is_tensor:
+            root = (
+                OutputRef(i, port.name) if port.access == "write"
+                else self.spec.instances[i].reads[port.name].base
+            )
+            shape = self.bound.buffers[root].shape
+            view = "Vector" if len(shape) == 1 else "Matrix"
+            t = f"tapeout::{view}<{t}, {', '.join(map(str, shape))}>"
+        if port.access == "read":
+            wrapper = "EventIn" if port.is_event else "In"
+        elif port.immutable:
+            wrapper = "ConstOut"
+        elif port.is_event:
+            wrapper = "EventOut"
+        else:
+            wrapper = "EphemeralOut" if port.ephemeral else "Out"
+        return f'tapeout::{wrapper}<{t}, "{port.name}">'
+
     def _build_verification_checks(
         self, projections: Mapping[tuple[ValueType, tuple[str, ...]], ValueType]
     ) -> list[str]:
@@ -339,13 +338,17 @@ class Render:
                 'type does not match registry");'
             )
 
-        # 2. Verify every distinct emitted node specialization.
-        verified_insts: set[str] = set()
+        # Instances of one specialization can receive different tensor sizes.
+        verified_insts: set[tuple[str, tuple[str, ...]]] = set()
         for i, node in self.bound.nodes.items():
             inst_cpp = self._node_cpp_types[i]
-            if inst_cpp in verified_insts:
+            signatures = tuple(
+                ", ".join(self._port_wrapper_type(i, port) for port in method.ports)
+                for method in node.methods
+            )
+            if (inst_cpp, signatures) in verified_insts:
                 continue
-            verified_insts.add(inst_cpp)
+            verified_insts.add((inst_cpp, signatures))
             if (params := node.params) is not None and params.is_struct:
                 struct_arities.add((cpp_type(params.cpp_type), len(params.fields)))
             has_state = "true" if node.has_state else "false"
@@ -356,17 +359,7 @@ class Render:
             )
             for m_idx, method in enumerate(node.methods):
                 is_static = "true" if method.is_static else "false"
-                port_types = [
-                    _port_wrapper_type(
-                        port,
-                        node,
-                        None
-                        if port.is_param
-                        else self.types[self.bound.port_types[(i, port.name)]],
-                    )
-                    for port in method.ports
-                ]
-                ports_suffix = (", " + ", ".join(port_types)) if port_types else ""
+                ports_suffix = f", {signatures[m_idx]}" if signatures[m_idx] else ""
                 checks.append(
                     f"static_assert(tapeout::detail::verify_method_contract<"
                     f'{inst_cpp}, {m_idx}, tapeout::MethodKind::{method.kind}, '
@@ -448,16 +441,11 @@ class Render:
                 self.init_members.append(f"{t} {name} = (tapeout::Value<{t}>::invalid());")
                 continue
             self._values[root] = f"b->{name}"
-            if isinstance(root, BufferRef):
-                size = spec.buffers[root].size
-            elif isinstance(root, ExternalRef) and isinstance(
-                ext := spec.externals[root.name], Buffer
-            ):
-                size = ext.size
-            else:
+            buffer = self.bound.buffers.get(root)
+            if buffer is None:
                 scalars.append(f"{t} {name} = (tapeout::Value<{t}>::invalid());")
                 continue
-            buffers.append(f"tapeout::detail::FixedBuffer<{t}, {size}> {name};")
+            buffers.append(f"tapeout::detail::FixedBuffer<{t}, {buffer.size}> {name};")
             self._values[root] += ".values()"
         self.members.extend(sorted(scalars))
         self.members.extend(buffers)
@@ -554,23 +542,16 @@ class Render:
         node = self.bound.nodes[i]
         args = []
         for port in method.ports:
-            if port.kind == "param":
-                assert node.params is not None
-                wrapper, t, value = "Param", cpp_type(node.params.cpp_type), f"params.p{i}"
+            if port.is_param:
+                value = f"params.p{i}"
             elif port.access == "write":
                 root = OutputRef(i, port.name)
-                t = self.cpp[root]
                 value = self.value(Ref(root), entry, write=True)
                 if port.kind == "event":
-                    wrapper = "EventOut"
                     value += f", {self.flag(root)}"
-                else:
-                    wrapper = "EphemeralOut" if port.ephemeral else "Out"
             else:
-                wrapper = "EventIn" if port.kind == "event_payload" else "In"
-                t = self.types[self.bound.port_types[(i, port.name)]]
                 value = self.value(instance.reads[port.name], entry)
-            args.append(f'tapeout::{wrapper}<{t}, "{port.name}">{{{value}}}')
+            args.append(f"{self._port_wrapper_type(i, port)}{{{value}}}")
         index = node.methods.index(method)
         pointer = f"{self.node_cpp_type(i)}::tapeout_methods::pointer<{index}>"
         target = pointer if method.is_static else f"(b->state{i}.*{pointer})"

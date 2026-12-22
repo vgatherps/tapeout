@@ -1,5 +1,6 @@
 """Bind validated schedules to registry methods, typed locations and explicit copies."""
 
+import math
 import sys
 from collections.abc import Mapping
 from dataclasses import KW_ONLY, dataclass, field
@@ -20,6 +21,7 @@ from tapeout.registry import (
     ValueType,
     coerce_structural_value,
     coerce_value_type_input,
+    resolve_port_shape,
     resolve_port_type,
     validate_value_type,
 )
@@ -46,12 +48,23 @@ class Ref:
 @dataclass(frozen=True, init=False)
 class Buffer:
     type: ValueType
+    shape: tuple[int, ...]
     size: int
 
-    def __init__(self, type: ValueType | str, size: int) -> None:
+    def __init__(self, type: ValueType | str, size: int | tuple[int, ...]) -> None:
         vt = coerce_value_type_input(type, context="Buffer.type")
+        shape = size if isinstance(size, tuple) else (size,)
+        if len(shape) not in (1, 2) or any(
+            isinstance(d, bool) or not isinstance(d, int) or d < 1 for d in shape
+        ):
+            raise ValueError(f"invalid buffer size {shape}")
+        shape = tuple(map(int, shape))
+        count = math.prod(shape)
+        if count > sys.maxsize:
+            raise ValueError(f"invalid buffer size {shape}")
         object.__setattr__(self, "type", vt)
-        object.__setattr__(self, "size", size)
+        object.__setattr__(self, "shape", shape)
+        object.__setattr__(self, "size", count)
 
 
 @dataclass(frozen=True)
@@ -140,7 +153,7 @@ class BoundBoard:
     candidates: Mapping[OutputRef, ValueType]
     types: Mapping[_Root, ValueType]
     _in_place: Mapping[OutputRef, Ref]
-    _sizes: Mapping[_Root, int]
+    buffers: Mapping[_Root, Buffer]
     _fields: Mapping[tuple[str, str], ValueType]
     port_types: Mapping[tuple[int, str], ValueType] = field(default_factory=dict)
     resolved_nttp_args: Mapping[int, Mapping[str, StructuralValue]] = field(default_factory=dict)
@@ -154,11 +167,14 @@ class BoundBoard:
         return Ref(dest.base, dest.index, ref.fields) if ref.fields else dest
 
     def type_of(self, ref: Ref, *, scalar: bool = False) -> ValueType:
-        size = self._sizes.get(ref.base)
+        buffer = self.buffers.get(ref.base)
         if ref.index is not None:
-            if size is None or type(ref.index) is not int or not 0 <= ref.index < size:
+            if (
+                isinstance(ref.base, OutputRef) or buffer is None
+                or type(ref.index) is not int or not 0 <= ref.index < buffer.size
+            ):
                 raise ValueError(f"invalid element index for {ref}")
-        elif size is not None and (scalar or ref.fields):
+        elif buffer is not None and (scalar or ref.fields):
             raise ValueError(f"expected element index for {ref}")
         vt = self.types.get(ref.base)
         if vt is None:
@@ -247,7 +263,7 @@ def _claim_storage(
             raise ValueError(f"expected a whole owned buffer element: {dest}")
         if board.type_of(dest) != expected:
             raise ValueError(f"type mismatch: expected {expected.format_display()} at {dest}")
-        if dest.index + (count - 1) * stride >= board._sizes[dest.base]:
+        if dest.index + (count - 1) * stride >= board.buffers[dest.base].size:
             raise ValueError(f"copy out of bounds at {dest}")
         for j in range(count):
             cell = _cell(dest, j * stride)
@@ -279,7 +295,7 @@ def _claim_storage(
         if call.count > 1:
             if src.index is None:
                 raise ValueError(f"strided copy requires explicit element indices: {call}")
-            if src.index + (call.count - 1) * call.source_stride >= board._sizes[src.base]:
+            if src.index + (call.count - 1) * call.source_stride >= board.buffers[src.base].size:
                 raise ValueError(f"copy out of bounds at {src}")
         claim(dst, vt, call.count, call.target_stride)
     return ready
@@ -291,6 +307,11 @@ def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, 
     ready = _claim_storage(spec, board, types)
 
     def initialized(source: Ref, context: str) -> bool:
+        if isinstance(source.base, BufferRef) and source.index is None:
+            return all(
+                initialized(Ref(source.base, j), context)
+                for j in range(board.buffers[source.base].size)
+            )
         state = ready.get(source, True)
         if state is None:
             raise ValueError(f"{context} reads {source} before construction")
@@ -327,7 +348,9 @@ def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, 
                         raise ValueError(f"missing input {i}:{port.name}")
                     ref = instance.reads[port.name]
                     expected_type = board.port_types[(i, port.name)]
-                    if board.type_of(ref, scalar=True) != expected_type:
+                    if port.is_tensor and (ref.base not in board.buffers or ref.index is not None):
+                        raise ValueError(f"input {i}:{port.name} expects a whole tensor, got {ref}")
+                    if board.type_of(ref, scalar=not port.is_tensor) != expected_type:
                         raise ValueError(
                             f"input {i}:{port.name} expects {expected_type.format_display()}, "
                             f"got {ref}"
@@ -421,7 +444,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
 
     types = registry.type_map()
     names: dict[_Root, ValueType] = {}
-    sizes: dict[_Root, int] = {}
+    buffers: dict[_Root, Buffer] = {}
     triggers: set[Endpoint] = set()
     externals = ((ExternalRef(name), value) for name, value in spec.externals.items())
     for root, value in chain[tuple[_Root, ValueType | str | Buffer]](
@@ -430,9 +453,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
         if isinstance(root, ExternalRef):
             triggers.add(root)
         if isinstance(value, Buffer):
-            if type(value.size) is not int or not 0 < value.size <= sys.maxsize:
-                raise ValueError(f"invalid buffer size for {root}")
-            sizes[root] = value.size
+            buffers[root] = value
             raw_vt = value.type
         else:
             raw_vt = coerce_value_type_input(value, context=f"type for {root}")
@@ -462,7 +483,9 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
             if method.kind == "cleanup":
                 raise ValueError(f"native boards do not support cleanup methods on {nodes[i].name}")
             for port in method.ports:
-                if port.is_aggregate or port.is_tensor:
+                if port.is_aggregate or port.kind == "event_tensor" or (
+                    port.is_tensor and (port.ephemeral or port.dims is None)
+                ):
                     raise ValueError(f"unsupported native port {port.name!r}: {port.kind}")
                 if port.is_param:
                     continue
@@ -472,6 +495,14 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
                     continue
                 output = OutputRef(i, port.name)
                 names[output] = concrete
+                if port.is_tensor:
+                    if output in spec.in_place:
+                        raise ValueError(f"cannot place tensor output {output} in a gather")
+                    shape = resolve_port_shape(port, resolved_nttp)
+                    if shape is None:
+                        raise ValueError(f"tensor output {output} needs a fixed shape")
+                    buffers[output] = Buffer(concrete, shape)
+                    continue
                 if port.immutable:
                     if output in spec.in_place:
                         raise ValueError(f"cannot place immutable output {output} in a buffer")
@@ -492,7 +523,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
     board = BoundBoard(
         MappingProxyType(nodes), MappingProxyType(methods), MappingProxyType(access),
         MappingProxyType(candidates), MappingProxyType(names),
-        MappingProxyType(dict(spec.in_place)), MappingProxyType(sizes),
+        MappingProxyType(dict(spec.in_place)), MappingProxyType(buffers),
         MappingProxyType(
             {(t.name, f.name): ValueType.plain(f.type) for t in registry.types for f in t.fields}
         ),

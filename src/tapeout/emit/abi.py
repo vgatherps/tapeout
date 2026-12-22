@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from itertools import batched
 
 from tapeout.emit._cpp import cpp_type, field_name, is_builtin_cpp_type, require_header
-from tapeout.emit.bindings import Buffer, BufferRef, Ref
+from tapeout.emit.bindings import Ref
 from tapeout.emit.render import Render
 from tapeout.ir.refs import ExternalRef
 from tapeout.registry import format_abi_type
@@ -193,15 +193,8 @@ def _ports(render: Render, inputs: bool) -> list[str]:
     cases = []
     for i, (key, ref) in enumerate(ports.items()):
         resolved = render.bound.resolve(ref)
-        root = resolved.base
-        count = 0
-        if resolved.index is None:
-            if isinstance(root, BufferRef):
-                count = spec.buffers[root].size
-            elif isinstance(root, ExternalRef):
-                ext = spec.externals[root.name]
-                if isinstance(ext, Buffer):
-                    count = ext.size
+        buffer = render.bound.buffers.get(resolved.base)
+        count = buffer.size if buffer is not None and resolved.index is None else 0
         vt = render.bound.type_of(ref)
         abi_type = format_abi_type(vt, render.types_by_name[vt.family])
         event = None if inputs else spec.output_events.get(key)

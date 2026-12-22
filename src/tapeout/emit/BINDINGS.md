@@ -12,7 +12,9 @@ When you export or copy `books[1].bid.price`, the board compiler checks the C++ 
 
 `calls` maps schedule IDs to `Method`, `Copy` or an explicit synthetic `None`. After construction, `propagation` runs every compute and copy in order, ignoring guards and skipping handlers. Runtime `entries` contain reachable calls. Each entry clears the externals it tests, and the first clears all externals. `events` binds triggers independently of the payloads handlers read.
 
-A real producer must write the flag its frame tests. A synthetic join can stand in for a producer only if the plan schedules a writer before that frame. Native calls support scalar and event ports, not tensors, aggregate ports or cleanup methods.
+A real producer must write the flag its frame tests. A synthetic join can stand in for a producer only if the plan schedules a writer before that frame. Native calls do not support aggregate ports or cleanup methods.
+
+Use `Buffer("F64", 5)` for a vector and `Buffer("F64", (2, 3))` for a column-major matrix. A bare `Ref` passes the whole buffer to a tensor input. A tensor output owns a separate buffer, even when it isn't exported. An initializer that reads a gather needs every producer to have initialized its elements.
 
 A runtime constant uses an ordinary parameterized initializer. Templated nodes declared with `TAPEOUT_TEMPLATE` and `tapeout::Nttp<T, Name>` bind compile-time template arguments via `Instance.nttp_args`, and stateless `init`-only nodes with `ConstOut<T, Name>` outputs emit `inline constexpr` storage that cannot be placed `in_place`.
 

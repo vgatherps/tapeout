@@ -13,7 +13,8 @@ type Server = Callable[..., list[dict[str, Any]]]
 
 
 def build_server(
-    tmp_path: Path, bundle: Mapping[str, str], *, main: Path | None = None
+    tmp_path: Path, bundle: Mapping[str, str], *, main: Path | None = None,
+    node_source: Path | None = None,
 ) -> Server:
     source = Path(__file__).resolve().parents[2]
     board = tmp_path / "board"
@@ -26,6 +27,9 @@ cmake_minimum_required(VERSION 3.24)
 project(board_test LANGUAGES CXX)
 add_subdirectory("${TAPEOUT_SOURCE_DIR}" tapeout)
 tapeout_add_board(plugin DIRECTORY board)
+if(NODE_SOURCE)
+    target_sources(plugin PRIVATE "${NODE_SOURCE}")
+endif()
 target_compile_options(plugin PRIVATE $<TARGET_PROPERTY:tapeout_server,COMPILE_OPTIONS>)
 target_link_options(plugin PRIVATE $<TARGET_PROPERTY:tapeout_testing,INTERFACE_LINK_OPTIONS>)
 target_include_directories(plugin PRIVATE
@@ -51,6 +55,7 @@ file(GENERATE OUTPUT plugin.path CONTENT "$<TARGET_FILE:plugin>")
         f"-DTAPEOUT_SANITIZE={os.environ.get('TAPEOUT_SANITIZE', 'OFF')}",
         f"-DFETCHCONTENT_SOURCE_DIR_REFLECTCPP={_reflectcpp_include().parent}",
         f"-DSERVER_MAIN={main.resolve() if main else ''}",
+        f"-DNODE_SOURCE={node_source.resolve() if node_source else ''}",
     ], check=True, env={"CXX": "clang++", **os.environ})
     subprocess.run([
         "cmake", "--build", build, "--parallel", "4", "--target", "run_files",

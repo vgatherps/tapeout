@@ -35,6 +35,20 @@ struct methods_tuple<methods<Ms...>> {
     using type = std::tuple<Ms...>;
 };
 
+template <class Arg, class Declared>
+consteval bool verify_tensor_size() {
+    static_assert(tensor_size_matches<Arg, Declared>(),
+                  "tapeout: tensor size in the graph differs from the size this port declares");
+    return true;
+}
+
+template <class Arg, class Declared>
+inline constexpr bool port_matches = std::is_same_v<Arg, Declared>;
+
+template <template <class, FixedString> class Port, FixedString Name, class Arg, class Declared>
+    requires FixedTensorArgument<Arg, Declared>
+inline constexpr bool port_matches<Port<Arg, Name>, Port<Declared, Name>> = verify_tensor_size<Arg, Declared>();
+
 template <class F>
 struct verify_sig {
     static constexpr bool valid = false;
@@ -45,7 +59,12 @@ struct verify_sig<R (*)(Args...)> {
     static constexpr bool is_static = true;
     using owner = void;
     using result = R;
-    using ports = std::tuple<Args...>;
+
+    template <class... Expected>
+    static consteval bool matches_ports() {
+        if constexpr (sizeof...(Expected) == sizeof...(Args)) return (port_matches<Expected, Args> && ...);
+        else return false;
+    }
 };
 template <class R, class... Args>
 struct verify_sig<R (*)(Args...) noexcept> : verify_sig<R (*)(Args...)> {};
@@ -110,7 +129,7 @@ consteval bool verify_method_contract() {
         static_assert(std::is_void_v<typename sig::result>,
                       "tapeout: specialization compute/event method must return void");
     }
-    static_assert(std::is_same_v<typename sig::ports, std::tuple<ExpectedPorts...>>,
+    static_assert(sig::template matches_ports<ExpectedPorts...>(),
                   "tapeout: specialization method port types/names do not match registry family contract");
     return true;
 }
