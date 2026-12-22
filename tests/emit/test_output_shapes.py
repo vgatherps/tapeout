@@ -18,7 +18,6 @@ from tapeout.compile import compile_board, lower_board
 from tapeout.emit import Instance, emit_board
 from tapeout.prep import GraphValidationError, load_graph_dict, load_graph_json
 from tapeout.registry import PortSpec, RegistrySpec, StructuralScalar, load_registry_schema
-from tapeout.registry.family import recorded_output_shapes
 from tests.compile.test_compile_board import check_transcript
 from tests.emit import _compile_init_expect_failure, dump_registry
 from tests.emit.server import build_server
@@ -109,20 +108,15 @@ def test_output_shape_keys_must_be_nonempty_strings(node: Any, key: Any) -> None
         replace(node, output_shapes=((key, (4,)),))
 
 
-def test_instance_rejects_duplicate_shapes() -> None:
+@pytest.mark.parametrize("node", [NodeCall("Repeat"), Instance("Repeat", {})])
+def test_duplicate_output_shapes_are_rejected(node: NodeCall | Instance) -> None:
     with pytest.raises(ValueError, match="duplicate output shape"):
-        Instance("Repeat", {}, output_shapes=(("y", (7,)), ("y", (8,))))
+        replace(node, output_shapes=(("y", (7,)), ("y", (8,))))
 
 
 def test_instance_rejects_invalid_dimensions() -> None:
     with pytest.raises(ValueError, match="Repeat.y"):
         Instance("Repeat", {}, output_shapes=(("y", (0,)),))
-
-
-def test_recorded_output_shapes_rejects_duplicates(registry: RegistrySpec) -> None:
-    repeat = next(node for node in registry.nodes if node.name == "Repeat")
-    with pytest.raises(ValueError, match="duplicate output shape"):
-        recorded_output_shapes(repeat, (("y", (7,)), ("y", (8,))))
 
 
 def test_shape_function_result_uses_plain_tuple_and_int() -> None:

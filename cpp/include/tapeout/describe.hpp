@@ -461,7 +461,6 @@ NodeDesc describe_family_impl(std::tuple<Params...>*) {
         return {};
     } else {
         NodeDesc base = describe_concrete<BaseInst>();
-        if (!base.error.empty()) return base;
         const std::array base_vals{to_nttp_value_desc(probe_nttp_param<Params, 0>())...};
         const std::array alt_vals{to_nttp_value_desc(probe_nttp_param<Params, 1>())...};
         for (std::size_t k = 0; k < K; ++k) {

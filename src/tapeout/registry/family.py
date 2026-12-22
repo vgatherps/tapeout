@@ -233,8 +233,6 @@ def recorded_output_shapes(
 ) -> dict[str, tuple[int, ...]]:
     """Match saved dimensions to the outputs that need a Python shape function."""
     recorded = dict(shapes)
-    if len(recorded) != len(shapes):
-        raise ValueError(f"duplicate output shape on {node.name!r}")
     required = {
         p.name: p for m in node.methods for p in m.ports if p.shape_fn is not None
     }

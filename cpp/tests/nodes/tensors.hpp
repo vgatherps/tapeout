@@ -259,7 +259,7 @@ TAPEOUT_TEMPLATE(tapeout_test::Repeat, "nodes/tensors.hpp", tapeout::Nttp<std::s
 TAPEOUT_TEMPLATE(tapeout_test::Longer, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "N", 2, 3>,
                  tapeout::Nttp<std::size_t, "M", 2, 3>);
 TAPEOUT_TYPE(tapeout_test::TileConfig, "nodes/tensors.hpp");
-TAPEOUT_TEMPLATE(tapeout_test::TilePrefix, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "N", 2, 6>,
+TAPEOUT_TEMPLATE(tapeout_test::TilePrefix, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "N">,
                  tapeout::Nttp<tapeout_test::TileConfig, "cfg">);
 TAPEOUT_TEMPLATE(tapeout_test::DotTensor, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(tapeout_test::TensorWindowSum, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">,
