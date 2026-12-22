@@ -58,6 +58,8 @@ Bind handles once. `input` and `output` return all-null handles for a null board
 
 Write the input, call `input.mark()`, then run a group. Read outputs and event flags before cleanup. The next mark or group also finishes pending cleanup. If a group throws, its flags are still pending and state changes are not rolled back. Do not run an instance concurrently or retain its handles after destruction. Destroy all instances before unloading.
 
+Use `board.output_buffer<double>("square").values()` to read a whole `F64` tensor output in column-major order. The [tensor board tests](../../../tests/emit/test_tensor_board.py) also show how to sample a tensor on a separate trigger.
+
 ## Execution and storage
 
 Supply an `ExecutionPlan` with `CutContinuation` markers where the sorter wants to split straight-line work. Only the sorter owns that decision. Tail calls bound the number of active frames, not the stack space needed by one chunk. `chunks_per_tu` changes file grouping only.

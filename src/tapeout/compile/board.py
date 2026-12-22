@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Collection
 
 from tapeout.compile.schedule import ScheduledCopy, lower_schedule
@@ -82,14 +81,9 @@ def _build_instance(
 ) -> Instance:
     node = validated.snapshot.nodes[nid]
     assert isinstance(node, NodeCall)
-    if (
-        node.tensor_inputs
-        or node.aggregate_inputs
-        or node.aggregate_tensor_inputs
-        or node.tensor_events
-    ):
+    if node.aggregate_inputs or node.aggregate_tensor_inputs:
         raise ValueError(
-            f"node {nid} ({node.definition!r}) uses tensor or aggregate ports "
+            f"node {nid} ({node.definition!r}) uses aggregate ports "
             f"not yet supported by native board emission"
         )
     reads: dict[str, Ref] = {}
@@ -97,6 +91,10 @@ def _build_instance(
         reads[port_name] = _resolve_ref(validated, link, views)
     for port_name, ev_link in node.events:
         reads[port_name] = _resolve_ref(validated, ev_link.data, views)
+    for port_name, tensor in node.tensor_inputs:
+        reads[port_name] = _resolve_ref(validated, tensor.ref, views)
+    for port_name, event in node.tensor_events:
+        reads[port_name] = _resolve_ref(validated, event.ref.data, views)
     resolved = dict(validated.resolved_nttp_args.get(nid, {}))
     return Instance(node.definition, reads, resolved)
 
@@ -124,13 +122,13 @@ def _assemble_board(
         if ext.shape is None:
             externals[ext.name] = ext_vt
         else:
-            externals[ext.name] = Buffer(ext_vt, math.prod(ext.shape))
+            externals[ext.name] = Buffer(ext_vt, ext.shape)
 
     buffers: dict[BufferRef, Buffer] = {}
     for nid, node in snapshot.nodes.items():
         if isinstance(node, TensorGather):
             buf_vt = validated.node_output_types[(nid, "value")].value_type
-            buffers[BufferRef(nid)] = Buffer(buf_vt, len(node.sources))
+            buffers[BufferRef(nid)] = Buffer(buf_vt, node.shape)
 
     in_place: dict[OutputRef, Ref] = {}
     for ep, nesting in sched.gather_plan.nesting_allocations.items():

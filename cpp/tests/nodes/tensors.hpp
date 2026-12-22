@@ -40,12 +40,34 @@ struct TensorWindowSum {
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, TensorWindowSum, on_x)>;
 };
 
-struct Sum {
-    static void compute(In<Vector<double>, "x"> x, Out<double, "out"> out) {
-        double sum = 0;
-        for (double v : x.span()) sum += v;
-        out.set(sum);
+template <std::size_t N, std::size_t Window>
+struct RollingTensor {
+    std::array<std::array<double, N>, Window> history{};
+    std::array<double, N> total{};
+    std::size_t next = 0;
+
+    void on_x(EventIn<Vector<double, N>, "x"> x, Out<Vector<double, N>, "out"> out) {
+        for (std::size_t i = 0; i < N; ++i) {
+            total[i] += x[i] - history[next][i];
+            history[next][i] = x[i];
+            out[i] = total[i];
+        }
+        next = (next + 1) % Window;
     }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, RollingTensor, on_x)>;
+};
+
+struct Snapshot {
+    static constexpr std::size_t width = 4;
+    static Snapshot init(In<Vector<double, width>, "x"> x, Out<Vector<double, width>, "out"> out) {
+        for (std::size_t i = 0; i < width; ++i) out[i] = x[i];
+        return {};
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, Snapshot, init)>;
+};
+
+struct Sum {
+    static void compute(In<Vector<double>, "x"> x, Out<double, "out"> out);
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Sum, compute)>;
 };
 
@@ -120,6 +142,9 @@ struct Unpack {
 TAPEOUT_TEMPLATE(tapeout_test::DotTensor, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(tapeout_test::TensorWindowSum, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">,
                  tapeout::Nttp<std::size_t, "window">);
+TAPEOUT_TEMPLATE(tapeout_test::RollingTensor, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">,
+                 tapeout::Nttp<std::size_t, "window">);
+TAPEOUT_TYPE(tapeout_test::Snapshot, "nodes/tensors.hpp");
 TAPEOUT_TYPE(tapeout_test::Sum, "nodes/tensors.hpp");
 TAPEOUT_TYPE(tapeout_test::ReversePair, "nodes/tensors.hpp");
 TAPEOUT_TEMPLATE(tapeout_test::MatMul, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "M">,
