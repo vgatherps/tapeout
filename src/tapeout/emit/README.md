@@ -74,6 +74,8 @@ One method owns each `EphemeralOut`. For a scalar, call `set`, `emplace` or `inv
 
 [Rendering](render.py) also keeps exposed values and any output that can be read before its writer on the board. Other outputs use scratch if they cross a chunk boundary. Within one chunk, scalars stay local. A tensor stays local only if it has at most 64 elements of a built-in arithmetic type or a standard integer alias such as `std::int64_t`. Larger tensors and tensors of structs use scratch.
 
+Compiler-owned tensor buffers of 32 bytes or more start on at least a 32-byte boundary. Don't assume that alignment inside a node: a slice or matrix column can start partway through a buffer, so Eigen maps remain unaligned.
+
 The compiler chooses the smaller of mixed and type-grouped layouts. Construction uses separate heap storage. Use `reuse=False` for comparison.
 
 See [construction](../../../tests/emit/test_construction.py), [group execution](../../../tests/emit/test_execution.py), [storage planning](../../../tests/emit/test_storage.py), [scratch reuse](../../../tests/emit/test_scratch.py), [native lifetimes](../../../tests/emit/test_native.py) and [loading](../../../tests/emit/test_loader.py).

@@ -3,6 +3,7 @@
 #include "structs.hpp"
 #include "tensors.hpp"
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -63,6 +64,30 @@ struct SumCounts {
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, SumCounts, compute)>;
 };
 
+struct CheckAlignment {
+    static void compute(In<Vector<double, 5>, "x"> x, In<Vector<double, 5>, "gather"> gather,
+                        Out<Vector<double, 5>, "values"> values, Out<Vector<float, 8>, "floats"> floats,
+                        EphemeralOut<Vector<double, 5>, "local"> local,
+                        EphemeralOut<Vector<double, 65>, "large"> large,
+                        EphemeralOut<Vector<Point2D, 3>, "points"> points) {
+        auto check = [](const auto& port) {
+            assert(reinterpret_cast<std::uintptr_t>(port.data()) % 32 == 0);
+        };
+        check(x);
+        check(gather);
+        check(values);
+        check(floats);
+        check(local);
+        check(large);
+        check(points);
+        for (std::size_t i = 0; i < x.size(); ++i) values[i] = local[i] = x[i] + gather[i];
+        for (float& v : floats.span()) v = static_cast<float>(x[0]);
+        for (double& v : large.span()) v = gather[0];
+        for (auto& p : points.span()) p = {x[0], gather[0]};
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, CheckAlignment, compute)>;
+};
+
 struct FillMatrix {
     static void compute(In<double, "x"> x, EphemeralOut<Matrix<double, 1000, 1000>, "out"> out) {
         if (!x.is_valid()) return out.invalidate();
@@ -80,4 +105,5 @@ TAPEOUT_TYPE(tapeout_test::EphemeralScale, "nodes/ephemeral.hpp");
 TAPEOUT_TYPE(tapeout_test::MakePoints, "nodes/ephemeral.hpp");
 TAPEOUT_TYPE(tapeout_test::Round, "nodes/ephemeral.hpp");
 TAPEOUT_TYPE(tapeout_test::SumCounts, "nodes/ephemeral.hpp");
+TAPEOUT_TYPE(tapeout_test::CheckAlignment, "nodes/ephemeral.hpp");
 TAPEOUT_TYPE(tapeout_test::FillMatrix, "nodes/ephemeral.hpp");

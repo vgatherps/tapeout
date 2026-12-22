@@ -1,6 +1,6 @@
 """Lower resolved calls and storage routes to addressable C++ expressions."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from itertools import chain
 
 from tapeout.emit._cpp import (
@@ -130,27 +130,14 @@ def _render_value_cpp_type(
     return f"{base}<{', '.join(rendered_args)}>"
 
 
-def _maximum(op: str, types: list[str]) -> str:
-    if len(types) == 1:
-        return f"{op}({types[0]})"
-    return "std::max({" + ", ".join(f"{op}({t})" for t in types) + "})"
+def _maximum(expressions: list[str]) -> str:
+    if len(expressions) == 1:
+        return expressions[0]
+    return "std::max({" + ", ".join(expressions) + "})"
 
 
-def _cells(
-    slots: Mapping[OutputRef, int], slot_type: Callable[[OutputRef], str],
-) -> list[list[str]]:
-    cells: list[set[str]] = [set() for _ in range(max(slots.values()) + 1)]
-    for root, index in slots.items():
-        cells[index].add(slot_type(root))
-    return [sorted(cell) for cell in cells]
-
-
-def _packing(name: str, cells: list[list[str]]) -> list[str]:
-    lines = [f"struct {name} {{"]
-    for i, types in enumerate(cells):
-        align, size = _maximum("alignof", types), _maximum("sizeof", types)
-        lines.append(f"    alignas({align}) std::byte s{i}[{size}];")
-    return [*lines, "};"]
+def _tensor_alignment(array: str) -> str:
+    return f"tapeout::detail::tensor_alignment<{array}>"
 
 
 class Render:
@@ -443,7 +430,10 @@ class Render:
             if buffer is None:
                 member = f"{t} {name} = (tapeout::Value<{t}>::invalid());"
             else:
-                member = f"tapeout::detail::FixedBuffer<{t}, {buffer.size}> {name};"
+                align = _tensor_alignment(f"{t}[{buffer.size}]")
+                member = (
+                    f"alignas({align}) tapeout::detail::FixedBuffer<{t}, {buffer.size}> {name};"
+                )
             if isinstance(root, OutputRef) and root in self.layout.off_board:
                 self._temps[root] = name
                 # Construction skips event writers, but propagation can still read their outputs.
@@ -461,6 +451,21 @@ class Render:
     def _slot_type(self, root: OutputRef) -> str:
         return self.cpp[root] + self._extent(root)
 
+    def _packing(self, name: str, slots: Mapping[OutputRef, int]) -> list[str]:
+        cells: list[set[tuple[str, str]]] = [set() for _ in range(max(slots.values()) + 1)]
+        for root, index in slots.items():
+            t = self._slot_type(root)
+            align = _tensor_alignment(t) if root in self.bound.buffers else f"alignof({t})"
+            cells[index].add((t, align))
+
+        lines = [f"struct {name} {{"]
+        for i, cell in enumerate(cells):
+            types = sorted(cell)
+            align = _maximum([a for _, a in types])
+            size = _maximum([f"sizeof({t})" for t, _ in types])
+            lines.append(f"    alignas({align}) std::byte s{i}[{size}];")
+        return [*lines, "};"]
+
     def _scratch(self) -> None:
         """Select the smaller packing per entry using the target's size and alignment."""
         self.packings: list[str] = []
@@ -468,12 +473,10 @@ class Render:
         for i, routes in enumerate(self.layout.entries):
             if not routes.slots:
                 continue
-            mixed = _cells(routes.slots, self._slot_type)
-            self.packings.extend(_packing(f"Mixed{i}", mixed))
+            self.packings.extend(self._packing(f"Mixed{i}", routes.slots))
             if routes.typed_slots is not routes.slots:
                 self._typed.add(i)
-                typed = _cells(routes.typed_slots, self._slot_type)
-                self.packings.extend(_packing(f"Typed{i}", typed))
+                self.packings.extend(self._packing(f"Typed{i}", routes.typed_slots))
                 self.packings.extend([
                     f"inline constexpr bool typed{i} = sizeof(Typed{i}) < sizeof(Mixed{i});",
                     f"using Scratch{i} = std::conditional_t<typed{i}, Typed{i}, Mixed{i}>;",
@@ -481,10 +484,10 @@ class Render:
                 layouts.append(f"Scratch{i}")
             else:
                 layouts.append(f"Mixed{i}")
-        size = _maximum("sizeof", layouts) if layouts else "0"
+        size = _maximum([f"sizeof({t})" for t in layouts]) if layouts else "0"
         self.members.append(f"static constexpr std::size_t scratch_bytes = {size};")
         if layouts:
-            align = _maximum("alignof", layouts)
+            align = _maximum([f"alignof({t})" for t in layouts])
             self.members.append(f"alignas({align}) std::byte scratch[scratch_bytes];")
 
     def flag(self, base: ExternalRef | OutputRef) -> str:
@@ -508,7 +511,9 @@ class Render:
             assert access is not None
             for root in access.writes:
                 if root in self._temps and root not in slots:
-                    locals_.append(f"{self.cpp[root]} {self._temps[root]}{self._extent(root)};")
+                    t, extent = self.cpp[root], self._extent(root)
+                    align = f"alignas({_tensor_alignment(t + extent)}) " if extent else ""
+                    locals_.append(f"{align}{t} {self._temps[root]}{extent};")
         return locals_
 
     def _root(self, root: Root, entry: int | None, write: bool) -> str:
