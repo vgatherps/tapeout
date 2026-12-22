@@ -105,7 +105,8 @@ struct RollingTensor {
     void on_x(tapeout::EventIn<tapeout::Vector<double, N>, "x"> x,
               tapeout::Out<tapeout::Vector<double, N>, "out"> out) {
         for (std::size_t i = 0; i < N; ++i) {
-            total[i] += x[i] - history[next][i];
+            total[i] -= history[next][i];
+            total[i] += x[i];
             history[next][i] = x[i];
             out[i] = total[i];
         }
@@ -146,9 +147,12 @@ static const tapeout::Register<Sum> sum{};
 ```
 
 Add `nodes/tensors.cpp` to `SOURCES` in the [node library](#building-a-node-library-in-another-project)
-and rebuild `my_nodes_generate`. Put the directory that contains `my_nodes.py` on your
-Python path. Python infers `N` from the input, so you supply only `window`. Each update
-of `x` adds one sample to the window.
+and rebuild `my_nodes_generate`. Python needs both Tapeout and the generated `my_nodes.py`.
+From the project root in the example above, run
+`export PYTHONPATH="$PWD/tapeout/src:$PWD/build/generated${PYTHONPATH:+:$PYTHONPATH}"`.
+
+Python infers `N` from the input, so you supply only `window`. Each update of `x` adds
+one sample to the window.
 
 ```python
 from tapeout import Graph
