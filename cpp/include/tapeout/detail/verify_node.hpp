@@ -6,9 +6,7 @@
 #include <tapeout/type.hpp>
 #include <tapeout/value.hpp>
 
-#include <bit>
 #include <cstddef>
-#include <cstdint>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -197,46 +195,6 @@ consteval bool verify_nttp_struct_arity() {
                   "tapeout: NTTP struct field count is smaller than registry (possible stale header)");
     static_assert(!brace_constructible_with<StructT>(std::make_index_sequence<ExpectedFieldCount + 1>{}),
                   "tapeout: NTTP struct has extra/defaulted fields not present in registry (possible stale header)");
-    return true;
-}
-
-template <class A, class B>
-consteval bool nttp_bound_value_equal(A a, B b) {
-    if constexpr (std::is_floating_point_v<A> && std::is_floating_point_v<B>) {
-        if constexpr (sizeof(A) == sizeof(B)) {
-            using U = std::conditional_t<sizeof(A) == 4, std::uint32_t, std::uint64_t>;
-            return std::bit_cast<U>(a) == std::bit_cast<U>(b);
-        } else {
-            return false;
-        }
-    } else if constexpr (std::is_same_v<A, bool> && std::is_same_v<B, bool>) {
-        return a == b;
-    } else if constexpr (std::is_integral_v<A> && std::is_integral_v<B> &&
-                         !std::is_same_v<A, bool> && !std::is_same_v<B, bool> &&
-                         std::is_signed_v<A> == std::is_signed_v<B>) {
-        return a == b;
-    } else {
-        return false;
-    }
-}
-
-template <class Node, std::size_t ArgIndex, auto ExpectedBounds>
-consteval bool verify_nttp_bounds() {
-    using params_tuple = typename CppType<Node>::nttp_params;
-    static_assert(ArgIndex < std::tuple_size_v<params_tuple>,
-                  "tapeout: specialization NTTP parameter list arity does not match registry");
-    using param_decl = std::tuple_element_t<ArgIndex, params_tuple>;
-    constexpr auto actual = param_decl::bounds;
-    static_assert(
-        actual.has_min_inc == ExpectedBounds.has_min_inc &&
-            (!actual.has_min_inc || nttp_bound_value_equal(actual.min_inc, ExpectedBounds.min_inc)) &&
-            actual.has_min_exc == ExpectedBounds.has_min_exc &&
-            (!actual.has_min_exc || nttp_bound_value_equal(actual.min_exc, ExpectedBounds.min_exc)) &&
-            actual.has_max_inc == ExpectedBounds.has_max_inc &&
-            (!actual.has_max_inc || nttp_bound_value_equal(actual.max_inc, ExpectedBounds.max_inc)) &&
-            actual.has_max_exc == ExpectedBounds.has_max_exc &&
-            (!actual.has_max_exc || nttp_bound_value_equal(actual.max_exc, ExpectedBounds.max_exc)),
-        "tapeout: specialization NTTP bounds do not match registry (possible stale header)");
     return true;
 }
 

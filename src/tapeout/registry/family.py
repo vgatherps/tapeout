@@ -12,13 +12,10 @@ from typing import Any, cast
 
 from tapeout.registry.schema import (
     NodeSpec,
-    ParamBounds,
     ParamsSpec,
     PortSpec,
     TypeArgParam,
     TypeSpec,
-    _validate_param_bounds,
-    check_value_against_bounds,
 )
 from tapeout.registry.structural import (
     NttpScalarKind,
@@ -36,7 +33,6 @@ def coerce_structural_scalar(
     value: Any,
     param_type: str,
     *,
-    bounds: ParamBounds | None = None,
     context: str,
     as_value_error: bool = True,
 ) -> StructuralScalar:
@@ -44,12 +40,6 @@ def coerce_structural_scalar(
     norm = coerce_scalar_raw(
         value, param_type, context=context, as_value_error=as_value_error
     )
-    norm_bounds = (
-        _validate_param_bounds(bounds, type_name=param_type, context=f"{context} bounds")
-        if bounds is not None
-        else None
-    )
-    check_value_against_bounds(norm, norm_bounds, context=context)
     return StructuralScalar(kind=cast(NttpScalarKind, param_type), value=norm)
 
 
@@ -65,7 +55,6 @@ def coerce_structural_value(
         return coerce_structural_scalar(
             value,
             spec.type,
-            bounds=spec.bounds,
             context=context,
             as_value_error=as_value_error,
         )
@@ -87,7 +76,6 @@ def coerce_structural_value(
                 coerce_structural_scalar(
                     raw_fields[field.name],
                     field.type,
-                    bounds=field.bounds,
                     context=f"{context}.{field.name}",
                     as_value_error=as_value_error,
                 ),
@@ -143,7 +131,7 @@ def validate_value_type(
     *,
     context: str = "type",
 ) -> ValueType:
-    """Validate a ``ValueType`` (or plain family name) against ``types_by_name`` and its bounds."""
+    """Validate a ``ValueType`` (or plain family name) against ``types_by_name``."""
     vt = coerce_value_type_input(value_type, context=context)
     type_spec = types_by_name.get(vt.family)
     if type_spec is None:

@@ -36,9 +36,11 @@ Keeping wire declarations and C++ structural invariants here guarantees that `co
     `copy_assignable` defaults to `true`.
   - Unique value type `name` and unique value type `cpp_type`, non-empty struct value types,
     known field types, and acyclic struct type graphs.
-  - Scalar and flat-struct `params` (no defaults, non-empty param structs matching
-    `node_rules.hpp:192`, scalar-only fields, typed `ParamBounds` with overflow-checked
-    finite floats, and cross-node structural agreement per qualified `cpp_type`).
+  - Runtime and template parameters are required scalars or non-empty structs of scalars.
+    Declarations for the same C++ struct must agree. The registry and saved graph contracts
+    reject the obsolete `bounds` key. Put node-specific constraints in C++, such as
+    `static_assert(Window > 0)`. Python still checks that template arguments fit their
+    declared types and that tensor dimensions are positive.
   - Node & method invariants: non-empty `methods`, `init` static with at most one `param`
     port and no event ports, stateless nodes (`has_state=False`) static-only, `params`
     consistent with the `init` param port, `event` methods referencing a matching read event
@@ -51,3 +53,5 @@ Keeping wire declarations and C++ structural invariants here guarantees that `co
   lookup tables directly over `RegistrySpec`.
 
 [Registry tests](../../../tests/test_registry.py) cover the C++ dump and hand-written registries.
+[Generated graph tests](../../../tests/test_structural_codegen_and_prep.py) cover template
+arguments and output shapes in live and saved graphs.

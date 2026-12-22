@@ -95,7 +95,7 @@ def coerce_scalar_raw(
     context: str,
     as_value_error: bool = True,
 ) -> int | float | bool:
-    """Validate and normalize a single structural scalar value without bounds checks."""
+    """Validate and normalize a structural scalar for its declared kind."""
     if isinstance(value, StructuralScalar):
         if value.kind != kind:
             err_cls = ValueError if as_value_error else TypeError

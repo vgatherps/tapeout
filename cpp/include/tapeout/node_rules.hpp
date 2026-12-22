@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <limits>
 #include <string_view>
 #include <tuple>
 #include <type_traits>
@@ -208,48 +209,16 @@ consteval bool check_nttp_type() {
     }
 }
 
-template <class T>
-consteval bool is_finite_nttp_float(T v) {
-    if constexpr (std::is_floating_point_v<T>) {
-        return v == v && v <= std::numeric_limits<T>::max() && v >= std::numeric_limits<T>::lowest();
-    } else {
-        return true;
-    }
-}
-
 template <class Param>
 consteval bool check_nttp_param() {
     using T = typename Param::type;
-    if constexpr (!check_nttp_type<T>()) {
-        return false;
-    } else {
-        constexpr auto b = Param::bounds;
-        if constexpr (b.has_probes && std::is_floating_point_v<T>) {
-            constexpr bool probes_finite = is_finite_nttp_float(b.probe0) && is_finite_nttp_float(b.probe1);
-            static_assert(probes_finite, "tapeout: NTTP floating-point probes must be finite");
-            if constexpr (!probes_finite) {
-                return false;
-            }
-        }
-        if constexpr (b.empty()) {
-            return true;
-        } else {
-            constexpr bool numeric = std::is_same_v<T, double> || std::is_same_v<T, float> ||
-                                     std::is_same_v<T, std::int64_t> || std::is_same_v<T, std::uint64_t> ||
-                                     std::is_same_v<T, std::size_t>;
-            static_assert(numeric, "tapeout: NTTP bounds are only supported on numeric scalar parameters");
-            if constexpr (!numeric) {
-                return false;
-            } else {
-                constexpr bool finite_ok = (!b.has_min_inc || is_finite_nttp_float(b.min_inc)) &&
-                                           (!b.has_min_exc || is_finite_nttp_float(b.min_exc)) &&
-                                           (!b.has_max_inc || is_finite_nttp_float(b.max_inc)) &&
-                                           (!b.has_max_exc || is_finite_nttp_float(b.max_exc));
-                static_assert(finite_ok, "tapeout: NTTP floating-point bounds must be finite");
-                return finite_ok;
-            }
-        }
+    if constexpr (std::is_floating_point_v<T>) {
+        static_assert(std::ranges::all_of(Param::probes, [](T value) {
+                          return value >= std::numeric_limits<T>::lowest() && value <= std::numeric_limits<T>::max();
+                      }),
+                      "tapeout: NTTP floating-point probes must be finite");
     }
+    return check_nttp_type<T>();
 }
 
 template <class... Params>

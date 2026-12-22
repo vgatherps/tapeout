@@ -16,89 +16,6 @@ struct CppType;
 template <template <auto...> class Template>
 struct CppTemplate;
 
-// Structural C++20 bounds and optional reflection probe metadata for non-type template parameters.
-// Reflection probes are used only during RegisterFamily extraction; they do not restrict which
-// specializations a graph may instantiate. Automatic probe inference supports direct parameter
-// references and fixed literals only — it cannot prove that a derived C++ expression (such as
-// N / 2 + 1) is constant across all inputs.
-template <class T>
-struct NttpBounds {
-    bool has_min_inc = false;
-    T min_inc{};
-    bool has_min_exc = false;
-    T min_exc{};
-    bool has_max_inc = false;
-    T max_inc{};
-    bool has_max_exc = false;
-    T max_exc{};
-    bool has_probes = false;
-    T probe0{};
-    T probe1{};
-
-    constexpr bool empty() const noexcept {
-        return !has_min_inc && !has_min_exc && !has_max_inc && !has_max_exc;
-    }
-
-    constexpr NttpBounds with_probes(T first, T second) const noexcept {
-        NttpBounds copy = *this;
-        copy.has_probes = true;
-        copy.probe0 = first;
-        copy.probe1 = second;
-        return copy;
-    }
-};
-
-template <class T>
-consteval NttpBounds<T> probes(T first, T second) noexcept {
-    NttpBounds<T> b{};
-    b.has_probes = true;
-    b.probe0 = first;
-    b.probe1 = second;
-    return b;
-}
-
-template <class T>
-consteval NttpBounds<T> min_inc(T value) noexcept {
-    NttpBounds<T> b{};
-    b.has_min_inc = true;
-    b.min_inc = value;
-    return b;
-}
-
-template <class T>
-consteval NttpBounds<T> min_exc(T value) noexcept {
-    NttpBounds<T> b{};
-    b.has_min_exc = true;
-    b.min_exc = value;
-    return b;
-}
-
-template <class T>
-consteval NttpBounds<T> max_inc(T value) noexcept {
-    NttpBounds<T> b{};
-    b.has_max_inc = true;
-    b.max_inc = value;
-    return b;
-}
-
-template <class T>
-consteval NttpBounds<T> max_exc(T value) noexcept {
-    NttpBounds<T> b{};
-    b.has_max_exc = true;
-    b.max_exc = value;
-    return b;
-}
-
-template <class T>
-consteval NttpBounds<T> range_inc(T lo, T hi) noexcept {
-    NttpBounds<T> b{};
-    b.has_min_inc = true;
-    b.min_inc = lo;
-    b.has_max_inc = true;
-    b.max_inc = hi;
-    return b;
-}
-
 namespace detail {
 
 template <FixedString Name>
@@ -116,21 +33,23 @@ consteval bool check_nttp_name() {
 
 }  // namespace detail
 
-// Declares a named C++20 non-type template parameter on a templated node or value type (used with TAPEOUT_TEMPLATE).
-template <class T, detail::FixedString Name, NttpBounds<T> Bounds = NttpBounds<T>{}>
+// Optional probes let RegisterFamily inspect constrained templates. They do not restrict graph arguments.
+template <class T, detail::FixedString Name, T... Probes>
 struct Nttp {
     static_assert(detail::check_nttp_name<Name>());
+    static_assert(sizeof...(Probes) == 0 || sizeof...(Probes) == 2,
+                  "tapeout: supply either no reflection probes or two distinct examples");
     using type = T;
     static constexpr std::string_view name{Name.data, sizeof(Name.data) - 1};
-    static constexpr NttpBounds<T> bounds = Bounds;
+    static constexpr std::array<T, sizeof...(Probes)> probes{Probes...};
 };
 
 namespace detail {
 
 template <class P>
 inline constexpr bool is_nttp = false;
-template <class T, FixedString Name, NttpBounds<T> Bounds>
-inline constexpr bool is_nttp<Nttp<T, Name, Bounds>> = true;
+template <class T, FixedString Name, T... Probes>
+inline constexpr bool is_nttp<Nttp<T, Name, Probes...>> = true;
 
 template <FixedString Name, class Owner, class T>
 struct Field {

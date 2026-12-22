@@ -374,6 +374,7 @@ namespace registry_family_fixture {
 
 template <std::size_t N>
 struct Vec {
+    static_assert(N > 0);
     std::array<double, N> data{};
     bool valid = false;
 };
@@ -390,8 +391,7 @@ struct tapeout::ValueSpec<registry_family_fixture::Vec<N>> {
 template <std::size_t N>
 struct tapeout::AlwaysLoadable<registry_family_fixture::Vec<N>> : std::true_type {};
 
-TAPEOUT_TEMPLATE(registry_family_fixture::Vec, "registry_test.cpp",
-                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>);
+TAPEOUT_TEMPLATE(registry_family_fixture::Vec, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
 
 namespace registry_family_fixture {
 
@@ -422,8 +422,8 @@ struct tapeout::AlwaysLoadable<registry_family_fixture::CfgBuf<Cfg>> : std::true
 
 TAPEOUT_TEMPLATE(registry_family_fixture::CfgBuf, "registry_test.cpp",
                  tapeout::Nttp<registry_family_fixture::WindowCfg, "cfg",
-                               tapeout::probes(registry_family_fixture::WindowCfg{2, 1.0},
-                                               registry_family_fixture::WindowCfg{3, 2.0})>);
+                               registry_family_fixture::WindowCfg{2, 1.0},
+                               registry_family_fixture::WindowCfg{3, 2.0}>);
 
 namespace registry_family_fixture {
 
@@ -458,10 +458,9 @@ struct BadOffset {
 }  // namespace registry_family_fixture
 
 TAPEOUT_TEMPLATE(registry_family_fixture::RollingVec, "registry_test.cpp",
-                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>,
-                 tapeout::Nttp<std::size_t, "window", tapeout::min_inc<std::size_t>(1)>);
+                 tapeout::Nttp<std::size_t, "n", 8, 16>, tapeout::Nttp<std::size_t, "window">);
 TAPEOUT_TEMPLATE(registry_family_fixture::FixedAndStructPort, "registry_test.cpp",
-                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>);
+                 tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(registry_family_fixture::BadOffset, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
 
 TEST_CASE("nttp_params, family contract, and immutable ConstOut serialize to v2 registry JSON") {
@@ -497,20 +496,17 @@ TEST_CASE("nttp_params, family contract, and immutable ConstOut serialize to v2 
     CHECK(rdoc["types"][0]["nttp_params"] ==
           nlohmann::json::array({{{"name", "n"},
                                   {"cpp_type", size_t_cpp},
-                                  {"type", "u64"},
-                                  {"bounds", {{"min_inc", 1}}}}}));
+                                  {"type", "u64"}}}));
     const auto& rnode = rdoc["nodes"][0];
     CHECK(rnode["nttp_params"] ==
           nlohmann::json::array({{{"name", "n"},
                                   {"cpp_type", size_t_cpp},
                                   {"type", "u64"},
-                                  {"source", "inferred"},
-                                  {"bounds", {{"min_inc", 1}}}},
+                                  {"source", "inferred"}},
                                  {{"name", "window"},
                                   {"cpp_type", size_t_cpp},
                                   {"type", "u64"},
-                                  {"source", "explicit"},
-                                  {"bounds", {{"min_inc", 1}}}}}));
+                                  {"source", "explicit"}}}));
     CHECK(rnode["methods"][0]["ports"][0]["type_args"] ==
           nlohmann::json::array({{{"kind", "parameter"}, {"value", "n"}}}));
     CHECK(rnode["methods"][0]["ports"][1]["type_args"] ==

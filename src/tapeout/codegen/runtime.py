@@ -19,7 +19,6 @@ from tapeout.registry import (
     I64_MIN,
     U64_MAX,
     NodeSpec,
-    ParamBounds,
     ResolvedFamilyCall,
     StructuralValue,
     TypeSpec,
@@ -225,24 +224,17 @@ def validate_param(name: str, value: Any, expected: str | type[Any]) -> Hashable
     return value
 
 
-def _to_bounds(raw: Mapping[str, Any] | None) -> ParamBounds | None:
-    return ParamBounds.model_validate(raw) if raw is not None else None
-
-
 def validate_nttp_param(
     name: str,
     value: Any,
     expected: str | type[Any],
     node_spec: NodeSpec | None = None,
-    *,
-    bounds: dict[str, Any] | None = None,
 ) -> StructuralValue:
     """Validate and coerce a scalar or Pydantic struct NTTP arg into a ``StructuralValue``."""
     if isinstance(expected, str):
         return coerce_structural_scalar(
             value,
             expected,
-            bounds=_to_bounds(bounds),
             context=f"NTTP parameter {name!r}",
             as_value_error=False,
         )

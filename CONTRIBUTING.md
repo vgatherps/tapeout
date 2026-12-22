@@ -85,7 +85,10 @@ declare the value type and node template with `TAPEOUT_TEMPLATE` and register th
 
 ```cpp
 template <std::size_t N>
-struct Vec { std::array<double, N> data{}; };
+struct Vec {
+    static_assert(N > 0);
+    std::array<double, N> data{};
+};
 
 template <std::size_t N>
 struct tapeout::ValueSpec<Vec<N>> {
@@ -100,27 +103,30 @@ struct tapeout::ValueSpec<Vec<N>> {
     static constexpr bool is_valid(const Vec<N>& v) noexcept { return v.data[0] == v.data[0]; }
 };
 
-TAPEOUT_TEMPLATE(Vec, "nodes/vec.hpp",
-                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>);
+TAPEOUT_TEMPLATE(Vec, "nodes/vec.hpp", tapeout::Nttp<std::size_t, "n">);
 
 template <std::size_t N, std::size_t Window>
 struct RollingVector {
+    static_assert(Window > 0);
     std::array<double, N * Window> history{};
     void compute(tapeout::In<Vec<N>, "x"> x, tapeout::Out<Vec<N>, "out"> out);
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, RollingVector, compute)>;
 };
 TAPEOUT_TEMPLATE(RollingVector, "nodes/rolling.hpp",
-                 tapeout::Nttp<std::size_t, "n", tapeout::min_inc<std::size_t>(1)>,
-                 tapeout::Nttp<std::size_t, "window", tapeout::min_inc<std::size_t>(1)>);
+                 tapeout::Nttp<std::size_t, "n">, tapeout::Nttp<std::size_t, "window">);
 
 static const tapeout::RegisterFamily<RollingVector> reg_rolling{};
 ```
 
-For constrained templates whose valid domain is sparser than a numeric range (for example,
-`FFT<N>` requiring powers of two), attach two legal reflection probes via
-`tapeout::min_inc<std::size_t>(2).with_probes(8, 16)` (or `tapeout::probes<std::size_t>(8, 16)`).
-Probes are used only during registration reflection and do not restrict which specializations
-a graph may instantiate.
+Put domain rules in the template. For example, `Vec` reads element zero and `RollingVector`
+takes a remainder modulo `Window`. Python accepts zero as an unsigned argument, but the
+`static_assert` rejects it when the board compiles.
+
+If the default registration probes don't compile, give two distinct, finite examples.
+For an `FFT<N>` that requires powers of two, use `tapeout::Nttp<std::size_t, "n", 8, 16>`.
+For a struct use `tapeout::Nttp<Cfg, "cfg", Cfg{1, 10}, Cfg{1, 20}>`.
+Registration uses the examples to infer port types. They don't restrict graph arguments:
+`FFT<32>` still works.
 
 Parameters bound by input ports (`n` above) are inferred automatically in Python, while unbound
 parameters (`window`) become explicit compile-time arguments:

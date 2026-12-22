@@ -13,7 +13,6 @@ from tapeout.prep.registry import (
     MethodSpec,
     NodeRegistry,
     NodeSpec,
-    ParamBounds,
     ParamFieldSpec,
     ParamsSpec,
     PortAccess,
@@ -137,7 +136,6 @@ def scalar_params(
     type_name: str,
     *,
     cpp_type: str | None = None,
-    bounds: ParamBounds | None = None,
 ) -> ParamsSpec:
     cpp_defaults = {
         "f64": "double",
@@ -150,13 +148,12 @@ def scalar_params(
     return ParamsSpec(
         cpp_type=cpp_type or cpp_defaults.get(type_name, type_name),
         type=type_name,
-        bounds=bounds,
     )
 
 
 def struct_params(
     cpp_type: str,
-    *fields: tuple[str, str] | tuple[str, str, ParamBounds | None],
+    *fields: tuple[str, str],
 ) -> ParamsSpec:
     cpp_defaults = {
         "f64": "double",
@@ -166,21 +163,11 @@ def struct_params(
         "bool": "bool",
         "string": "std::string",
     }
-    parsed: list[ParamFieldSpec] = []
-    for item in fields:
-        if len(item) == 2:
-            fname, ftype = item
-            parsed.append(
-                ParamFieldSpec(name=fname, type=ftype, cpp_type=cpp_defaults.get(ftype, ftype))
-            )
-        else:
-            fname, ftype, fbounds = item
-            parsed.append(
-                ParamFieldSpec(
-                    name=fname, type=ftype, cpp_type=cpp_defaults.get(ftype, ftype), bounds=fbounds
-                )
-            )
-    return ParamsSpec(cpp_type=cpp_type, type="struct", fields=tuple(parsed))
+    parsed = tuple(
+        ParamFieldSpec(name=name, type=kind, cpp_type=cpp_defaults.get(kind, kind))
+        for name, kind in fields
+    )
+    return ParamsSpec(cpp_type=cpp_type, type="struct", fields=parsed)
 
 
 def make_registry(

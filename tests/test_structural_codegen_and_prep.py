@@ -684,7 +684,6 @@ def _family_registry_payload() -> dict[str, Any]:
                         "name": "n",
                         "cpp_type": "std::size_t",
                         "type": "u64",
-                        "bounds": {"min_inc": 1},
                     }
                 ],
             },
@@ -701,7 +700,6 @@ def _family_registry_payload() -> dict[str, Any]:
                         "cpp_type": "std::size_t",
                         "type": "u64",
                         "source": "explicit",
-                        "bounds": {"min_inc": 1},
                     }
                 ],
                 "methods": [
@@ -733,14 +731,12 @@ def _family_registry_payload() -> dict[str, Any]:
                         "cpp_type": "std::size_t",
                         "type": "u64",
                         "source": "inferred",
-                        "bounds": {"min_inc": 1},
                     },
                     {
                         "name": "window",
                         "cpp_type": "std::size_t",
                         "type": "u64",
                         "source": "explicit",
-                        "bounds": {"min_inc": 1},
                     },
                 ],
                 "methods": [
@@ -778,7 +774,6 @@ def _family_registry_payload() -> dict[str, Any]:
                         "cpp_type": "std::size_t",
                         "type": "u64",
                         "source": "inferred",
-                        "bounds": {"min_inc": 1},
                     }
                 ],
                 "methods": [
@@ -817,14 +812,12 @@ def _family_registry_payload() -> dict[str, Any]:
                         "cpp_type": "std::size_t",
                         "type": "u64",
                         "source": "inferred",
-                        "bounds": {"min_inc": 1},
                     },
                     {
                         "name": "window",
                         "cpp_type": "std::size_t",
                         "type": "u64",
                         "source": "explicit",
-                        "bounds": {"min_inc": 1},
                     },
                 ],
                 "methods": [
@@ -864,7 +857,6 @@ def _family_registry_payload() -> dict[str, Any]:
                         "cpp_type": "std::size_t",
                         "type": "u64",
                         "source": "inferred",
-                        "bounds": {"min_inc": 1},
                     }
                 ],
                 "methods": [
@@ -895,8 +887,8 @@ def _family_registry_payload() -> dict[str, Any]:
                 ],
             },
             {
-                "name": "UnboundedU64",
-                "cpp_type": "app::UnboundedU64",
+                "name": "Shift",
+                "cpp_type": "app::Shift",
                 "cpp_header": "nodes/vec.hpp",
                 "has_state": False,
                 "nttp_params": [
@@ -904,8 +896,15 @@ def _family_registry_payload() -> dict[str, Any]:
                         "name": "offset",
                         "cpp_type": "std::uint64_t",
                         "type": "u64",
-                        "source": "explicit",
-                    }
+                    },
+                    {
+                        "name": "cfg",
+                        "cpp_type": "app::ShiftCfg",
+                        "type": "struct",
+                        "fields": [
+                            {"name": "step", "cpp_type": "std::uint64_t", "type": "u64"},
+                        ],
+                    },
                 ],
                 "methods": [
                     {
@@ -921,6 +920,47 @@ def _family_registry_payload() -> dict[str, Any]:
             },
         ],
     }
+
+
+def test_unsigned_template_arguments_in_generated_calls_and_json(tmp_path: Path) -> None:
+    import json
+
+    from tapeout.prep import prepare_graph
+
+    schema = load_registry(_family_registry_payload())
+    mod = _import_code(tmp_path, "shift_bundle", generate_bundle(schema))
+    maximum = (1 << 64) - 1
+    with Graph() as g:
+        x = mod.F64.external("x")
+        cfg = mod.ShiftCfg(step=maximum)
+        y = mod.Shift(x=x, offset=0, cfg=cfg)
+        g.add_output("y", y)
+
+        for bad in (-1, 1 << 64):
+            with pytest.raises(ValueError, match="offset.*u64 range"):
+                mod.Shift(x=x, offset=bad, cfg=cfg)
+            with pytest.raises(ValueError, match="step.*u64 range"):
+                mod.ShiftCfg(step=bad)
+            # Pydantic's model_copy skips field validation. The factory must still check it.
+            with pytest.raises(ValueError, match="step.*u64 range"):
+                mod.Shift(x=x, offset=0, cfg=cfg.model_copy(update={"step": bad}))
+
+    saved = g.to_json()
+    validated = prepare_graph(load_graph_json(saved), index_registry(schema)).validated
+    assert validated.resolved_nttp_args[y.ref.node_id] == {
+        "offset": StructuralScalar("u64", 0),
+        "cfg": StructuralStruct((("step", StructuralScalar("u64", maximum)),)),
+    }
+    for bad in (-1, 1 << 64):
+        wire = json.loads(saved)
+        args = wire["nodes"][y.ref.node_id]["nttp_args"]
+        args["offset"]["value"] = bad
+        with pytest.raises(GraphLoadError, match="u64 range"):
+            load_graph_json(json.dumps(wire))
+        args["offset"]["value"] = 0
+        args["cfg"]["value"]["step"]["value"] = bad
+        with pytest.raises(GraphLoadError, match="u64 range"):
+            load_graph_json(json.dumps(wire))
 
 
 def test_family_resolution_inferred_nttps_and_propagation_live_and_wire(tmp_path: Path) -> None:
@@ -946,20 +986,12 @@ def test_family_resolution_inferred_nttps_and_propagation_live_and_wire(tmp_path
     vec3 = ValueType("Vec", (("n", StructuralScalar("u64", 3)),))
     vec7 = ValueType("Vec", (("n", StructuralScalar("u64", 7)),))
 
-    # Bounds enforcement: window=0 rejected (min_inc=1), while unbounded u64 allows 0.
     with Graph() as g:
         s = mod.F64.external("s")
         v3 = mod.FillVec(v=s, n=3)
         v7 = mod.FillVec(v=s, n=7)
         assert v3.value_type == vec3
         assert v7.value_type == vec7
-
-        with pytest.raises(ValueError, match="min_inc=1"):
-            mod.RollingVector(x=v3, window=0)
-        with pytest.raises(ValueError, match="min_inc=1"):
-            mod.Vec.external("zero_vec", n=0)
-        zero_ok = mod.UnboundedU64(x=s, offset=0)
-        assert zero_ok.value_type == ValueType.plain("F64")
 
         # Two previously unspecified sizes (3 and 7) propagate through RollingVector -> DotVec.
         r3 = mod.RollingVector(x=v3, window=10)
@@ -1008,14 +1040,7 @@ def test_family_resolution_inferred_nttps_and_propagation_live_and_wire(tmp_path
     assert ("RollingTensor", {"n": u(32), "window": u(100)}) in resolved_by_def
     assert ("DotTensor", {"n": u(32)}) in resolved_by_def
 
-    # Wire-level conflict and bounds rejection in prep (even bypassing factories).
-    wire_bad_bounds = serialize_graph(g)
-    for node_entry in wire_bad_bounds["nodes"]:
-        if node_entry.get("definition") == "RollingVector":
-            node_entry["nttp_args"]["window"] = {"kind": "u64", "value": 0}
-            break
-    with pytest.raises(GraphValidationError, match="min_inc=1"):
-        prepare_graph(load_graph_json(json.dumps(wire_bad_bounds)), prep_reg)
+    # Conflicting sizes must also fail in prep when bypassing the factories.
 
     with Graph() as g_bad:
         g_bad.declare_scalar_external("a3", vec3)
@@ -2891,6 +2916,37 @@ def test_strict_tagged_graph_wire_format_with_and_without_contracts(tmp_path: Pa
     assert g_no_contracts.to_dict()["externals"] == d_no["externals"]
 
 
+def test_obsolete_bounds_rejected_in_registry_and_saved_contracts(tmp_path: Path) -> None:
+    import json
+
+    from tapeout.registry import RegistryError, load_registry_schema
+
+    raw = _structural_registry_dict()
+    mod = _import_code(tmp_path, "param_contracts", generate_bundle(raw))
+    with Graph() as g:
+        x = mod.F64.external("x")
+        cfg = mod.AffineCfg(scale=1, offset=0, count=1, enabled=True)
+        x = mod.AffineRuntimeStruct(x=x, cfg=cfg)
+        x = mod.AffineStructConst(x=x, cfg=cfg)
+        g.add_output("out", mod.ScaleAndBias(x=x, scale=1, bias=0))
+
+    wire = json.loads(g.to_json())
+    for declarations, payload, load, error in (
+        ({n["name"]: n for n in raw["nodes"]}, raw, load_registry_schema, RegistryError),
+        (wire["contracts"]["nodes"], wire, load_graph_json, GraphLoadError),
+    ):
+        for declaration in (
+            declarations["ScaleAndBias"]["params"],
+            declarations["ScaleAndBias"]["nttp_params"][0],
+            declarations["AffineRuntimeStruct"]["params"]["fields"][0],
+            declarations["AffineStructConst"]["nttp_params"][0]["fields"][0],
+        ):
+            declaration["bounds"] = {}
+            with pytest.raises(error, match="bounds"):
+                load(json.dumps(payload))
+            del declaration["bounds"]
+
+
 def test_graph_wire_forbids_unknown_fields_and_accepts_contract_free_positive_control(
     tmp_path: Path,
 ) -> None:
@@ -3377,9 +3433,10 @@ def generated_outputs(
                 compute("Pack", x_port, block),
                 compute("Pair", x_port, out, block),
                 {**compute("Scale", x_port, out), "nttp_params": [n]},
+                {**compute("Flatten", matrix, flat, out, grid), "nttp_params": [n]},
                 {
-                    **compute("Flatten", matrix, flat, out, grid),
-                    "nttp_params": [{**n, "source": "inferred"}],
+                    **compute("Expand", x_port, {**block, "dims": ["n"]}),
+                    "nttp_params": [n],
                 },
             ],
         }
@@ -3433,6 +3490,35 @@ def test_foreign_rewrap_reports_ambient_graph_first(
     assert mod.F64(scalar.ref, foreign).value_type == scalar.value_type
     restored = Tensor(mod.F64, foreign, spec=tensor.spec)
     assert restored.element_value_type == tensor.element_value_type
+
+
+def test_output_dimensions_must_be_positive(generated_outputs: tuple[Any, NodeRegistry]) -> None:
+    import json
+
+    from tapeout.prep import ValueTypeInfo, prepare_graph
+
+    mod, registry = generated_outputs
+    with Graph() as g:
+        matrix = mod.Vec.external_tensor("matrix", (2, 3), n=0)
+        with pytest.raises(ValueError, match="flat.*invalid dimension 0"):
+            mod.Flatten(matrix)
+        x = mod.F64.external("x")
+        with pytest.raises(ValueError, match="block.*invalid dimension 0"):
+            mod.Expand(x=x, n=0)
+        expanded = mod.Expand(x=x, n=6)
+        assert expanded.shape == (6,)
+        g.add_output("expanded", expanded)
+
+    for source in (g, load_graph_json(g.to_json())):
+        validated = prepare_graph(source, registry, require_contracts=True).validated
+        assert validated.node_output_types[expanded.ref.node_id, "block"] == ValueTypeInfo(
+            "F64", (6,)
+        )
+
+    wire = json.loads(g.to_json())
+    wire["nodes"][expanded.ref.node_id]["nttp_args"]["n"]["value"] = 0
+    with pytest.raises(GraphValidationError, match="block.*invalid dimension 0"):
+        prepare_graph(load_graph_json(json.dumps(wire)), registry)
 
 
 @pytest.mark.parametrize("tensor_first", [False, True], ids=["scalar-first", "tensor-first"])
@@ -3596,7 +3682,6 @@ def test_output_scalar_and_event_scalar_recover_specialized_value_types(tmp_path
                         "name": "n",
                         "cpp_type": "std::size_t",
                         "type": "u64",
-                        "bounds": {"min_inc": 1},
                     }
                 ],
             },
@@ -3613,7 +3698,6 @@ def test_output_scalar_and_event_scalar_recover_specialized_value_types(tmp_path
                         "cpp_type": "std::size_t",
                         "type": "u64",
                         "source": "explicit",
-                        "bounds": {"min_inc": 1},
                     }
                 ],
                 "methods": [
@@ -3645,7 +3729,6 @@ def test_output_scalar_and_event_scalar_recover_specialized_value_types(tmp_path
                         "cpp_type": "std::size_t",
                         "type": "u64",
                         "source": "explicit",
-                        "bounds": {"min_inc": 1},
                     }
                 ],
                 "methods": [
@@ -3677,7 +3760,6 @@ def test_output_scalar_and_event_scalar_recover_specialized_value_types(tmp_path
                         "cpp_type": "std::size_t",
                         "type": "u64",
                         "source": "explicit",
-                        "bounds": {"min_inc": 1},
                     }
                 ],
                 "methods": [
@@ -3716,14 +3798,12 @@ def test_output_scalar_and_event_scalar_recover_specialized_value_types(tmp_path
                         "cpp_type": "std::size_t",
                         "type": "u64",
                         "source": "inferred",
-                        "bounds": {"min_inc": 1},
                     },
                     {
                         "name": "window",
                         "cpp_type": "std::size_t",
                         "type": "u64",
                         "source": "explicit",
-                        "bounds": {"min_inc": 1},
                     },
                 ],
                 "methods": [
@@ -3761,7 +3841,6 @@ def test_output_scalar_and_event_scalar_recover_specialized_value_types(tmp_path
                         "cpp_type": "std::size_t",
                         "type": "u64",
                         "source": "inferred",
-                        "bounds": {"min_inc": 1},
                     }
                 ],
                 "methods": [
@@ -4135,7 +4214,6 @@ def test_direct_scalar_rewrap_and_conflicting_explicit_type_rejection(tmp_path: 
                         "name": "n",
                         "cpp_type": "std::size_t",
                         "type": "u64",
-                        "bounds": {"min_inc": 1},
                     }
                 ],
             },
@@ -4152,7 +4230,6 @@ def test_direct_scalar_rewrap_and_conflicting_explicit_type_rejection(tmp_path: 
                         "cpp_type": "std::size_t",
                         "type": "u64",
                         "source": "explicit",
-                        "bounds": {"min_inc": 1},
                     }
                 ],
                 "methods": [
@@ -4184,7 +4261,6 @@ def test_direct_scalar_rewrap_and_conflicting_explicit_type_rejection(tmp_path: 
                         "cpp_type": "std::size_t",
                         "type": "u64",
                         "source": "explicit",
-                        "bounds": {"min_inc": 1},
                     }
                 ],
                 "methods": [
@@ -4216,14 +4292,12 @@ def test_direct_scalar_rewrap_and_conflicting_explicit_type_rejection(tmp_path: 
                         "cpp_type": "std::size_t",
                         "type": "u64",
                         "source": "inferred",
-                        "bounds": {"min_inc": 1},
                     },
                     {
                         "name": "window",
                         "cpp_type": "std::size_t",
                         "type": "u64",
                         "source": "explicit",
-                        "bounds": {"min_inc": 1},
                     },
                 ],
                 "methods": [

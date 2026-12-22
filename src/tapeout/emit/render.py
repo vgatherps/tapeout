@@ -33,7 +33,6 @@ from tapeout.registry import (
     StructuralValue,
     TypeSpec,
     ValueType,
-    coerce_structural_scalar,
     format_abi_type,
 )
 from tapeout.sort.types import NodeId
@@ -105,32 +104,6 @@ def _render_nttp_literal(spec: NttpParamSpec, val: StructuralValue) -> str:
             lit = _render_typed_integer(f.cpp_type, lit)
         inits.append(f".{fname} = {lit}")
     return f"{t}{{{', '.join(inits)}}}"
-
-
-_NTTP_BOUNDS_CPP_TYPE: dict[str, str] = {
-    "f64": "double",
-    "f32": "float",
-    "i64": "std::int64_t",
-    "u64": "std::uint64_t",
-    "bool": "bool",
-}
-
-
-def _render_nttp_bounds(spec: NttpParamSpec) -> str:
-    bound_t = _NTTP_BOUNDS_CPP_TYPE[spec.type]
-    bounds = spec.bounds
-    if bounds is None:
-        return f"tapeout::NttpBounds<{bound_t}>{{}}"
-    inits: list[str] = []
-    for attr in ("min_inc", "min_exc", "max_inc", "max_exc"):
-        val = getattr(bounds, attr)
-        if val is not None:
-            scalar = coerce_structural_scalar(
-                val, spec.type, context=f"NTTP parameter {spec.name!r} bound {attr}"
-            )
-            inits.append(f".has_{attr} = true")
-            inits.append(f".{attr} = {_render_scalar_literal(scalar)}")
-    return f"tapeout::NttpBounds<{bound_t}>{{{', '.join(inits)}}}"
 
 
 def _render_value_cpp_type(
@@ -298,12 +271,6 @@ class Render:
                     f"static_assert(tapeout::detail::verify_nttp_scalar_arg<"
                     f'{cpp_inst}, {p_idx}, "{np_spec.name}", "{np_spec.type}", '
                     f'{expected_cpp_t}>(), "{msg}");'
-                )
-                bounds_lit = _render_nttp_bounds(np_spec)
-                bmsg = f"{family_label}: parameter {p_idx} ({np_spec.name}) bounds mismatch"
-                checks.append(
-                    f"static_assert(tapeout::detail::verify_nttp_bounds<"
-                    f'{cpp_inst}, {p_idx}, {bounds_lit}>(), "{bmsg}");'
                 )
             else:
                 struct_cpp = cpp_type(np_spec.cpp_type)
