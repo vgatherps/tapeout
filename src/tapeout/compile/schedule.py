@@ -12,7 +12,6 @@ from tapeout.emit.bindings import Entry
 from tapeout.gather import GatherAllocationPlan, GatherCopy, plan_graph_gathers
 from tapeout.ir.nodes import (
     FieldAccess,
-    GraphNode,
     NodeCall,
     TensorGather,
     TensorIndex,
@@ -121,54 +120,46 @@ def immovable_for_emit(
     return frozenset(immovable)
 
 
-def _trace_upstream_instances(
-    nodes: Mapping[int, GraphNode],
-    start_links: Iterable[Link],
-) -> set[int]:
-    """Find construction dependencies through transparent views and gathers."""
-    upstream: set[int] = set()
-    visited_transparent: set[int] = set()
-    stack: list[Link] = list(start_links)
-    while stack:
-        link = stack.pop()
-        for ep in iter_link_endpoints(link):
-            if not isinstance(ep, OutputRef):
-                continue
-            target = nodes[ep.node_id]
-            if isinstance(target, NodeCall):
-                upstream.add(ep.node_id)
-            elif ep.node_id not in visited_transparent:
-                visited_transparent.add(ep.node_id)
-                stack.extend(iter_node_links(target))
-    return upstream
-
-
 def _compute_instance_order(validated: ValidatedGraph) -> tuple[int, ...]:
     """Construct live instances in dependency order, breaking ties by ascending ID."""
     nodes = validated.snapshot.nodes
-    in_degree = {nid: 0 for nid, node in nodes.items() if isinstance(node, NodeCall)}
-    dependents: dict[int, list[int]] = {nid: [] for nid in in_degree}
+    in_degree: dict[int, int] = {}
+    dependents: dict[int, list[int]] = defaultdict(list)
+    ready: list[int] = []
+    transparent: list[int] = []
 
-    for nid in in_degree:
-        node = nodes[nid]
-        deps = _trace_upstream_instances(nodes, iter_node_links(node))
-        deps.discard(nid)
-        in_degree[nid] = len(deps)
-        for dep in deps:
-            dependents[dep].append(nid)
+    def enqueue(nid: int) -> None:
+        if isinstance(nodes[nid], NodeCall):
+            heapq.heappush(ready, nid)
+        else:
+            transparent.append(nid)
 
-    ready = [nid for nid, deg in in_degree.items() if deg == 0]
-    heapq.heapify(ready)
+    # Construction depends on the entire gather, not just the slot read at runtime.
+    for nid, node in nodes.items():
+        degree = 0
+        for link in iter_node_links(node):
+            for ep in iter_link_endpoints(link):
+                if isinstance(ep, OutputRef):
+                    dependents[ep.node_id].append(nid)
+                    degree += 1
+        in_degree[nid] = degree
+        if not degree:
+            enqueue(nid)
+
     order: list[int] = []
-    while ready:
-        nid = heapq.heappop(ready)
-        order.append(nid)
-        for dep in dependents[nid]:
+    while transparent or ready:
+        # Expose every ready instance before choosing the smallest instance ID.
+        if transparent:
+            nid = transparent.pop()
+        else:
+            nid = heapq.heappop(ready)
+            order.append(nid)
+        for dep in dependents.get(nid, ()):
             in_degree[dep] -= 1
-            if in_degree[dep] == 0:
-                heapq.heappush(ready, dep)
+            if not in_degree[dep]:
+                enqueue(dep)
 
-    if len(order) != len(in_degree):
+    if any(in_degree.values()):
         raise ValueError("cycle detected while computing construction order")
     return tuple(order)
 

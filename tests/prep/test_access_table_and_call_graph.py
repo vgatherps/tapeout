@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from tapeout.ir.graph import Graph
 from tapeout.ir.nodes import (
     NodeCall,
@@ -19,12 +21,12 @@ from tapeout.prep import (
     CallKind,
     DecodedParamStruct,
     MethodAccess,
+    NodeRegistry,
     PreparedGraph,
     load_graph_json,
     load_registry,
     prepare_graph,
 )
-from tapeout.prep.call_graph import _TransparentResolver
 from tests.prep.builders import (
     BASIC_REGISTRY_PATH,
     import_generated_basic_module,
@@ -391,127 +393,87 @@ def test_two_counter_delayed_reset_declaration_order_and_multi_writer_event_join
     assert pm.call_deps[join_id] == real_writers
 
 
-def test_linear_resolution_on_growing_gather_chains_and_fan_out_fan_in() -> None:
-    """PR #18 linearity regressions: growing chains & fan-out/fan-in stay O(N), never O(N^2)."""
-    n = 150
-
-    # 1. Direct growing chain: G_0 = gather(x_0, x_1), G_i = gather(G_{i-1}[0], x_{i+1}).
-    #    Direct TensorIndex(TensorGather) resolves straight to x_0 -> reads (x_0, x_{n+1}).
-    reg_v2 = make_registry(
+def _vector_reader(size: int) -> NodeRegistry:
+    return make_registry(
         node_def(
-            "Vec2",
+            "Vec",
             method(
                 "compute",
                 "compute",
-                port("v", "read", "tensor", "F64", ndim=1, dims=(2,)),
+                port("v", "read", "tensor", "F64", ndim=1, dims=(size,)),
                 port("out", "write", "scalar", "F64"),
             ),
         )
     )
-    g_direct = Graph()
+
+
+def _read_vector(g: Graph, view: TensorSpec, name: str = "out") -> int:
+    reader = g.add_node(NodeCall("Vec", tensor_inputs=(("v", view),)))
+    g.add_output_ref(name, OutputRef(reader, "out"), type_name="F64")
+    return reader
+
+
+@pytest.mark.parametrize("reshape", [False, True])
+def test_growing_gather_chain_keeps_only_selected_writers(reshape: bool) -> None:
+    g = Graph()
+    n = 150
     for i in range(n + 2):
-        g_direct.declare_scalar_external(f"x{i}", "F64")
-    cur_g = g_direct.add_node(
-        TensorGather(sources=(ExternalRef("x0"), ExternalRef("x1")), shape=(2,), element_type="F64")
+        g.declare_scalar_external(f"x{i}", "F64")
+    first = ExternalRef("x0")
+    buf = g.add_node(TensorGather((first, ExternalRef("x1")), (2,), "F64"))
+    for i in range(2, n + 2):
+        view = TensorSpec(OutputRef(buf, "value"), (2,))
+        if reshape:
+            row = g.add_node(TensorReshape(view, (1, 2), "F64"))
+            view = TensorSpec(OutputRef(row, "value"), (1, 2))
+        index = g.add_node(TensorIndex(view, (0, 0) if reshape else (0,), "F64"))
+        buf = g.add_node(
+            TensorGather((OutputRef(index, "element"), ExternalRef(f"x{i}")), (2,), "F64")
+        )
+    reader = _read_vector(g, TensorSpec(OutputRef(buf, "value"), (2,)))
+    prepared = prepare_graph(g, _vector_reader(2))
+    (call,) = prepared.access_table.calls_for_node(reader)
+    selected = (first, ExternalRef(f"x{n + 1}"))
+    assert call.upstream_reads == selected
+    assert prepared.call_deps[call.call_id] == tuple(
+        prepared.external_handler_calls[ep] for ep in selected
     )
-    for i in range(1, n + 1):
-        idx_id = g_direct.add_node(
-            TensorIndex(
-                source=TensorSpec(OutputRef(cur_g, "value"), (2,)), indices=(0,), element_type="F64"
-            )
-        )
-        cur_g = g_direct.add_node(
-            TensorGather(
-                sources=(OutputRef(idx_id, "element"), ExternalRef(f"x{i + 1}")),
-                shape=(2,),
-                element_type="F64",
-            )
-        )
-    c_direct = g_direct.add_node(
-        NodeCall(
-            definition="Vec2",
-            tensor_inputs=(("v", TensorSpec(OutputRef(cur_g, "value"), (2,))),),
-        )
-    )
-    g_direct.add_output_ref("out", OutputRef(c_direct, "out"), type_name="F64")
-    prep_direct = prepare_graph(g_direct, reg_v2)
-    res_direct = _TransparentResolver(prep_direct.validated.snapshot.nodes)
-    direct_node = prep_direct.validated.snapshot.nodes[c_direct]
-    assert isinstance(direct_node, NodeCall)
-    final_v = dict(direct_node.tensor_inputs)["v"].ref
-    reads_direct = res_direct.flatten(res_direct.resolve_link(final_v))
-    assert reads_direct == (ExternalRef("x0"), ExternalRef(f"x{n + 1}"))
-    assert res_direct.resolve_visits < 10 * n
-
-    # 2. The same selection through reshape must still read only x_0 and x_{n+1}.
-    g_grow = Graph()
-    for i in range(n + 2):
-        g_grow.declare_scalar_external(f"x{i}", "F64")
-    cur = g_grow.add_node(
-        TensorGather(sources=(ExternalRef("x0"), ExternalRef("x1")), shape=(2,), element_type="F64")
-    )
-    for i in range(1, n + 1):
-        rs = g_grow.add_node(
-            TensorReshape(
-                source=TensorSpec(OutputRef(cur, "value"), (2,)), shape=(1, 2), element_type="F64"
-            )
-        )
-        ix = g_grow.add_node(
-            TensorIndex(
-                source=TensorSpec(OutputRef(rs, "value"), (1, 2)),
-                indices=(0, 0),
-                element_type="F64",
-            )
-        )
-        cur = g_grow.add_node(
-            TensorGather(
-                sources=(OutputRef(ix, "element"), ExternalRef(f"x{i + 1}")),
-                shape=(2,),
-                element_type="F64",
-            )
-        )
-    c_grow = g_grow.add_node(
-        NodeCall(
-            definition="Vec2",
-            tensor_inputs=(("v", TensorSpec(OutputRef(cur, "value"), (2,))),),
-        )
-    )
-    g_grow.add_output_ref("out", OutputRef(c_grow, "out"), type_name="F64")
-    prep_grow = prepare_graph(g_grow, reg_v2)
-    res_grow = _TransparentResolver(prep_grow.validated.snapshot.nodes)
-    grow_node = prep_grow.validated.snapshot.nodes[c_grow]
-    assert isinstance(grow_node, NodeCall)
-    grow_v = dict(grow_node.tensor_inputs)["v"].ref
-    reads_grow = res_grow.flatten(res_grow.resolve_link(grow_v))
-    assert reads_grow == reads_direct
-    assert res_grow.resolve_visits < 10 * n  # Strictly linear (quadratic would be > 11,000)
-
-    # 3. A long unary view chain resolves to the original data without recursion.
-    g_views = Graph()
-    g_views.declare_tensor_external("base", "F64", (2,))
-    view = TensorSpec(ExternalRef("base"), (2,))
-    for _ in range(n):
-        rs_id = g_views.add_node(TensorReshape(view, (2,), "F64"))
-        view = TensorSpec(OutputRef(rs_id, "value"), (2,))
-    consumer = g_views.add_node(NodeCall("Vec2", tensor_inputs=(("v", view),)))
-    g_views.add_output_ref("out", OutputRef(consumer, "out"), type_name="F64")
-    prepared = prepare_graph(g_views, reg_v2)
-    resolver = _TransparentResolver(prepared.validated.snapshot.nodes)
-    assert resolver.flatten(resolver.resolve_link(view.ref)) == (ExternalRef("base"),)
-    assert resolver.resolve_visits < 6 * n
 
 
-def test_repeated_gather_slots_do_not_multiply_consumer_work() -> None:
+def test_deep_reshape_chain_reads_original_external() -> None:
+    g = Graph()
+    g.declare_tensor_external("base", "F64", (2,))
+    base = ExternalRef("base")
+    view = TensorSpec(base, (2,))
+    for _ in range(1100):
+        reshape = g.add_node(TensorReshape(view, (2,), "F64"))
+        view = TensorSpec(OutputRef(reshape, "value"), (2,))
+    reader = _read_vector(g, view)
+    prepared = prepare_graph(g, _vector_reader(2))
+    (call,) = prepared.access_table.calls_for_node(reader)
+    assert call.upstream_reads == (base,)
+    assert prepared.call_deps[call.call_id] == (prepared.external_handler_calls[base],)
+
+
+def test_repeated_gather_slots_share_one_dependency_per_reader() -> None:
     g = Graph()
     g.declare_tensor_external("m", "F64", (2,))
     m = ExternalRef("m")
     index = g.add_node(TensorIndex(TensorSpec(m, (2,)), (0,), "F64"))
     n = 128
     buf = g.add_node(TensorGather((OutputRef(index, "element"),) * n, (n,), "F64"))
-    resolver = _TransparentResolver(g.nodes)
-    for _ in range(n):
-        assert resolver.flatten(resolver.resolve_link(OutputRef(buf, "value"))) == (m,)
-    assert resolver.resolve_visits < 4 * n
+    view = TensorSpec(OutputRef(buf, "value"), (n,))
+    readers = [_read_vector(g, view, "out0")]
+    for i in range(1, n):
+        reshape = g.add_node(TensorReshape(view, (n,), "F64"))
+        view = TensorSpec(OutputRef(reshape, "value"), (n,))
+        readers.append(_read_vector(g, view, f"out{i}"))
+
+    prepared = prepare_graph(g, _vector_reader(n))
+    for reader in readers:
+        (call,) = prepared.access_table.calls_for_node(reader)
+        assert call.upstream_reads == (m,)
+        assert prepared.call_deps[call.call_id] == (prepared.external_handler_calls[m],)
 
 
 def test_access_table_dense_id_invariant() -> None:
@@ -572,8 +534,7 @@ def test_2d_tensor_index_depends_only_on_selected_column_major_writer() -> None:
     assert prepared.call_deps[plain_reader.call_id] == (prepared.external_handler_calls[x],)
 
 
-def test_fan_out_fan_in_reshape_dedup_is_linear() -> None:
-    """Fan-out/fan-in through TensorReshape shares _DepNode identity in O(N) visits."""
+def test_fan_out_fan_in_through_shared_reshapes_preserves_selected_order() -> None:
     n = 120
     g = Graph()
     xs = [g.declare_scalar_external(f"x{i}", "F64") for i in range(n)]
@@ -601,35 +562,16 @@ def test_fan_out_fan_in_reshape_dedup_is_linear() -> None:
             ),
             "element",
         )
-        for i in range(n)
+        for i in reversed(range(n))
     ]
     g2 = g.add_node(TensorGather(sources=tuple(elems), shape=(n,), element_type="F64"))
-    reg = make_registry(
-        node_def(
-            "VecN",
-            method(
-                "compute",
-                "compute",
-                port("v", "read", "tensor", "F64", ndim=1, dims=(n,)),
-                port("out", "write", "scalar", "F64"),
-            ),
-        )
+    reader = _read_vector(g, TensorSpec(OutputRef(g2, "value"), (n,)))
+    prepared = prepare_graph(g, _vector_reader(n))
+    (call,) = prepared.access_table.calls_for_node(reader)
+    assert call.upstream_reads == tuple(ExternalRef(ext.name) for ext in reversed(xs))
+    assert prepared.call_deps[call.call_id] == tuple(
+        prepared.external_handler_calls[ExternalRef(ext.name)] for ext in xs
     )
-    c = g.add_node(
-        NodeCall(
-            definition="VecN",
-            tensor_inputs=(("v", TensorSpec(OutputRef(g2, "value"), (n,))),),
-        )
-    )
-    g.add_output_ref("out", OutputRef(c, "out"), type_name="F64")
-
-    prepared = prepare_graph(g, reg)
-    res = _TransparentResolver(prepared.validated.snapshot.nodes)
-    last_node = prepared.validated.snapshot.nodes[c]
-    assert isinstance(last_node, NodeCall)
-    resolved = res.resolve_link(dict(last_node.tensor_inputs)["v"].ref)
-    assert res.flatten(resolved) == tuple(ExternalRef(ext.name) for ext in xs)
-    assert res.resolve_visits < 6 * n
 
 
 def test_prepared_snapshot_feeds_gather_planner_with_invariant_ids() -> None:

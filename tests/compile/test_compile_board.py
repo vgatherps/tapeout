@@ -3,19 +3,27 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from tapeout.compile import compile_board, export_params_json, lower_board
+from tapeout.emit import BufferRef, Copy, Ref, emit_board
 from tapeout.ir.graph import Graph
 from tapeout.ir.nodes import (
+    DimRange,
     ExternalDecl,
     FieldAccess,
     NodeCall,
     OutputDecl,
     TensorGather,
     TensorIndex,
+    TensorReshape,
+    TensorSlice,
     TensorSpec,
+    TensorTranspose,
 )
 from tapeout.ir.refs import EventRef, ExternalRef, OutputRef
 from tapeout.prep import DecodedParamStruct, GraphSnapshot, load_graph_json
@@ -23,7 +31,7 @@ from tapeout.registry import RegistrySpec, StructuralScalar, load_registry_schem
 from tapeout.types import Tensor
 from tests.emit import REGISTRY_PATH
 from tests.emit.server import Server, build_server
-from tests.prep.builders import import_generated_basic_module
+from tests.prep.builders import import_generated_basic_module, make_registry, method, node_def, port
 
 
 def _registry_with_constant_f64() -> RegistrySpec:
@@ -353,6 +361,99 @@ def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) 
         ({"cmd": "set_external", "name": "books", "value": [book]}, {"status": "error"}),
         ({"cmd": "set_external", "name": "books", "value": [book, {}]}, {"status": "error"}),
         (snapshot, {"data": books}),  # No partial write if the second BBO fails to decode.
+    )
+
+
+def test_public_board_paths_reject_invalid_physical_bindings() -> None:
+    read = port("x", "read", "scalar", "F64")
+    write = port("out", "write", "scalar", "F64")
+    registry = make_registry(
+        node_def("Compute", method("compute", "compute", read, write)),
+        node_def("Seed", method("init", "init", read)),
+    )
+    g = Graph()
+    g.declare_scalar_external("x", "F64")
+    producer = g.add_node(NodeCall("Compute", inputs=(("x", ExternalRef("x")),)))
+    computed = OutputRef(producer, "out")
+    g.add_output_ref("value", computed, type_name="F64")
+    seed = g.add_node(NodeCall("Seed", inputs=(("x", computed),)))
+
+    # The types match, but compute has not run when Seed initializes.
+    with pytest.raises(ValueError, match="without an initializing writer"):
+        lower_board(g, registry, extra_roots=(seed,))
+    with pytest.raises(ValueError, match="without an initializing writer"):
+        compile_board(load_graph_json(g.to_json()), registry.spec, extra_roots=(seed,))
+
+    # Without the extra root the consumer is dead. An independently supplied spec
+    # must still be checked if a caller tries to index the scalar output.
+    spec = lower_board(g, registry)
+    with pytest.raises(ValueError, match="invalid element index"):
+        emit_board(registry.spec, replace(spec, outputs={"value": Ref(computed, 0)}))
+
+
+def test_native_indexed_views_keep_physical_slots_and_projected_fields(tmp_path: Path) -> None:
+    books, other = ExternalRef("books"), ExternalRef("other")
+    pulse = OutputRef(1, "pulse")
+    selected = OutputRef(2, "element")
+    last, unrelated = OutputRef(7, "last"), OutputRef(8, "last")
+    flattened = TensorSpec(OutputRef(3, "value"), (4,))
+    snap = GraphSnapshot(
+        externals=(ExternalDecl("books", "BBO", (2, 3)), ExternalDecl("other", "F64")),
+        nodes={
+            # inner.T[1:, :].reshape(4) selects physical slots [2, 4, 3, 5].
+            0: TensorGather((selected, OutputRef(13, "element")), (2,), "F64"),
+            1: NodeCall("Pulse", inputs=(("input", selected),)),
+            2: TensorIndex(flattened, (1,), "F64"),
+            3: TensorReshape(TensorSpec(OutputRef(4, "value"), (2, 2)), (4,), "F64"),
+            4: TensorSlice(
+                TensorSpec(OutputRef(5, "value"), (3, 2)),
+                (DimRange(1, 3), DimRange(0, 2)), (2, 2), "F64",
+            ),
+            5: TensorTranspose(TensorSpec(OutputRef(6, "value"), (2, 3)), (1, 0), (3, 2), "F64"),
+            6: TensorGather(
+                (unrelated, unrelated, unrelated, last, last, unrelated), (2, 3), "F64"
+            ),
+            7: NodeCall("EventLogger", events=(("log", EventRef(books, OutputRef(9, "field"))),)),
+            8: NodeCall("EventLogger", events=(("log", EventRef(other, other)),)),
+            9: FieldAccess(OutputRef(10, "field"), "price", "F64"),
+            10: FieldAccess(OutputRef(11, "element"), "bid", "Level"),
+            11: TensorIndex(TensorSpec(OutputRef(12, "value"), (3, 2)), (2, 0), "BBO"),
+            12: TensorTranspose(TensorSpec(books, (2, 3)), (1, 0), (3, 2), "BBO"),
+            13: TensorIndex(flattened, (2,), "F64"),
+        },
+        tags={nid: frozenset() for nid in range(14)},
+        unique_names={},
+        outputs=(
+            OutputDecl("pair", OutputRef(0, "value"), "F64", (2,)),
+            OutputDecl("selected", selected, "F64"),
+            OutputDecl("positive", EventRef(pulse, pulse), "Unit"),
+        ),
+        trigger_groups=(("other_only", ("other",)),),
+    )
+    registry = load_registry_schema(REGISTRY_PATH)
+    spec = lower_board(snap, registry)
+    assert spec.outputs["selected"] == Ref(BufferRef(6), 4)
+    assert spec.instances[7].reads["log"] == Ref(books, 4, ("bid", "price"))
+    assert Copy(Ref(BufferRef(6), 4), Ref(BufferRef(0), 0)) in spec.calls.values()
+    assert Copy(Ref(BufferRef(6), 3), Ref(BufferRef(0), 1)) in spec.calls.values()
+
+    bundle = compile_board(snap, registry)
+    run = build_server(tmp_path, bundle, main=Path(__file__).with_name("book_server.cpp"))
+    book = {"bid": {"price": 41.25, "size": 5}, "ask": {"price": 42, "size": 7}}
+    data = [None, None, None, None, book, None]
+    pair = {"cmd": "get_output", "name": "pair"}
+    positive = {"cmd": "get_event", "name": "positive"}
+    check_transcript(
+        run,
+        ({"cmd": "set_external", "name": "books", "value": data}, {}),
+        ({"cmd": "call_main_only"}, {}),
+        ({"cmd": "get_output", "name": "selected"}, {"data": 41.25}),
+        (pair, {"data": [41.25, 41.25]}),
+        (positive, {"data": None, "fired": True}),
+        ({"cmd": "set_external", "name": "other", "value": 99}, {}),
+        ({"cmd": "call_group_main_only", "name": "other_only"}, {}),
+        (positive, {"data": None, "fired": False}),
+        (pair, {"data": [41.25, 41.25]}),
     )
 
 
