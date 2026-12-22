@@ -35,6 +35,14 @@ tapeout_compile_fail(finite_math "tapeout: NaN is the invalid value of double an
 
 tapeout_doctest(name_test)
 
+tapeout_doctest(tensor_test)
+tapeout_compile_fail(tensor_zero_length "tapeout: a vector length must be positive")
+tapeout_compile_fail(tensor_zero_rows "tapeout: matrix dimensions must be positive")
+tapeout_compile_fail(tensor_zero_cols "tapeout: matrix dimensions must be positive")
+tapeout_compile_fail(tensor_too_large "tapeout: fixed matrix is too large to address")
+tapeout_compile_fail(tensor_size_overflow "tapeout: fixed matrix is too large to address")
+tapeout_compile_fail(tensor_drop_const "no viable conversion from .*Vector<const double.* to .*Vector<double")
+
 tapeout_doctest(port_test)
 add_test(NAME ephemeral_abi
     COMMAND ${CMAKE_COMMAND} "-DCOMMAND=${TAPEOUT_CF_COMMAND}" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/ephemeral_probe.cpp"
@@ -167,6 +175,12 @@ function(tapeout_expect_output name)
         COMMAND ${CMAKE_COMMAND} "-DPROGRAM=$<TARGET_FILE:${name}>" ${ARGN}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/expect_program_output.cmake)
 endfunction()
+
+add_executable(tensor_bounds tensor_bounds.cpp)
+target_link_libraries(tensor_bounds PRIVATE tapeout_headers)
+target_compile_options(tensor_bounds PRIVATE -UNDEBUG)
+tapeout_test_target(tensor_bounds)
+tapeout_expect_output(tensor_bounds -DEXIT=23 "-DSTDERR_CONTAINS=tensor.hpp$<SEMICOLON>i < size()")
 
 tapeout_dump_program(dump_test_registry tapeout_test_nodes)
 tapeout_expect_output(dump_test_registry -DEXIT=0 "-DSTDOUT_FILE=${TAPEOUT_GOLDEN_REGISTRY}" -DSTDERR_EMPTY=ON)

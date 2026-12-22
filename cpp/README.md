@@ -28,6 +28,8 @@ The host checks scalar versus buffer and compares C++ RTTI names, so `Vec<5>` ca
 - Bind plain values with `output<T>` or `output_buffer<T>` and events with `event<T>` or `event_buffer<T>`. A mismatched binding throws. Only event views have `fired()`. Pass an event view to code expecting a plain view to read just the payload.
 - Read event flags before calling `board.cleanup()`. The next mark or group call also performs pending cleanup. A failed group throws without rolling back state.
 
+Use [`Vector` or `Matrix`](include/tapeout/tensor.hpp) to index a flat buffer without copying it. For a column-major buffer with two rows, `tapeout::Matrix<const double, 2> m{p, cols}` takes only the column count after the pointer. `m.col(c)` is contiguous. `m.row(r)` steps by two elements at a time. See the [view tests](tests/tensor_test.cpp).
+
 `board.name()`, `inputs()`, `outputs()` and `groups()` borrow the [C++20 descriptor](include/tapeout/board_abi.hpp). A port lists its registry type, C++ RTTI name, element count (zero for scalars) and whether the output is an event. Type arguments follow declaration order: a `Matrix<Rows, Cols>` with three rows and five columns reports `Matrix<3,5>` for both scalars and buffers. Creation and group errors throw `std::runtime_error`. Only the exported symbol names use C linkage.
 
 See the [downstream CMake application](../tests/emit/test_cmake.py) and [library lifetime tests](../tests/emit/test_loader.py).
