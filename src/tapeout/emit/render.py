@@ -394,7 +394,7 @@ class Render:
         for i, node in self.bound.nodes.items():
             for method in node.methods:
                 for port in method.ports:
-                    if port.kind == "event":
+                    if port.access == "write" and port.is_event:
                         flags.setdefault(OutputRef(i, port.name), len(flags))
         return flags
 
@@ -485,7 +485,7 @@ class Render:
             op = self.spec.calls[call]
             if isinstance(op, Method):
                 for port in self.bound.methods[call].ports:
-                    if port.kind == "event":
+                    if port.access == "write" and port.is_event:
                         flags.add(self.flag(OutputRef(op.instance, port.name)))
         return sorted(flags)
 
@@ -548,7 +548,7 @@ class Render:
             elif port.access == "write":
                 root = OutputRef(i, port.name)
                 value = self.value(Ref(root), entry, write=True)
-                if port.kind == "event":
+                if port.is_event:
                     value += f", {self.flag(root)}"
             else:
                 ref = instance.reads[port.name]

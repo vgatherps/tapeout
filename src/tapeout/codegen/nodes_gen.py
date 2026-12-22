@@ -9,6 +9,7 @@ from typing import Any
 from tapeout.codegen.params_gen import PARAM_PYTHON_TYPE
 from tapeout.codegen.registry import (
     NodeSpec,
+    PortSpec,
     RegistrySpec,
     ResolvedNodePorts,
     docstring_literal,
@@ -33,6 +34,14 @@ def _format_literal(obj: Any, *, indent: int = 0) -> str:
 
 def _outputs_class_name(node_name: str) -> str:
     return f"{node_name}Outputs"
+
+
+def _output_type(port: PortSpec, element: str) -> str:
+    if port.is_tensor:
+        assert port.dims is not None
+        link = ", _to.Event" if port.is_event else ""
+        return f"_to.Tensor{len(port.dims)}D[{element}{link}]"
+    return f"{element}[_to.Event]" if port.is_event else element
 
 
 def node_needs_family_resolution(node: NodeSpec, ports: ResolvedNodePorts) -> bool:
@@ -116,38 +125,27 @@ def render_node_block(
         ]
         for out in ports.outputs:
             py_t = type_py_names[out.type]
-            if out.kind == "event":
-                cls_lines.extend(
-                    [
-                        "",
-                        "    @_to_b.property",
-                        f"    def {out.name}(self) -> {py_t}[_to.Event]:",
-                        f"        return self._cached_event_scalar({out.name!r}, {py_t})",
-                    ]
-                )
-            elif out.kind == "tensor":
+            cls_lines.extend(
+                [
+                    "",
+                    "    @_to_b.property",
+                    f"    def {out.name}(self) -> {_output_type(out, py_t)}:",
+                ]
+            )
+            if out.is_tensor:
                 assert out.dims is not None
-                tensor_type = f"_to.Tensor{len(out.dims)}D[{py_t}]"
+                helper = "_cached_event_tensor" if out.is_event else "_cached_tensor"
                 cls_lines.extend(
                     [
-                        "",
-                        "    @_to_b.property",
-                        f"    def {out.name}(self) -> {tensor_type}:",
                         "        assert self._port_shapes is not None",
                         f"        _to_shape = self._port_shapes[{out.name!r}]",
                         f"        assert _to_b.len(_to_shape) == {len(out.dims)}",
-                        f"        return self._cached_tensor({out.name!r}, {py_t}, _to_shape)",
+                        f"        return self.{helper}({out.name!r}, {py_t}, _to_shape)",
                     ]
                 )
             else:
-                cls_lines.extend(
-                    [
-                        "",
-                        "    @_to_b.property",
-                        f"    def {out.name}(self) -> {py_t}:",
-                        f"        return self._cached_scalar({out.name!r}, {py_t})",
-                    ]
-                )
+                helper = "_cached_event_scalar" if out.is_event else "_cached_scalar"
+                cls_lines.append(f"        return self.{helper}({out.name!r}, {py_t})")
         blocks.append("\n".join(cls_lines))
 
     arg_params: list[str] = []
@@ -181,14 +179,7 @@ def render_node_block(
         ret_type = "_to.NodeOutputs"
     elif len(ports.outputs) == 1:
         only = ports.outputs[0]
-        py_t = type_py_names[only.type]
-        if only.kind == "event":
-            ret_type = f"{py_t}[_to.Event]"
-        elif only.kind == "tensor":
-            assert only.dims is not None
-            ret_type = f"_to.Tensor{len(only.dims)}D[{py_t}]"
-        else:
-            ret_type = py_t
+        ret_type = _output_type(only, type_py_names[only.type])
     else:
         ret_type = _outputs_class_name(node.name)
 
@@ -362,15 +353,15 @@ def render_node_block(
     elif len(ports.outputs) == 1:
         only = ports.outputs[0]
         py_t = type_py_names[only.type]
-        if only.kind == "tensor":
+        if only.is_tensor:
             assert only.dims is not None
+            helper = "_to_rt.event_tensor" if only.is_event else "_to_rt.output_tensor"
             fn_lines.append(f"    assert _to_b.len(_to_shape_0) == {len(only.dims)}")
             fn_lines.append(
-                f"    return _to_rt.output_tensor(_to_g, _to_nid, {only.name!r}, {py_t}, "
-                "_to_shape_0)"
+                f"    return {helper}(_to_g, _to_nid, {only.name!r}, {py_t}, _to_shape_0)"
             )
         else:
-            helper = "_to.event_scalar" if only.kind == "event" else "_to.output_scalar"
+            helper = "_to.event_scalar" if only.is_event else "_to.output_scalar"
             fn_lines.append(f"    return {helper}(_to_g, _to_nid, {only.name!r}, {py_t})")
     elif tensor_outputs:
         fn_lines.extend(

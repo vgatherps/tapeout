@@ -243,7 +243,6 @@ public:
 
 template <class T>
 class EventOutPort {
-    static_assert(!Tensor<T>, "tapeout: EventOut does not support tensors");
     static_assert(ValueType<T>,
                   "tapeout: a port value type needs a ValueSpec specialization (see tapeout::ValueType in value.hpp)");
 
@@ -258,6 +257,26 @@ public:
 
 private:
     T& payload_;
+    bool& trigger_;
+};
+
+template <Tensor V>
+class EventOutPort<V> : public TensorPort<V, false> {
+    using Base = TensorPort<V, false>;
+    using T = typename TensorTraits<V>::element;
+
+public:
+    constexpr explicit EventOutPort(T* data, bool& trigger) noexcept
+        requires std::constructible_from<Base, T*> : Base(data), trigger_(trigger) {}
+    constexpr explicit EventOutPort(T* data, std::size_t size, bool& trigger) noexcept
+        requires std::constructible_from<Base, T*, std::size_t> : Base(data, size), trigger_(trigger) {}
+    constexpr explicit EventOutPort(T* data, std::size_t rows, std::size_t cols, bool& trigger) noexcept
+        requires std::constructible_from<Base, T*, std::size_t, std::size_t>
+        : Base(data, rows, cols), trigger_(trigger) {}
+
+    constexpr void trigger() noexcept { trigger_ = true; }
+
+private:
     bool& trigger_;
 };
 

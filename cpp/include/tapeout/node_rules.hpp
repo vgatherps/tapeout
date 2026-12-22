@@ -23,7 +23,7 @@
 namespace tapeout {
 
 enum class PortAccess { read, write };
-enum class PortKind { scalar, tensor, event_payload, event_tensor_payload, event, param };
+enum class PortKind { scalar, tensor, event_payload, event_tensor_payload, event, event_tensor, param };
 
 namespace detail {
 
@@ -99,7 +99,8 @@ template <class T, FixedString Name>
 struct port_traits<EventIn<T, Name>>
     : PortInfo<T, PortAccess::read, Tensor<T> ? PortKind::event_tensor_payload : PortKind::event_payload> {};
 template <class T, FixedString Name>
-struct port_traits<EventOut<T, Name>> : PortInfo<T, PortAccess::write, PortKind::event> {};
+struct port_traits<EventOut<T, Name>>
+    : PortInfo<T, PortAccess::write, Tensor<T> ? PortKind::event_tensor : PortKind::event> {};
 template <class T, FixedString Name>
 struct port_traits<Param<T, Name>> : PortInfo<T, PortAccess::read, PortKind::param> {};
 

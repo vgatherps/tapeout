@@ -15,6 +15,7 @@
 
 using overloads::Sample;
 using tapeout::EventIn;
+using tapeout::EventOut;
 using tapeout::In;
 using tapeout::Matrix;
 using tapeout::Out;
@@ -77,6 +78,24 @@ TEST_CASE("Tensor handlers leave unwritten elements alone") {
     CHECK(result[0] == first);
     CHECK(result.valid_ref(1) == nullptr);
     CHECK(result[2] == last);
+}
+
+TEST_CASE("Tensor events take dynamic sizes before the flag and only fire on trigger") {
+    bool fired = false;
+    double values[]{1, 2, 3, 4, 5, 6};
+    EventOut<Vector<double>, "v"> v{values, 6, fired};
+    EventOut<Matrix<double, 2>, "m"> m{values, 3, fired};
+    EventOut<Matrix<double>, "out"> out{values, 2, 3, fired};
+    CHECK(out.rows() == 2);
+    CHECK(out.cols() == 3);
+    out.row(1)[2] = 9;
+    CHECK(m.col(2)[1] == 9);
+    CHECK(v[5] == 9);
+    v.invalidate();
+    CHECK_FALSE(tapeout::Value<double>::is_valid(out(1, 2)));
+    CHECK_FALSE(fired);
+    out.trigger();
+    CHECK(fired);
 }
 
 TEST_CASE("Matrix ports share column-major storage and inputs are read-only") {

@@ -9,6 +9,7 @@
 namespace tapeout_test {
 
 using tapeout::EventIn;
+using tapeout::EventOut;
 using tapeout::In;
 using tapeout::Matrix;
 using tapeout::Out;
@@ -55,6 +56,26 @@ struct RollingTensor {
         next = (next + 1) % Window;
     }
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, RollingTensor, on_x)>;
+};
+
+template <std::size_t N>
+struct BarBuilder {
+    static void on_trade(EventIn<Vector<double, N>, "trade"> trade, EventOut<Vector<double, N>, "bar"> bar) {
+        for (std::size_t i = 0; i < N; ++i) bar[i] = trade[i];
+        if (trade[0] > 0) bar.trigger();
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, BarBuilder, on_trade)>;
+};
+
+struct Quote {
+    static void compute(In<double, "price"> price, Out<double, "mid"> mid,
+                        EventOut<Matrix<double, 2, 1>, "book"> book) {
+        mid.set(*price);
+        book(0, 0) = *price - 1;
+        book(1, 0) = *price + 1;
+        book.trigger();
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Quote, compute)>;
 };
 
 struct Snapshot {
@@ -158,6 +179,8 @@ TAPEOUT_TEMPLATE(tapeout_test::TensorWindowSum, "nodes/tensors.hpp", tapeout::Nt
                  tapeout::Nttp<std::size_t, "window">);
 TAPEOUT_TEMPLATE(tapeout_test::RollingTensor, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">,
                  tapeout::Nttp<std::size_t, "window">);
+TAPEOUT_TEMPLATE(tapeout_test::BarBuilder, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">);
+TAPEOUT_TYPE(tapeout_test::Quote, "nodes/tensors.hpp");
 TAPEOUT_TYPE(tapeout_test::Snapshot, "nodes/tensors.hpp");
 TAPEOUT_TYPE(tapeout_test::ScalarSnapshot, "nodes/tensors.hpp");
 TAPEOUT_TYPE(tapeout_test::Sum, "nodes/tensors.hpp");

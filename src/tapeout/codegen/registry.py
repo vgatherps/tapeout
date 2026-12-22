@@ -202,12 +202,7 @@ def _register_write_port(
     port: PortSpec,
     outputs: dict[str, PortSpec],
 ) -> None:
-    if port.kind not in ("scalar", "event", "tensor"):
-        raise ValueError(
-            f"node '{node.name}' write port '{port.name}' has unsupported codegen "
-            f"kind {port.kind!r}"
-        )
-    if port.kind == "tensor" and (port.dims is None or any(d is None for d in port.dims)):
+    if port.is_tensor and (port.dims is None or any(d is None for d in port.dims)):
         raise ValueError(
             f"node '{node.name}' tensor output port '{port.name}' must declare complete "
             f"concrete or symbolic dims without wildcards, got dims={port.dims!r}"

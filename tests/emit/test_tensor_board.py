@@ -23,7 +23,7 @@ from tests.emit import (
     compile_cpp,
     dump_registry,
 )
-from tests.emit.server import build_server
+from tests.emit.server import Server, build_server
 from tests.test_codegen import _import_module_from_path
 
 
@@ -38,6 +38,8 @@ def registry_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 tapeout::RegisterFamily<tapeout_test::DotTensor> dot{};
 tapeout::RegisterFamily<tapeout_test::RollingTensor> rolling{};
+tapeout::RegisterFamily<tapeout_test::BarBuilder> bars{};
+tapeout::Register<tapeout_test::Quote> quote{};
 tapeout::RegisterFamily<tapeout_test::TensorWindowSum> window{};
 tapeout::RegisterFamily<tapeout_test::MatMul> matmul{};
 tapeout::RegisterFamily<tapeout_test::RowSums> rows{};
@@ -64,6 +66,78 @@ def m(registry_path: Path) -> Any:
     path = registry_path.with_name("tensor_boards.py")
     path.write_text(generate_bundle(registry_path))
     return _import_module_from_path(path.stem, path)
+
+
+@pytest.fixture(scope="module")
+def bar_board(tmp_path_factory: pytest.TempPathFactory, registry: RegistrySpec, m: Any) -> Server:
+    with Graph() as g:
+        bar = m.BarBuilder(trade=m.F64.external_tensor("trade", (2,)))
+        g.add_output("bar", bar)
+        g.add_output("sum", m.RollingTensor(x=bar, window=2))
+        g.add_output("dot", m.DotTensor(a=bar, b=bar))
+    return build_server(tmp_path_factory.mktemp("bars"), compile_board(g, registry))
+
+
+def test_tensor_handler_runs_once_only_when_triggered(bar_board: Server) -> None:
+    total = {"cmd": "get_output", "name": "sum"}
+    check_transcript(
+        bar_board,
+        ({"cmd": "set_external", "name": "trade", "value": [0, 7]}, {}),
+        ({"cmd": "call"}, {}), (total, {"data": [None, None]}),
+        ({"cmd": "set_external", "name": "trade", "value": [2, 3]}, {}),
+        ({"cmd": "call"}, {}), (total, {"data": [2, 3]}),
+        ({"cmd": "set_external", "name": "trade", "value": [0, 9]}, {}),
+        ({"cmd": "call"}, {}), (total, {"data": [2, 3]}),
+    )
+
+
+def test_tensor_event_cleanup_keeps_values(bar_board: Server) -> None:
+    bar = {"cmd": "get_event", "name": "bar"}
+    check_transcript(
+        bar_board,
+        ({"cmd": "set_external", "name": "trade", "value": [2, 3]}, {}),
+        ({"cmd": "call_main_only"}, {}), (bar, {"data": [2, 3], "fired": True}),
+        ({"cmd": "call_cleanup"}, {}), (bar, {"data": [2, 3], "fired": False}),
+    )
+
+
+def test_exported_tensor_event_buffer_reports_writes_and_fires(bar_board: Server) -> None:
+    bar = {"cmd": "get_event", "name": "bar"}
+    check_transcript(
+        bar_board,
+        ({"cmd": "set_external", "name": "trade", "value": [0, 7]}, {}),
+        ({"cmd": "call_main_only"}, {}), (bar, {"data": [0, 7], "fired": False}),
+        ({"cmd": "set_external", "name": "trade", "value": [2, 3]}, {}),
+        ({"cmd": "call_main_only"}, {}), (bar, {"data": [2, 3], "fired": True}),
+    )
+
+
+def test_plain_tensor_input_reads_untriggered_write(bar_board: Server) -> None:
+    check_transcript(
+        bar_board,
+        ({"cmd": "set_external", "name": "trade", "value": [0, 7]}, {}),
+        ({"cmd": "call"}, {}),
+        ({"cmd": "get_output", "name": "dot"}, {"data": 49}),
+    )
+
+
+def test_scalar_and_matrix_event_outputs(tmp_path: Path, registry: RegistrySpec, m: Any) -> None:
+    with Graph() as g:
+        quote = m.Quote(price=m.F64.external("price"))
+        assert isinstance(quote.mid, m.F64) and not quote.mid.is_event
+        assert quote.book.is_event and quote.book.shape == (2, 1)
+        assert quote.book.element_type is m.F64
+        g.add_output("mid", quote.mid)
+        g.add_output("book", quote.book)
+
+    run = build_server(tmp_path, compile_board(g, registry))
+    check_transcript(
+        run,
+        ({"cmd": "set_external", "name": "price", "value": 10}, {}),
+        ({"cmd": "call_main_only"}, {}),
+        ({"cmd": "get_output", "name": "mid"}, {"data": 10}),
+        ({"cmd": "get_event", "name": "book"}, {"data": [9, 11], "fired": True}),
+    )
 
 
 def test_rolling_dot_only_advances_on_x(tmp_path: Path, registry: RegistrySpec, m: Any) -> None:
