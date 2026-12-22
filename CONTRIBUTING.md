@@ -151,7 +151,7 @@ and rebuild `my_nodes_generate`. Python needs both Tapeout and the generated `my
 From the project root in the example above, run
 `export PYTHONPATH="$PWD/tapeout/src:$PWD/build/generated${PYTHONPATH:+:$PYTHONPATH}"`.
 
-Python infers `N` from the input, so you supply only `window`. Each update of `x` adds
+Python infers `n` from the input, so you supply only `window`. Each update of `x` adds
 one sample to the window.
 
 ```python

@@ -10,7 +10,8 @@
 #include <concepts>
 #include <span>
 
-using tapeout::as_eigen;
+namespace eigen_tests {
+
 using tapeout::EventIn;
 using tapeout::EventOut;
 using tapeout::In;
@@ -62,7 +63,7 @@ TEST_CASE("A fixed row stride survives a dynamic column count") {
 TEST_CASE("A dynamic row stride comes from the input, not the column count") {
     const double values[]{1, 2, 3, 4, 5, 6};
     EventIn<Matrix<double, std::dynamic_extent, 3>, "x"> x{values, 2};
-    auto row = as_eigen(x.row(1));
+    auto row = tapeout::as_eigen(x.row(1));
     static_assert(decltype(row)::InnerStrideAtCompileTime == Eigen::Dynamic);
     static_assert(decltype(row)::ColsAtCompileTime == 3);
     static_assert(std::same_as<decltype(row.data()), const double*>);
@@ -88,3 +89,5 @@ TEST_CASE("A one-row matrix still maps consecutive elements") {
     const Matrix<const double, 1, 3> m{input};
     CHECK(as_eigen(m) == Eigen::RowVector3d(1, 2, 3));
 }
+
+}  // namespace eigen_tests
