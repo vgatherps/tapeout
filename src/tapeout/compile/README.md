@@ -50,6 +50,13 @@ at the root of `all`. In a group restricted to `tick`, only the first writer rem
 so the reader runs under `tick` again. The [sorter](../sort/README.md) determines
 placement from the dependencies in each entry.
 
+A group propagates its selected inputs, including every downstream copy of each
+updated value. Both `{x, a}` and `{x, b}` update all copies of `x`, even slots
+that only the other group's handlers read. Other pending marks wait for a group
+that includes them. Input writes are immediate, so groups don't provide snapshot
+isolation. Include the inputs whose updates you need, or run `all`.
+See the [overlapping groups test](../../../tests/compile/test_compile_board.py).
+
 When one gather reads another, propagation and initialization both fill the selected slot
 before copying from it, regardless of graph ID order. A slot with a fixed value
 needs no more copies after initialization. Reading it alongside `last` therefore
