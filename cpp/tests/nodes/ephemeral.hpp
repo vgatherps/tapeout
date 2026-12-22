@@ -68,6 +68,7 @@ struct CheckAlignment {
     static void compute(In<Vector<double, 5>, "x"> x, In<Vector<double, 5>, "gather"> gather,
                         Out<Vector<double, 5>, "values"> values, Out<Vector<float, 8>, "floats"> floats,
                         EphemeralOut<Vector<double, 5>, "local"> local,
+                        EphemeralOut<Vector<double, 5>, "local2"> local2,
                         EphemeralOut<Vector<double, 65>, "large"> large,
                         EphemeralOut<Vector<Point2D, 3>, "points"> points) {
         auto check = [](const auto& port) {
@@ -77,10 +78,12 @@ struct CheckAlignment {
         check(gather);
         check(values);
         check(floats);
+        // Two locals: one alone can land on the boundary by chance.
         check(local);
+        check(local2);
         check(large);
         check(points);
-        for (std::size_t i = 0; i < x.size(); ++i) values[i] = local[i] = x[i] + gather[i];
+        for (std::size_t i = 0; i < x.size(); ++i) values[i] = local[i] = local2[i] = x[i] + gather[i];
         for (float& v : floats.span()) v = static_cast<float>(x[0]);
         for (double& v : large.span()) v = gather[0];
         for (auto& p : points.span()) p = {x[0], gather[0]};

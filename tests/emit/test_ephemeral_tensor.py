@@ -74,12 +74,14 @@ def test_tensor_alignment_during_construction_and_update(
         g.add_output("values", y.values)
         g.add_output("floats", y.floats)
         g.add_output("local", m.Sum(y.local))
+        g.add_output("local2", m.Sum(y.local2))
         g.add_output("scratch", m.Add(a=m.Sum(y.large), b=y.points[0].x))
     run(tmp_path, """
         Host h(lookup("board"));
         write(h, "x", 5);
         h.run();
         assert(value(h.output("local")) == 30);
+        assert(value(h.output("local2")) == 30);
         assert(value(h.output("scratch")) == 65 * 5 + 1);
     """, board=compile_board(g, registry, shared=False))
 
