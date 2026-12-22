@@ -12,12 +12,10 @@ from numpy.typing import NDArray
 
 from tapeout.ir.nodes import (
     DimIndex,
-    DimSpec,
     GraphNode,
     TensorIndex,
     TensorReshape,
     TensorSlice,
-    TensorSpec,
     TensorTranspose,
 )
 from tapeout.ir.refs import Endpoint, OutputRef
@@ -34,35 +32,6 @@ def _storage_indices(size: int) -> NDArray[np.intp]:
     storage = np.arange(size, dtype=np.intp)
     storage.flags.writeable = False
     return storage
-
-
-def _slice(indices: NDArray[np.intp], dims: tuple[DimSpec, ...]) -> NDArray[np.intp]:
-    return indices[tuple(
-        d.index if isinstance(d, DimIndex) else slice(d.start, d.stop, d.step)
-        for d in dims
-    )]
-
-
-def _indices(
-    shape: tuple[int, ...], transforms: tuple[_Transform, ...], dims: tuple[DimSpec, ...] = ()
-) -> tuple[NDArray[np.intp], NDArray[np.intp]]:
-    storage = _storage_indices(prod(shape))
-    indices = storage.reshape(shape, order="F")
-    for view in reversed(transforms):
-        if isinstance(view, TensorReshape):
-            indices = indices.reshape(view.shape, order="F")
-        elif isinstance(view, TensorTranspose):
-            indices = indices.T
-        else:
-            indices = _slice(indices, view.dims)
-    if dims:
-        indices = _slice(indices, dims)
-    return storage, indices.ravel(order="F")
-
-
-def _offset(storage: NDArray[np.intp], flat: NDArray[np.intp]) -> int | None:
-    start = int(flat[0])
-    return start if np.array_equal(flat, storage[start:start + flat.size]) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,21 +60,39 @@ class TensorView:
                 flat = column_major_index(indices, view.source.shape)
         return flat
 
-    def source_indices(self) -> tuple[NDArray[np.intp], NDArray[np.intp]]:
-        """Return the root and the selected storage indices in column-major order."""
-        return _indices(self.transforms[-1].source.shape, self.transforms)
+    def source_indices(self) -> NDArray[np.intp]:
+        """Return the selected storage indices in column-major order."""
+        shape = self.transforms[-1].source.shape
+        indices = _storage_indices(prod(shape)).reshape(shape, order="F")
+        for view in reversed(self.transforms):
+            if isinstance(view, TensorReshape):
+                indices = indices.reshape(view.shape, order="F")
+            elif isinstance(view, TensorTranspose):
+                indices = indices.T
+            else:
+                indices = indices[tuple(
+                    d.index if isinstance(d, DimIndex) else slice(d.start, d.stop, d.step)
+                    for d in view.dims
+                )]
+        return indices.ravel(order="F")
 
     def contiguous_offset(self) -> int | None:
         """Return the first storage index if the view occupies consecutive elements."""
         if not self.transforms:
             return 0
-        return _offset(*self.source_indices())
+        flat = self.source_indices()
+        start = int(flat[0])
+        storage = _storage_indices(prod(self.transforms[-1].source.shape))
+        return start if np.array_equal(flat, storage[start:start + flat.size]) else None
 
 
-def tensor_view(nodes: Mapping[int, GraphNode], ep: Endpoint) -> TensorView:
-    """Collect the transforms shared by every index into this tensor."""
+def tensor_view(nodes: Mapping[int, GraphNode], ep: Endpoint | TensorSlice) -> TensorView:
+    """Trace an existing tensor or a proposed slice back to its storage."""
     transforms: list[_Transform] = []
-    has_slice = False
+    if isinstance(ep, TensorSlice):
+        transforms.append(ep)
+        ep = ep.source.ref
+    has_slice = bool(transforms)
     while isinstance(ep, OutputRef):
         node = nodes[ep.node_id]
         if not isinstance(node, (TensorSlice, TensorReshape, TensorTranspose)):
@@ -114,15 +101,3 @@ def tensor_view(nodes: Mapping[int, GraphNode], ep: Endpoint) -> TensorView:
         transforms.append(node)
         ep = node.source.ref
     return TensorView(ep, tuple(transforms), has_slice)
-
-
-def slice_offset(
-    nodes: Mapping[int, GraphNode],
-    spec: TensorSpec | None,
-    shape: tuple[int, ...],
-    dims: tuple[DimSpec, ...],
-) -> int | None:
-    """Check a proposed slice without adding a node or materializing a symbolic gather."""
-    transforms = tensor_view(nodes, spec.ref).transforms if spec is not None else ()
-    root = transforms[-1].source.shape if transforms else shape
-    return _offset(*_indices(root, transforms, dims))

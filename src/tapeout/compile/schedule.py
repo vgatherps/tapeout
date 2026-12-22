@@ -372,7 +372,7 @@ def lower_schedule(
                     if selected is None:
                         deps_set.update(cid for cid, _ in slots.values())
                     elif isinstance(selected, TensorView):
-                        for j in selected.source_indices()[1]:
+                        for j in selected.source_indices():
                             if (item := slots.get(int(j))) is not None:
                                 deps_set.add(item[0])
                     elif selected in slots:

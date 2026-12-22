@@ -105,8 +105,7 @@ class _TransparentResolver:
                 if isinstance(gather, TensorGather):
                     if isinstance(node, TensorIndex):
                         return (gather.sources[view.source_index(node)],)
-                    _, indices = view.source_indices()
-                    return tuple(dict.fromkeys(gather.sources[j] for j in indices))
+                    return tuple(dict.fromkeys(gather.sources[j] for j in view.source_indices()))
             return (view.source,)
         return transparent_sources(node)
 
