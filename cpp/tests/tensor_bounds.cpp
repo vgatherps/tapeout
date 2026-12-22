@@ -1,3 +1,4 @@
+#include <tapeout/port.hpp>
 #include <tapeout/tensor.hpp>
 
 #include <csignal>
@@ -45,5 +46,7 @@ int main(int argc, char** argv) {
         (void)m.col(3);
     } else if (test == "row_element") {
         m.row(0)[3] = 42;
+    } else if (test == "null_storage") {
+        (void)tapeout::In<tapeout::Matrix<double, 2>, "x">{nullptr, 1};
     }
 }

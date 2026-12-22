@@ -11,6 +11,7 @@
 #include <span>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 using overloads::Sample;
 using tapeout::EventIn;
@@ -73,6 +74,14 @@ TEST_CASE("TensorWindowSum keeps the last two events") {
         node.on_x(EventIn<Vector<float, 1>, "x">{&x}, Out<Vector<float, 1>, "sum">{output.values()});
     }
     CHECK(output.values()[0] == 5);
+}
+
+TEST_CASE("An empty vector needs no backing storage") {
+    const std::vector<double> values;
+    const In<Vector<double>, "x"> input{values.data(), values.size()};
+    CHECK(input.span().empty());
+    Out<Vector<double>, "y"> output{nullptr, 0};
+    CHECK(output.span().empty());
 }
 
 TEST_CASE("Tensor handlers leave unwritten elements alone") {

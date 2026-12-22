@@ -136,9 +136,8 @@ class TensorPort {
     static constexpr bool matrix = TensorTraits<V>::matrix;
     static constexpr bool accessible = !Read || Value<T>::always_loadable;
 
-    static constexpr Element* checked(Element* data) noexcept {
-        assert(data != nullptr);
-        return data;
+    constexpr void check_storage() const noexcept {
+        assert(view_.data() != nullptr || view_.size() == 0);
     }
 
     static const T* valid_address(const T& value) noexcept {
@@ -149,11 +148,13 @@ class TensorPort {
 
 public:
     constexpr explicit TensorPort(Element* data) noexcept
-        requires std::constructible_from<View, Element*> : view_(checked(data)) {}
+        requires std::constructible_from<View, Element*> : view_(data) { check_storage(); }
     constexpr explicit TensorPort(Element* data, std::size_t size) noexcept
-        requires std::constructible_from<View, Element*, std::size_t> : view_(checked(data), size) {}
+        requires std::constructible_from<View, Element*, std::size_t> : view_(data, size) { check_storage(); }
     constexpr explicit TensorPort(Element* data, std::size_t rows, std::size_t cols) noexcept
-        requires std::constructible_from<View, Element*, std::size_t, std::size_t> : view_(checked(data), rows, cols) {}
+        requires std::constructible_from<View, Element*, std::size_t, std::size_t> : view_(data, rows, cols) {
+        check_storage();
+    }
     constexpr TensorPort(const TensorPort&) = default;
     TensorPort& operator=(const TensorPort&) = delete;
 
