@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <ostream>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -62,7 +63,9 @@ std::string_view method_kind_name(MethodKind kind) {
 std::string_view port_kind_name(PortKind kind) {
     switch (kind) {
         case PortKind::scalar: return "scalar";
+        case PortKind::tensor: return "tensor";
         case PortKind::event_payload: return "event_payload";
+        case PortKind::event_tensor_payload: return "event_tensor_payload";
         case PortKind::event: return "event";
         case PortKind::param: return "param";
     }
@@ -186,6 +189,19 @@ Json to_json(const PortDesc& port) {
             args.push_back(to_json(arg));
         }
         obj["type_args"] = std::move(args);
+    }
+    if (!port.dims.empty()) {
+        obj["ndim"] = port.dims.size();
+        Json dims = Json::array();
+        for (const auto& dim : port.dims) {
+            if (const auto* param = std::get_if<PortTypeArgParam>(&dim)) {
+                dims.push_back(param->name);
+            } else {
+                const auto size = std::get<std::size_t>(dim);
+                dims.push_back(size == std::dynamic_extent ? Json(nullptr) : Json(size));
+            }
+        }
+        obj["dims"] = std::move(dims);
     }
     if (port.ephemeral) {
         obj["ephemeral"] = true;

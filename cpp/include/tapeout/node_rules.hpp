@@ -23,9 +23,13 @@
 namespace tapeout {
 
 enum class PortAccess { read, write };
-enum class PortKind { scalar, event_payload, event, param };
+enum class PortKind { scalar, tensor, event_payload, event_tensor_payload, event, param };
 
 namespace detail {
+
+constexpr bool is_event_input(PortKind kind) {
+    return kind == PortKind::event_payload || kind == PortKind::event_tensor_payload;
+}
 
 template <class Tag>
 inline constexpr bool is_method = false;
@@ -84,15 +88,16 @@ struct PortInfo {
 template <class F>
 struct port_traits;
 template <class T, FixedString Name>
-struct port_traits<In<T, Name>> : PortInfo<T, PortAccess::read, PortKind::scalar> {};
+struct port_traits<In<T, Name>> : PortInfo<T, PortAccess::read, Tensor<T> ? PortKind::tensor : PortKind::scalar> {};
 template <class T, FixedString Name>
-struct port_traits<Out<T, Name>> : PortInfo<T, PortAccess::write, PortKind::scalar> {};
+struct port_traits<Out<T, Name>> : PortInfo<T, PortAccess::write, Tensor<T> ? PortKind::tensor : PortKind::scalar> {};
 template <class T, FixedString Name>
 struct port_traits<EphemeralOut<T, Name>> : PortInfo<T, PortAccess::write, PortKind::scalar, true> {};
 template <class T, FixedString Name>
 struct port_traits<ConstOut<T, Name>> : PortInfo<T, PortAccess::write, PortKind::scalar, false, true> {};
 template <class T, FixedString Name>
-struct port_traits<EventIn<T, Name>> : PortInfo<T, PortAccess::read, PortKind::event_payload> {};
+struct port_traits<EventIn<T, Name>>
+    : PortInfo<T, PortAccess::read, Tensor<T> ? PortKind::event_tensor_payload : PortKind::event_payload> {};
 template <class T, FixedString Name>
 struct port_traits<EventOut<T, Name>> : PortInfo<T, PortAccess::write, PortKind::event> {};
 template <class T, FixedString Name>
@@ -314,7 +319,7 @@ consteval bool check_ports(PortList<Args...>) {
         static_assert(unique, "tapeout: port names are unique within a method");
 
         constexpr auto params = (0 + ... + (port_traits<Args>::kind == PortKind::param));
-        constexpr auto events = (0 + ... + (port_traits<Args>::kind == PortKind::event_payload));
+        constexpr auto events = (0 + ... + is_event_input(port_traits<Args>::kind));
         constexpr bool has_const_out = (port_traits<Args>::immutable || ...);
         constexpr bool has_mutable_out =
             ((port_traits<Args>::access == PortAccess::write && !port_traits<Args>::immutable) || ...);
@@ -570,7 +575,7 @@ consteval bool check_across() {
                 static_assert(const_out_only_init,
                               "tapeout: a node with ConstOut lists only init in tapeout_methods");
                 constexpr bool same_event = any_cross_method_pair(ports, [](const PortFact& a, const PortFact& b) {
-                    return a.kind == PortKind::event_payload && b.kind == PortKind::event_payload && a.name == b.name;
+                    return is_event_input(a.kind) && is_event_input(b.kind) && a.name == b.name;
                 });
                 static_assert(!same_event, "tapeout: two event methods must have different EventIn names");
                 constexpr bool param_reused = any_cross_method_pair(ports, [](const PortFact& a, const PortFact& b) {

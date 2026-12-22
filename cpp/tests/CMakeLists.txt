@@ -59,7 +59,6 @@ tapeout_compile_fail(tensor_stepped_row "tapeout: a port value type needs a Valu
 tapeout_compile_fail(tensor_missing_value_spec "tapeout: a tensor element type needs a ValueSpec specialization")
 tapeout_compile_fail(tensor_missing_value_trait "tapeout: declare the public spelling and header with TAPEOUT_TYPE")
 tapeout_compile_fail(tensor_value_name_conflict "tapeout: two distinct C\\+\\+ value types in one node have the same value name")
-tapeout_compile_fail(tensor_registration "tapeout: tensor ports cannot be registered yet")
 
 tapeout_doctest(port_test)
 add_test(NAME ephemeral_abi
@@ -121,6 +120,7 @@ tapeout_compile_fail(init_listed_twice "tapeout: a node has at most one init.*2 
 tapeout_compile_fail(compute_listed_twice "tapeout: a node has at most one compute.*2 errors? generated")
 tapeout_compile_fail(method_name_reused "tapeout: listed methods have distinct names")
 tapeout_compile_fail(event_name_reused "tapeout: two event methods must have different EventIn names")
+tapeout_compile_fail(tensor_event_name_reused "tapeout: two event methods must have different EventIn names")
 foreach(conflict IN ITEMS port_value_type port_kind port_access port_ephemeral tensor_size tensor_rank
                           tensor_dynamic tensor_scalar)
     tapeout_compile_fail(${conflict}_conflict "tapeout: a port name has one access, kind, value type and ephemeral setting across the node's methods")

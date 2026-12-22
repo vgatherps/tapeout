@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -71,6 +72,7 @@ struct PortTypeArgParam {
 };
 
 using PortTypeArgDesc = std::variant<PortTypeArgParam, NttpValueDesc>;
+using PortDimDesc = std::variant<PortTypeArgParam, std::size_t>;
 
 struct PortDesc {
     std::string name;
@@ -80,6 +82,7 @@ struct PortDesc {
     bool ephemeral = false;
     bool immutable = false;
     std::vector<PortTypeArgDesc> type_args{};
+    std::vector<PortDimDesc> dims{};
 };
 
 struct MethodDesc {
@@ -273,21 +276,33 @@ void add_value_type(NodeDesc& node, std::vector<std::string_view>& seen_template
     }
 }
 
+inline void check_output_dims(NodeDesc& node, const PortDesc& port) {
+    if (node.error.empty() && port.access == PortAccess::write &&
+        std::ranges::find(port.dims, PortDimDesc{std::dynamic_extent}) != port.dims.end()) {
+        node.error = "Node '" + node.name + "': output port '" + port.name +
+                     "' has a dynamic dimension; use a literal or a template parameter.";
+    }
+}
+
 template <class F>
 void add_port(NodeDesc& node, MethodDesc& method, std::vector<std::string_view>& seen_templates,
               std::vector<const void*>& seen) {
     using info = port_traits<F>;
     constexpr auto name = F::port_name;
-    if constexpr (Tensor<typename info::value>) {
-        static_assert(!Tensor<typename info::value>, "tapeout: tensor ports cannot be registered yet");
-    } else if constexpr (info::kind == PortKind::param) {
+    if constexpr (info::kind == PortKind::param) {
         node.params = params_desc<typename info::value>();
         method.ports.push_back({std::string(name), info::access, info::kind, node.params->type});
     } else {
-        using T = typename info::value;
-        method.ports.push_back({std::string(name), info::access, info::kind, std::string(Value<T>::name),
-                                info::ephemeral, info::immutable, value_type_args<T>()});
-        if constexpr (info::kind == PortKind::event_payload) {
+        using T = typename info::element;
+        PortDesc port{std::string(name), info::access, info::kind, std::string(Value<T>::name),
+                      info::ephemeral, info::immutable, value_type_args<T>()};
+        if constexpr (Tensor<typename info::value>) {
+            constexpr auto extents = TensorTraits<typename info::value>::extents;
+            port.dims.assign(extents.begin(), extents.end());
+            if (node.nttp_params.empty()) check_output_dims(node, port);
+        }
+        method.ports.push_back(std::move(port));
+        if constexpr (is_event_input(info::kind)) {
             method.event_port = name;
         }
         add_value_type<T>(node, seen_templates, seen);
@@ -382,7 +397,7 @@ inline std::string verify_probe_structure(const NodeDesc& base, const NodeDesc& 
             const auto& pp = pm.ports[p];
             if (bp.name != pp.name || bp.access != pp.access || bp.kind != pp.kind || bp.type != pp.type ||
                 bp.ephemeral != pp.ephemeral || bp.immutable != pp.immutable ||
-                bp.type_args.size() != pp.type_args.size()) {
+                bp.type_args.size() != pp.type_args.size() || bp.dims.size() != pp.dims.size()) {
                 return prefix + "port '" + bp.name + "' interface varies across template specializations.";
             }
         }
@@ -410,6 +425,16 @@ consteval bool probe_matches_family() {
            CppType<Probe>::header == CppTemplate<Template>::header &&
            std::is_same_v<typename CppType<Probe>::nttp_params,
                           typename CppTemplate<Template>::nttp_params>;
+}
+
+inline bool matches_probe(const PortTypeArgDesc& arg, const NttpValueDesc& probe) {
+    return std::get<NttpValueDesc>(arg) == probe;
+}
+
+inline bool matches_probe(const PortDimDesc& dim, const NttpValueDesc& probe) {
+    const auto size = std::get<std::size_t>(dim);
+    return (probe.type == "u64" && size == probe.scalar.u64_val) ||
+           (probe.type == "i64" && std::cmp_equal(size, probe.scalar.i64_val));
 }
 
 template <template <auto...> class Template, class... Params>
@@ -460,53 +485,43 @@ NodeDesc describe_family_impl(std::tuple<Params...>*) {
             }
         }
 
-        // Resolve each port's parameterized value type arguments across the 1 + K probes.
-        // Supported relationships are direct parameter references (e.g. Vec<N>) and fixed
-        // literals (e.g. Vec<4>). Reflection probes cannot prove that an arbitrary C++
-        // expression is constant across all inputs: for example, Vec<N / 2 + 1> evaluates to
-        // Vec<2> for both default probes N=2 and N=3, so registration would advertise fixed
-        // Vec<2> and any later mismatch (e.g. N=32 -> Vec<17>) is caught only when compiling
-        // the specialization's static signature assertion. Derived expressions are unsupported
-        // by automatic probe inference and require explicit family declarations.
-        std::array<bool, K> bound_by_input{};
+        // A literal stays fixed. A direct reference changes with just one parameter and
+        // matches both its examples. Expressions such as N / 2 + 1 can look constant for
+        // N = 2 and 3; only the board's signature check can catch those later.
         for (std::size_t m = 0; m < base.methods.size(); ++m) {
-            auto& method = base.methods[m];
-            for (std::size_t p = 0; p < method.ports.size(); ++p) {
-                auto& bp = method.ports[p];
-                for (std::size_t j = 0; j < bp.type_args.size(); ++j) {
-                    const auto& v_base = std::get<NttpValueDesc>(bp.type_args[j]);
-                    std::vector<std::size_t> varied_by;
-                    for (std::size_t k = 0; k < K; ++k) {
-                        const auto& v_k = std::get<NttpValueDesc>(probes[k].methods[m].ports[p].type_args[j]);
-                        if (!(v_k == v_base)) {
-                            varied_by.push_back(k);
-                        }
-                    }
-                    if (varied_by.empty()) {
-                        // Invariant across all probes; recorded as a fixed literal argument.
-                        continue;
-                    }
-                    if (varied_by.size() == 1) {
-                        const std::size_t k = varied_by[0];
-                        const auto& v_k = std::get<NttpValueDesc>(probes[k].methods[m].ports[p].type_args[j]);
-                        if (v_base == base_vals[k] && v_k == alt_vals[k]) {
-                            bp.type_args[j] = PortTypeArgParam{base.nttp_params[k].name};
-                            if (bp.access == PortAccess::read) {
-                                bound_by_input[k] = true;
+            for (std::size_t p = 0; p < base.methods[m].ports.size(); ++p) {
+                auto& port = base.methods[m].ports[p];
+                const auto resolve = [&](auto member, const char* label) {
+                    auto& args = port.*member;
+                    for (std::size_t j = 0; j < args.size(); ++j) {
+                        std::optional<std::size_t> parameter;
+                        for (std::size_t k = 0; k < K; ++k) {
+                            const auto& alt = (probes[k].methods[m].ports[p].*member)[j];
+                            if (args[j] == alt) continue;
+                            if (parameter || !matches_probe(args[j], base_vals[k]) || !matches_probe(alt, alt_vals[k])) {
+                                base.error = "Node '" + base.name + "': port '" + port.name + "' " + label + " " +
+                                             std::to_string(j);
+                                if constexpr (std::is_same_v<decltype(member), decltype(&PortDesc::type_args)>) {
+                                    base.error += " of '" + port.type + "'";
+                                }
+                                base.error += " has an unrepresentable dependency on template parameters.";
+                                return false;
                             }
-                            continue;
+                            parameter = k;
+                        }
+                        if (parameter) {
+                            auto& param = base.nttp_params[*parameter];
+                            args[j] = PortTypeArgParam{param.name};
+                            if (port.access == PortAccess::read) param.source = "inferred";
                         }
                     }
-                    base.error = "Node '" + base.name + "': port '" + bp.name + "' type argument " +
-                                 std::to_string(j) + " of '" + bp.type +
-                                 "' has an unrepresentable dependency on template parameters.";
+                    return true;
+                };
+                if (!resolve(&PortDesc::type_args, "type argument") || !resolve(&PortDesc::dims, "dimension")) {
                     return base;
                 }
+                check_output_dims(base, port);
             }
-        }
-
-        for (std::size_t k = 0; k < K; ++k) {
-            base.nttp_params[k].source = bound_by_input[k] ? "inferred" : "explicit";
         }
         return base;
     }

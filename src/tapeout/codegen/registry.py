@@ -176,7 +176,7 @@ def _register_read_port(
     if port.kind == "scalar":
         target = scalar_inputs
         others = (tensor_inputs, event_inputs)
-    elif port.kind == "tensor":
+    elif port.kind in ("tensor", "event_tensor_payload"):
         target = tensor_inputs
         others = (scalar_inputs, event_inputs)
     elif port.kind == "event_payload":

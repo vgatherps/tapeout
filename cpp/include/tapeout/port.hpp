@@ -4,6 +4,7 @@
 #include <tapeout/tensor.hpp>
 #include <tapeout/value.hpp>
 
+#include <array>
 #include <cassert>
 #include <concepts>
 #include <cstddef>
@@ -116,6 +117,7 @@ template <class T, std::size_t N>
 struct TensorTraits<Vector<T, N>> {
     using element = T;
     using read_view = Vector<const T, N>;
+    static constexpr std::array extents{N};
     static constexpr bool matrix = false;
 };
 
@@ -123,6 +125,7 @@ template <class T, std::size_t R, std::size_t C>
 struct TensorTraits<Matrix<T, R, C>> {
     using element = T;
     using read_view = Matrix<const T, R, C>;
+    static constexpr std::array extents{R, C};
     static constexpr bool matrix = true;
 };
 
