@@ -247,6 +247,22 @@ def canonical_structural_value(value: Any) -> Hashable:
     return (type(value), value)
 
 
+def _canonical_output_shapes(
+    definition: str, shapes: tuple[tuple[str, tuple[int, ...]], ...]
+) -> tuple[tuple[str, tuple[int, ...]], ...]:
+    seen: set[str] = set()
+    for name, shape in shapes:
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"output shape key on {definition!r} must be a non-empty string")
+        if name in seen:
+            raise ValueError(f"duplicate output shape for {name!r} on {definition!r}")
+        seen.add(name)
+        if not isinstance(shape, tuple):
+            raise TypeError(f"output shape for {name!r} must be a tuple")
+        _validate_positive_shape(shape, context=f"{definition}.{name}")
+    return tuple(sorted(shapes))
+
+
 @dataclass(frozen=True)
 class NodeCall:
     """Immutable, hashable invocation of a registered C++ node definition.
@@ -265,6 +281,7 @@ class NodeCall:
     nttp_args: tuple[tuple[str, StructuralValue], ...] = ()
     params: Hashable | None = None
     map_variant: str | None = None
+    output_shapes: tuple[tuple[str, tuple[int, ...]], ...] = ()
 
     def __post_init__(self) -> None:
         for name, ref in self.inputs:
@@ -307,6 +324,9 @@ class NodeCall:
                     f"NodeCall nttp_arg {k!r} on {self.definition!r} must be a StructuralValue "
                     f"(StructuralScalar or StructuralStruct), got {type(v).__name__}"
                 )
+        if self.output_shapes:
+            shapes = _canonical_output_shapes(self.definition, self.output_shapes)
+            object.__setattr__(self, "output_shapes", shapes)
         object.__setattr__(self, "inputs", tuple(sorted(self.inputs)))
         object.__setattr__(self, "tensor_inputs", tuple(sorted(self.tensor_inputs)))
         object.__setattr__(self, "aggregate_inputs", tuple(sorted(self.aggregate_inputs)))
@@ -326,6 +346,7 @@ class NodeCall:
             self.aggregate_tensor_inputs,
             self.events,
             self.tensor_events,
+            self.output_shapes,
             self.nttp_args,
             canonical_structural_value(self.params) if self.params is not None else None,
             self.map_variant,

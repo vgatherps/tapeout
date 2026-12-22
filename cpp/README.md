@@ -34,7 +34,15 @@ In a node, write `In<Vector<double, 4>, "x">` without `const`. `In` and `EventIn
 
 `EventOut<Vector<double, N>, "bar"> bar` writes the same way as `Out`. Call `bar.trigger()` when the vector is ready for downstream event handlers. Ordinary inputs can read the latest values even when `bar` hasn't fired. Cleanup clears the flag and keeps the values.
 
-Register [tensor nodes](tests/nodes/tensors.hpp) like scalar nodes. Use a literal or a template parameter for each dimension. Inputs can also leave a dimension dynamic: `In<Matrix<double, R>, "x">` has `R` rows and accepts any column count. Python infers `R` from the input. Avoid expressions like `2 * R`: registration rejects them when the examples reveal the dependency.
+Register [tensor nodes](tests/nodes/tensors.hpp) like scalar nodes. Use a literal or a template parameter for each input dimension, or leave it dynamic. `In<Matrix<double, R>, "x">` has `R` rows and accepts any column count. Python infers `R` from the input.
+
+An output sized by literals or template parameters needs no extra declaration. For a dynamic output like `Out<Vector<double>, "y">` or a computed one like `Out<Vector<double, 2 * N>, "y">`, name a [Python shape function](../src/tapeout/codegen/README.md#tensor-output-shapes) inside the node:
+
+```cpp
+using tapeout_shapes = tapeout::shapes<tapeout::Shape<"y", "my_shapes.repeated">>;
+```
+
+List each such output once. On a template node the function supplies every dimension of that output.
 
 Native boards pass whole external tensors, gathers and node outputs directly to tensor inputs. Each tensor output has its own buffer. See the [native tensor tests](../tests/emit/test_tensor_board.py) for examples.
 

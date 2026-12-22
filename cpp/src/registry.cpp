@@ -193,6 +193,7 @@ Json to_json(const PortDesc& port) {
     }
     if (!port.dims.empty()) {
         obj["ndim"] = port.dims.size();
+        if (!port.shape_fn.empty()) obj["shape_fn"] = port.shape_fn;
         Json dims = Json::array();
         for (const auto& dim : port.dims) {
             if (const auto* param = std::get_if<PortTypeArgParam>(&dim)) {

@@ -8,6 +8,7 @@ from itertools import chain
 from types import MappingProxyType
 
 from tapeout.emit.storage import Access
+from tapeout.ir.nodes import _canonical_output_shapes
 from tapeout.ir.refs import Endpoint, ExternalRef, OutputRef, invalid_node_id_message
 from tapeout.registry import (
     U64_MAX,
@@ -25,6 +26,7 @@ from tapeout.registry import (
     resolve_port_type,
     validate_value_type,
 )
+from tapeout.registry.family import recorded_output_shapes
 from tapeout.sort import EventHandler, EventId, ExecutionFrame, ExecutionPlan, NodeId, NodeItem
 
 
@@ -80,6 +82,7 @@ class Instance:
     definition: str
     reads: Mapping[str, Ref]
     nttp_args: Mapping[str, StructuralValue] = field(default_factory=dict)
+    output_shapes: tuple[tuple[str, tuple[int, ...]], ...] = ()
 
     def __post_init__(self) -> None:
         normalized: dict[str, StructuralValue] = {}
@@ -96,6 +99,9 @@ class Instance:
                 )
             normalized[k] = v
         object.__setattr__(self, "nttp_args", MappingProxyType(normalized))
+        if self.output_shapes:
+            shapes = _canonical_output_shapes(self.definition, self.output_shapes)
+            object.__setattr__(self, "output_shapes", shapes)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Instance):
@@ -103,12 +109,18 @@ class Instance:
         return (
             self.definition == other.definition
             and self.reads == other.reads
+            and self.output_shapes == other.output_shapes
             and tuple(self.nttp_args.items()) == tuple(other.nttp_args.items())
         )
 
     def __hash__(self) -> int:
         return hash(
-            (self.definition, tuple(sorted(self.reads.items())), tuple(self.nttp_args.items()))
+            (
+                self.definition,
+                tuple(sorted(self.reads.items())),
+                tuple(self.nttp_args.items()),
+                self.output_shapes,
+            )
         )
 
 
@@ -497,6 +509,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
         nodes[i] = definitions[instance.definition]
         resolved_nttp = _check_instance_nttp_args(i, instance, nodes[i])
         resolved_nttp_by_inst[i] = MappingProxyType(resolved_nttp)
+        recorded = recorded_output_shapes(nodes[i], instance.output_shapes)
         for method in nodes[i].methods:
             if method.kind == "cleanup":
                 raise ValueError(f"native boards do not support cleanup methods on {nodes[i].name}")
@@ -518,7 +531,10 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
                 if port.is_tensor:
                     if output in spec.in_place:
                         raise ValueError(f"cannot place tensor output {output} in a gather")
-                    shape = resolve_port_shape(port, resolved_nttp)
+                    shape = (
+                        recorded[port.name] if port.shape_fn is not None
+                        else resolve_port_shape(port, resolved_nttp)
+                    )
                     if shape is None:
                         raise ValueError(f"tensor output {output} needs a fixed shape")
                     buffers[output] = Buffer(concrete, shape)

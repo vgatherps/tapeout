@@ -45,12 +45,21 @@ Keeping wire declarations and C++ structural invariants here guarantees that `co
     port and no event ports, stateless nodes (`has_state=False`) static-only, `params`
     consistent with the `init` param port, `event` methods referencing a matching read event
     port, no read/write port overlap, cross-method port consistency, no `ephemeral` +
-    `has_cleanup` conflict, and tensor rank-1/2 (`ndim in (1, 2)`) with positive `dims`.
+    `has_cleanup` conflict, and tensor rank 1 or 2. Each dimension in `dims` is a positive
+    integer, a template parameter name or `null` for a dynamic size. On template nodes,
+    outputs with a [Python `shape_fn`](../codegen/README.md#tensor-output-shapes) report
+    `null` for every axis. The C++ compiler checks the result against any fixed sizes.
+    Non-template nodes report exact sizes, which Python checks when building a graph
+    or reading recorded shapes.
 - **Python bindings** (`tapeout.codegen.registry`): delegates loading to
   `load_registry_schema` and layers only Python identifier, keyword, reserved-member,
   template-name, and `<Node>Outputs` collision checks.
 - **Planner indexes** (`tapeout.prep.registry`): builds precomputed read/write/method/field
   lookup tables directly over `RegistrySpec`.
+
+For template inputs and outputs without a shape function, registration tries two examples
+per parameter. If a computed size happens to match for both, it looks constant. Choose
+examples that give different sizes, such as `Nttp<std::size_t, "N", 2, 6>` for `N / 2 + 1`.
 
 [Registry tests](../../../tests/test_registry.py) cover the C++ dump and hand-written registries.
 [Generated graph tests](../../../tests/test_structural_codegen_and_prep.py) cover template

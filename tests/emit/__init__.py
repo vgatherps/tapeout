@@ -84,7 +84,8 @@ def _compile_init(tmp_path: Path, bundle: dict[str, str]) -> subprocess.Complete
     return subprocess.run(
         [
             *_compiler(), "-Wall", "-Wextra", "-Wpedantic", "-Werror",
-            "-iquote", str(board_dir), f"-I{tmp_path}", f"-I{_CPP / 'include'}",
+            "-iquote", str(board_dir), f"-I{tmp_path}",
+            f"-I{_CPP / 'include'}", f"-I{_CPP / 'tests'}",
             "-c", str(board_dir / "init.cpp"), "-o", str(board_dir / "init.o"),
         ],
         capture_output=True,

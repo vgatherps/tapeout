@@ -83,6 +83,7 @@ struct PortDesc {
     bool immutable = false;
     std::vector<PortTypeArgDesc> type_args{};
     std::vector<PortDimDesc> dims{};
+    std::string shape_fn{};
 };
 
 struct MethodDesc {
@@ -277,14 +278,14 @@ void add_value_type(NodeDesc& node, std::vector<std::string_view>& seen_template
 }
 
 inline void check_output_dims(NodeDesc& node, const PortDesc& port) {
-    if (node.error.empty() && port.access == PortAccess::write &&
+    if (node.error.empty() && port.access == PortAccess::write && port.shape_fn.empty() &&
         std::ranges::find(port.dims, PortDimDesc{std::dynamic_extent}) != port.dims.end()) {
         node.error = "Node '" + node.name + "': output port '" + port.name +
-                     "' has a dynamic dimension; use a literal or a template parameter.";
+                     "' has a dynamic dimension; declare a Shape for this output.";
     }
 }
 
-template <class F>
+template <class N, class F>
 void add_port(NodeDesc& node, MethodDesc& method, std::vector<std::string_view>& seen_templates,
               std::vector<const void*>& seen) {
     using info = port_traits<F>;
@@ -297,6 +298,11 @@ void add_port(NodeDesc& node, MethodDesc& method, std::vector<std::string_view>&
         PortDesc port{std::string(name), info::access, info::kind, std::string(Value<T>::name),
                       info::ephemeral, info::immutable, value_type_args<T>()};
         if constexpr (Tensor<typename info::value>) {
+            if constexpr (info::access == PortAccess::write && requires { typename N::tapeout_shapes; }) {
+                [&]<class... Ss>(shapes<Ss...>) {
+                    ((Ss::name == name ? void(port.shape_fn = Ss::function) : void()), ...);
+                }(typename N::tapeout_shapes{});
+            }
             constexpr auto extents = TensorTraits<typename info::value>::extents;
             port.dims.assign(extents.begin(), extents.end());
             if (node.nttp_params.empty()) check_output_dims(node, port);
@@ -315,7 +321,7 @@ void add_method(NodeDesc& node, std::vector<std::string_view>& seen_templates, s
     MethodDesc method{Tag::kind, std::string(Tag::name), sig::is_static, {}, {}};
     [&]<class... Args>(PortList<Args...>) {
         method.ports.reserve(sizeof...(Args));
-        (add_port<Args>(node, method, seen_templates, seen), ...);
+        (add_port<typename Tag::owner, Args>(node, method, seen_templates, seen), ...);
     }(typename sig::ports{});
     node.methods.push_back(std::move(method));
 }
@@ -397,7 +403,8 @@ inline std::string verify_probe_structure(const NodeDesc& base, const NodeDesc& 
             const auto& pp = pm.ports[p];
             if (bp.name != pp.name || bp.access != pp.access || bp.kind != pp.kind || bp.type != pp.type ||
                 bp.ephemeral != pp.ephemeral || bp.immutable != pp.immutable ||
-                bp.type_args.size() != pp.type_args.size() || bp.dims.size() != pp.dims.size()) {
+                bp.type_args.size() != pp.type_args.size() || bp.dims.size() != pp.dims.size() ||
+                bp.shape_fn != pp.shape_fn) {
                 return prefix + "port '" + bp.name + "' interface varies across template specializations.";
             }
         }
@@ -485,9 +492,6 @@ NodeDesc describe_family_impl(std::tuple<Params...>*) {
             }
         }
 
-        // A literal stays fixed. A direct reference changes with just one parameter and
-        // matches both its examples. Expressions such as N / 2 + 1 can look constant for
-        // N = 2 and 3; only the board's signature check can catch those later.
         for (std::size_t m = 0; m < base.methods.size(); ++m) {
             for (std::size_t p = 0; p < base.methods[m].ports.size(); ++p) {
                 auto& port = base.methods[m].ports[p];
@@ -517,10 +521,15 @@ NodeDesc describe_family_impl(std::tuple<Params...>*) {
                     }
                     return true;
                 };
-                if (!resolve(&PortDesc::type_args, "type argument") || !resolve(&PortDesc::dims, "dimension")) {
+                if (!resolve(&PortDesc::type_args, "type argument")) return base;
+                if (!port.shape_fn.empty()) {
+                    std::ranges::fill(port.dims, std::dynamic_extent);
+                } else if (!resolve(&PortDesc::dims, "dimension")) {
+                    if (port.access == PortAccess::write) base.error += " Declare a Shape for this output.";
                     return base;
                 }
                 check_output_dims(base, port);
+                if (!base.error.empty()) return base;
             }
         }
         return base;

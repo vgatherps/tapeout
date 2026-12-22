@@ -236,6 +236,7 @@ class _WireNodeCall(_WireNodeBase):
     aggregate_tensor_inputs: dict[_NonEmptyStr, list[_WireTensorSpec]] = Field(default_factory=dict)
     events: dict[_NonEmptyStr, _WireEventRef] = Field(default_factory=dict)
     tensor_events: dict[_NonEmptyStr, _WireEventTensorSpec] = Field(default_factory=dict)
+    output_shapes: dict[_NonEmptyStr, list[int]] = Field(default_factory=dict)
     nttp_args: dict[_NonEmptyStr, Any] = Field(default_factory=dict)
     params: Any = None
     map_variant: _NonEmptyStr | None = None
@@ -272,6 +273,7 @@ class _WireNodeCall(_WireNodeBase):
             ),
             events=tuple((k, v.to_ir()) for k, v in self.events.items()),
             tensor_events=tuple((k, v.to_ir()) for k, v in self.tensor_events.items()),
+            output_shapes=tuple((k, tuple(v)) for k, v in self.output_shapes.items()),
             nttp_args=tuple(nttp_pairs),
             params=params,
             map_variant=self.map_variant,

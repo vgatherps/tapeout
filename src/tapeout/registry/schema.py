@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import keyword
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -427,6 +428,7 @@ class PortSpec(BaseModel):
     type_args: _OptSeq[TypeArgSpec] = ()
     ndim: int | None = None
     dims: _Seq[int | str | None] | None = None
+    shape_fn: _NonEmptyStr | None = None
     ephemeral: bool = False
     immutable: bool = False
 
@@ -475,7 +477,23 @@ class PortSpec(BaseModel):
             if self.ephemeral:
                 raise ValueError(f"port {self.name!r} cannot be both ephemeral and immutable")
 
-        # Tensor rank / dims constraints (dims may be int >= 1, symbolic str, or None)
+        if self.shape_fn is not None:
+            if self.access != "write" or not self.is_tensor:
+                raise ValueError(f"port {self.name!r}: shape_fn requires a tensor output")
+            parts = self.shape_fn.split(".")
+            if len(parts) < 2 or any(
+                not p.isascii() or not p.isidentifier() or keyword.iskeyword(p) or p == "__debug__"
+                for p in parts
+            ):
+                raise ValueError(f"port {self.name!r}: invalid shape_fn path {self.shape_fn!r}")
+            if self.dims is None:
+                raise ValueError(f"port {self.name!r}: shape_fn requires dims")
+            for dim in self.dims:
+                if isinstance(dim, str):
+                    raise ValueError(
+                        f"port {self.name!r}: dimension {dim!r} must be an integer or null "
+                        f"with shape_fn"
+                    )
         if self.ndim is not None:
             if not self.is_tensor:
                 raise ValueError(f"non-tensor port {self.name!r} must not declare 'ndim'")

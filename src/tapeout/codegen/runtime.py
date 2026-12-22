@@ -21,6 +21,7 @@ from tapeout.registry import (
     U64_MAX,
     NodeSpec,
     ResolvedFamilyCall,
+    StructuralScalar,
     StructuralValue,
     TypeSpec,
     ValueType,
@@ -34,6 +35,7 @@ from tapeout.registry import (
     resolve_node_family,
 )
 from tapeout.registry.contracts import _first_difference, _semantic_wire
+from tapeout.registry.family import check_output_shape
 from tapeout.types.edge import Edge, ensure_same_graph
 from tapeout.types.links import Value
 from tapeout.types.scalar import Scalar, ScalarFactory
@@ -343,6 +345,25 @@ def precompute_node_contracts(
             for tc in type_contracts[port.type]:
                 collected.setdefault(tc.name, tc)
     return node_contract, tuple(collected[name] for name in sorted(collected))
+
+
+def shape_params(call: ResolvedFamilyCall) -> dict[str, Any]:
+    return {
+        name: v.value if isinstance(v, StructuralScalar) else {k: s.value for k, s in v.fields}
+        for name, v in call.nttp_args.items()
+    }
+
+
+def checked_shape(
+    result: object, dims: tuple[int | str | None, ...], context: str
+) -> tuple[int, ...]:
+    if not isinstance(result, tuple) or any(
+        isinstance(d, bool) or not isinstance(d, int) or d < 1 for d in result
+    ):
+        raise ValueError(f"{context} must return a tuple of positive ints, got {result!r}")
+    shape = tuple(map(int, result))
+    check_output_shape(shape, dims, context)
+    return shape
 
 
 def resolve_family_call(

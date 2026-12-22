@@ -31,6 +31,15 @@ struct Method {
 
 }  // namespace detail
 
+template <detail::FixedString Output, detail::FixedString Function>
+struct Shape {
+    static constexpr auto name = Output.view();
+    static constexpr auto function = Function.view();
+};
+
+template <class... Outputs>
+struct shapes {};
+
 template <class... Ms>
 struct methods {
     // Registry methods are in pack order. Generated calls must not redo overload resolution.

@@ -125,7 +125,7 @@ def _build_instance(
             validated, event.ref.data, views, f"{node.definition}.{port_name}"
         )
     resolved = dict(validated.resolved_nttp_args.get(nid, {}))
-    return Instance(node.definition, reads, resolved)
+    return Instance(node.definition, reads, resolved, node.output_shapes)
 
 
 def _assemble_board(

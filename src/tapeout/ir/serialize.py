@@ -141,6 +141,8 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             "events": {k: _ser_event(v) for k, v in node.events},
             "tensor_events": {k: _ser_tensor_spec(v) for k, v in node.tensor_events},
         }
+        if node.output_shapes:
+            payload["output_shapes"] = {k: list(v) for k, v in node.output_shapes}
         if node.nttp_args:
             payload["nttp_args"] = {k: v.to_wire() for k, v in node.nttp_args}
         if node.params is not None:
