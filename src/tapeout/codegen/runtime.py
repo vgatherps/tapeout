@@ -219,7 +219,9 @@ def validate_param(name: str, value: Any, expected: str | type[Any]) -> Hashable
         validated: Hashable = validate_scalar_param(name, value, expected)
         return validated
     if not isinstance(value, expected):
-        raise TypeError(f"param {name!r} expected {expected.__name__}, got {type(value).__name__}")
+        raise TypeError(
+            f"param {name!r} expected {expected.__name__}, got {type(value).__name__}"
+        )
     if not isinstance(value, BaseModel):
         raise TypeError(f"param struct {expected.__name__} must be a Pydantic BaseModel instance")
     return value
@@ -244,7 +246,9 @@ def validate_nttp_param(
             f"NTTP parameter {name!r} expected {expected.__name__}, got {type(value).__name__}"
         )
     if not isinstance(value, BaseModel):
-        raise TypeError(f"NTTP struct {expected.__name__} must be a Pydantic BaseModel instance")
+        raise TypeError(
+            f"NTTP struct {expected.__name__} must be a Pydantic BaseModel instance"
+        )
     assert node_spec is not None
     np_spec = node_spec.nttp_param_map()[name]
     return coerce_structural_value(

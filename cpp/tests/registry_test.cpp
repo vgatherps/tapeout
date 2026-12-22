@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <fstream>
 #include <ostream>
+#include <span>
 #include <sstream>
 #include <streambuf>
 #include <string>
@@ -46,6 +47,14 @@ TAPEOUT_TEST_LEVEL_SPEC(registry_fixture::Ask)
 #undef TAPEOUT_TEST_LEVEL_SPEC
 
 namespace registry_fixture {
+
+template <std::size_t N>
+struct First {
+    static void compute(tapeout::In<tapeout::Vector<double, N>, "x"> x, tapeout::Out<double, "first"> first) {
+        first.set(x[0]);
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, First, compute)>;
+};
 
 struct DynamicOutput {
     static void compute(tapeout::Out<tapeout::Matrix<double, 2>, "samples"> samples) { samples.invalidate(); }
@@ -92,6 +101,7 @@ struct AskQuoter {
 
 }  // namespace registry_fixture
 
+TAPEOUT_TEMPLATE(registry_fixture::First, "registry_test.cpp", tapeout::Nttp<std::size_t, "n", std::dynamic_extent, 4>);
 TAPEOUT_TYPE(registry_fixture::DynamicOutput, "registry_test.cpp");
 TAPEOUT_TEMPLATE(registry_fixture::ComputedOutput, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(registry_fixture::ComputedInput, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
@@ -115,6 +125,16 @@ tapeout::NodeDesc node(std::string name, std::string cpp_type) {
 }
 
 }  // namespace
+
+TEST_CASE("a dynamic extent example still identifies the input size parameter") {
+    const auto desc = tapeout::describe_family<registry_fixture::First>();
+    const auto result = tapeout::registry_json({&desc, 1});
+    REQUIRE(result.error.empty());
+    const auto doc = nlohmann::json::parse(result.json);
+    const auto& node = doc["nodes"][0];
+    CHECK(node["methods"][0]["ports"][0]["dims"] == nlohmann::json::array({"n"}));
+    CHECK(node["nttp_params"][0]["source"] == "inferred");
+}
 
 TEST_CASE("a dynamic output dimension prevents the dump and names the port") {
     const auto desc = tapeout::describe<registry_fixture::DynamicOutput>();

@@ -466,22 +466,20 @@ def generate_nodes_code(
         specs = registry.type_map()
         roots = sorted(used_types)
         declarations = {
-            spec.name: spec for name in roots for spec in _transitive_type_contracts(name, specs)
+            spec.name: spec
+            for name in roots
+            for spec in _transitive_type_contracts(name, specs)
         }
         expected = {name: _semantic_wire(spec) for name, spec in declarations.items()}
-        body_blocks.append(
-            "\n".join(
-                [
-                    "_to_TYPE_CONTRACTS = {",
-                    *(f"    {name!r}: {type_py_names[name]}._to_contracts," for name in roots),
-                    "}",
-                    "_to_TYPE_SPECS = _to_rt.bind_split_types(",
-                    "    _to_TYPE_CONTRACTS,",
-                    f"    {_format_literal(expected, indent=4)},",
-                    ")",
-                ]
-            )
-        )
+        body_blocks.append("\n".join([
+            "_to_TYPE_CONTRACTS = {",
+            *(f"    {name!r}: {type_py_names[name]}._to_contracts," for name in roots),
+            "}",
+            "_to_TYPE_SPECS = _to_rt.bind_split_types(",
+            "    _to_TYPE_CONTRACTS,",
+            f"    {_format_literal(expected, indent=4)},",
+            ")",
+        ]))
     elif has_nodes:
         body_blocks.append(
             "_to_TYPE_SPECS, _to_TYPE_CONTRACTS = _to_rt.precompute_type_contracts(())"

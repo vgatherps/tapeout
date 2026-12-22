@@ -499,6 +499,32 @@ def test_generate_bundle_from_real_cpp_basic_registry(tmp_path: Path) -> None:
     assert add_node["inputs"]["b"] == {"node": 0, "port": "output"}
 
 
+def test_event_tensor_without_declared_rank(tmp_path: Path) -> None:
+    payload = {**_PAYLOAD, "kind": "event_tensor_payload"}
+    node = {**_NODE, "methods": [{**_EVENT, "ports": [payload]}]}
+    source = tmp_path / "registry.json"
+    source.write_text(json.dumps({"schema_version": 2, "types": [_F64], "nodes": [node]}))
+    codegen_cli([str(source), "--split-dir", str(tmp_path / "bindings")])
+    client = tmp_path / "client.py"
+    client.write_text("""\
+from bindings import F64, Read
+from tapeout import Graph, NodeCall
+
+with Graph() as g:
+    clock = F64.external("clock")
+    vector = F64.external_tensor("v", (3,))
+    matrix = F64.external_tensor("m", (2, 3))
+    Read(vector)
+    sampled = matrix.trigger_like(clock)
+    call = g.nodes[Read(sampled).node_id]
+    assert isinstance(call, NodeCall)
+    (name, event), = call.tensor_events
+    assert name == "tick" and event.ref == sampled.ref and event.shape == (2, 3)
+""")
+    subprocess.run([sys.executable, "-m", "mypy", "--strict", str(tmp_path)], check=True)
+    subprocess.run([sys.executable, str(client)], check=True)
+
+
 @pytest.mark.parametrize("split", [False, True], ids=["bundle", "split"])
 def test_generated_external_event_roles(tmp_path: Path, split: bool) -> None:
     registry = json.loads(BASIC_REGISTRY_PATH.read_text())

@@ -120,6 +120,7 @@ tapeout_compile_fail(init_listed_twice "tapeout: a node has at most one init.*2 
 tapeout_compile_fail(compute_listed_twice "tapeout: a node has at most one compute.*2 errors? generated")
 tapeout_compile_fail(method_name_reused "tapeout: listed methods have distinct names")
 tapeout_compile_fail(event_name_reused "tapeout: two event methods must have different EventIn names")
+tapeout_compile_fail(tensor_event_name_reused "tapeout: two event methods must have different EventIn names")
 foreach(conflict IN ITEMS port_value_type port_kind port_access port_ephemeral tensor_size tensor_rank
                           tensor_dynamic tensor_scalar)
     tapeout_compile_fail(${conflict}_conflict "tapeout: a port name has one access, kind, value type and ephemeral setting across the node's methods")

@@ -431,8 +431,8 @@ inline bool matches_probe(const PortTypeArgDesc& arg, const NttpValueDesc& probe
 
 inline bool matches_probe(const PortDimDesc& dim, const NttpValueDesc& probe) {
     const auto size = std::get<std::size_t>(dim);
-    return size != std::dynamic_extent && ((probe.type == "u64" && size == probe.scalar.u64_val) ||
-                                           (probe.type == "i64" && std::cmp_equal(size, probe.scalar.i64_val)));
+    return (probe.type == "u64" && size == probe.scalar.u64_val) ||
+           (probe.type == "i64" && std::cmp_equal(size, probe.scalar.i64_val));
 }
 
 template <template <auto...> class Template, class... Params>
