@@ -488,6 +488,12 @@ class PortSpec(BaseModel):
                 raise ValueError(f"port {self.name!r}: invalid shape_fn path {self.shape_fn!r}")
             if self.dims is None:
                 raise ValueError(f"port {self.name!r}: shape_fn requires dims")
+            for dim in self.dims:
+                if isinstance(dim, str):
+                    raise ValueError(
+                        f"port {self.name!r}: dimension {dim!r} must be an integer or null "
+                        f"with shape_fn"
+                    )
         if self.ndim is not None:
             if not self.is_tensor:
                 raise ValueError(f"non-tensor port {self.name!r} must not declare 'ndim'")

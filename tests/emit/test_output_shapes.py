@@ -137,6 +137,12 @@ def test_shape_function_path_rejects_debug(path: str) -> None:
         PortSpec(name="y", access="write", kind="tensor", type="F64", dims=(None,), shape_fn=path)
 
 
+def test_shape_function_port_rejects_parameter_dimension() -> None:
+    with pytest.raises(ValueError, match="'N'.*shape_fn"):
+        PortSpec(name="y", access="write", kind="tensor", type="F64", dims=("N", None),
+                 shape_fn="shapes.like_x")
+
+
 def test_split_package_calls_shape_function(tmp_path: Path, registry_path: Path) -> None:
     write_shapes(tmp_path, "(9,)")
     codegen_cli([str(registry_path), "--split-dir", str(tmp_path / "split_nodes")])
