@@ -25,6 +25,8 @@ def tensor_registry(tmp_path_factory: pytest.TempPathFactory) -> Path:
 #include <iostream>
 
 tapeout::RegisterFamily<tapeout_test::DotTensor> dot{};
+tapeout::RegisterFamily<tapeout_test::BarBuilder> bars{};
+tapeout::Register<tapeout_test::Quote> quote{};
 tapeout::RegisterFamily<tapeout_test::TensorWindowSum> window{};
 tapeout::Register<tapeout_test::Sum> sum{};
 tapeout::Register<tapeout_test::ReverseThree> reverse{};
@@ -133,14 +135,21 @@ def test_window_rejects_plain_data(tensors: Any) -> None:
 def test_mypy_checks_tensor_input_rank_and_trigger(tensor_registry: Path, tmp_path: Path) -> None:
     (tmp_path / "nodes.py").write_text(generate_bundle(tensor_registry))
     valid = """\
-from nodes import F32, F64, MatMul, RowSums, Sum, TensorWindowSum
-from tapeout import Graph
+from typing import assert_type
+from nodes import F32, F64, BarBuilder, MatMul, Quote, RowSums, Sum, TensorWindowSum
+from tapeout import Event, Graph, Tensor1D, Tensor2D
 
 with Graph():
     v = F64.external_tensor("v", (2,))
     m = F64.external_tensor("m", (2, 2))
     x = F32.external_tensor("x", (2,))
     Sum(v)
+    bar = assert_type(BarBuilder(v), Tensor1D[F64, Event])
+    Sum(bar)
+    quote = Quote(v[0])
+    assert_type(quote.mid, F64)
+    assert_type(quote.book, Tensor2D[F64, Event])
+    RowSums(a=quote.book, b=m)
     RowSums(a=m, b=MatMul(a=m, b=m))
     data = TensorWindowSum(x=x, window=2)
     TensorWindowSum(x=data.trigger_like(v), window=2)

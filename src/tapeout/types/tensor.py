@@ -100,6 +100,17 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
     ) -> None: ...
 
     @overload
+    def __init__(
+        self: Tensor[Elem, Shape, Event],
+        element_type: type[ScalarFactory[Elem]],
+        graph: Graph,
+        *,
+        spec: TensorSpec,
+        _binding: Event,
+        tags: Tags | None = None,
+    ) -> None: ...
+
+    @overload
     def __init__(self: Tensor[Elem, Shape, Value], *, _data: _TensorData[Elem]) -> None: ...
 
     @overload
@@ -562,6 +573,21 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
                 raise ValueError(f"cannot squeeze axis 1 of shape {self.shape}")
             return self.reshape(rows)
         raise ValueError(f"squeeze axis must be 0, 1, or None, got {axis!r}")
+
+
+def event_tensor[E: Scalar[Value], D: tuple[int, ...]](
+    graph: Graph,
+    node_id: int,
+    port: str,
+    element_type: type[ScalarFactory[E]],
+    shape: D,
+    *,
+    tags: Tags | None = None,
+) -> Tensor[E, D, Event]:
+    ref = OutputRef(node_id=node_id, port=port)
+    return Tensor(
+        element_type, graph, spec=TensorSpec(ref=ref, shape=shape), _binding=Event(ref), tags=tags
+    )
 
 
 # Python 3.12-compatible generic rank aliases (element type is always open!)

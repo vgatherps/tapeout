@@ -32,6 +32,8 @@ Use [`Vector` or `Matrix`](include/tapeout/tensor.hpp) to index a flat buffer wi
 
 In a node, write `In<Vector<double, 4>, "x">` without `const`. `In` and `EventIn` make the elements read-only. Use `valid_ref(i)` or `valid_ref(r, c)` to get a pointer or null. Direct reads require an always-loadable element type. `Out` writes the original buffer and leaves untouched elements alone. `invalidate()` marks every element invalid. See the [port tests](tests/tensor_port_test.cpp).
 
+`EventOut<Vector<double, N>, "bar"> bar` writes the same way as `Out`. Call `bar.trigger()` when the vector is ready for downstream event handlers. Ordinary inputs can read the latest values even when `bar` hasn't fired. Cleanup clears the flag and keeps the values.
+
 Register [tensor nodes](tests/nodes/tensors.hpp) like scalar nodes. Use a literal or a template parameter for each dimension. Inputs can also leave a dimension dynamic: `In<Matrix<double, R>, "x">` has `R` rows and accepts any column count. Python infers `R` from the input. Avoid expressions like `2 * R`: registration rejects them when the examples reveal the dependency.
 
 Native boards pass whole external tensors, gathers and node outputs directly to tensor inputs. Each tensor output has its own buffer. See the [native tensor tests](../tests/emit/test_tensor_board.py) for examples.

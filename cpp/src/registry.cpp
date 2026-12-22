@@ -67,6 +67,7 @@ std::string_view port_kind_name(PortKind kind) {
         case PortKind::event_payload: return "event_payload";
         case PortKind::event_tensor_payload: return "event_tensor_payload";
         case PortKind::event: return "event";
+        case PortKind::event_tensor: return "event_tensor";
         case PortKind::param: return "param";
     }
     return {};

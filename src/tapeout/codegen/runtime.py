@@ -38,6 +38,7 @@ from tapeout.types.edge import Edge, ensure_same_graph
 from tapeout.types.links import Value
 from tapeout.types.scalar import Scalar, ScalarFactory
 from tapeout.types.tensor import Tensor
+from tapeout.types.tensor import event_tensor as event_tensor
 
 
 def validate_and_resolve_graph(

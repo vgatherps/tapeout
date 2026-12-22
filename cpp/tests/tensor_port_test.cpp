@@ -15,6 +15,7 @@
 
 using overloads::Sample;
 using tapeout::EventIn;
+using tapeout::EventOut;
 using tapeout::In;
 using tapeout::Matrix;
 using tapeout::Out;
@@ -79,6 +80,55 @@ TEST_CASE("Tensor handlers leave unwritten elements alone") {
     CHECK(result[2] == last);
 }
 
+struct FlagProxy {
+    bool value = false;
+    operator bool&() { return value; }
+};
+
+static_assert(!std::is_constructible_v<EventOut<Vector<double, 2>, "v">, double*, FlagProxy>);
+static_assert(!std::is_constructible_v<EventOut<Vector<double>, "v">, double*, std::size_t, FlagProxy&>);
+static_assert(!std::is_constructible_v<EventOut<Matrix<double>, "m">, double*, std::size_t, std::size_t, FlagProxy>);
+
+struct DerivedSample : Sample {};
+static_assert(std::is_constructible_v<EventOut<Vector<Sample, 2>, "v">, Sample*, bool&>);
+static_assert(!std::is_constructible_v<EventOut<Vector<Sample, 2>, "v">, DerivedSample*, bool&>);
+static_assert(!std::is_constructible_v<EventOut<Vector<Sample>, "v">, DerivedSample*, std::size_t, bool&>);
+static_assert(!std::is_constructible_v<EventOut<Matrix<Sample>, "m">, DerivedSample*, std::size_t, std::size_t, bool&>);
+static_assert(!std::is_constructible_v<EventOut<Vector<double, 2>, "v">, std::nullptr_t, bool&>);
+static_assert(std::is_convertible_v<EventOut<Vector<double, 5>, "y">, EventOut<Vector<double>, "y">>);
+static_assert(!std::is_convertible_v<EventOut<Vector<double, 5>, "y">, EventOut<Vector<double, 4>, "y">>);
+static_assert(!std::is_convertible_v<EventOut<Matrix<double, 2, 3>, "y">, EventOut<Matrix<double, 4>, "y">>);
+
+TEST_CASE("A dynamic tensor event writes and triggers the original fixed argument") {
+    bool fired = false;
+    double values[6]{};
+    EventOut<Matrix<double, 2>, "m"> out = EventOut<Matrix<double, 2, 3>, "m">{values, fired};
+    CHECK(out.cols() == 3);
+    out(1, 2) = 7;
+    CHECK(values[5] == 7);
+    CHECK_FALSE(fired);
+    out.trigger();
+    CHECK(fired);
+}
+
+TEST_CASE("Tensor events take dynamic sizes before the flag and only fire on trigger") {
+    bool fired = false;
+    double values[]{1, 2, 3, 4, 5, 6};
+    EventOut<Vector<double>, "v"> v{values, 6, fired};
+    EventOut<Matrix<double, 2>, "m"> m{values, 3, fired};
+    EventOut<Matrix<double>, "out"> out{values, 2, 3, fired};
+    CHECK(out.rows() == 2);
+    CHECK(out.cols() == 3);
+    out.row(1)[2] = 9;
+    CHECK(m.col(2)[1] == 9);
+    CHECK(v[5] == 9);
+    v.invalidate();
+    CHECK_FALSE(tapeout::Value<double>::is_valid(out(1, 2)));
+    CHECK_FALSE(fired);
+    out.trigger();
+    CHECK(fired);
+}
+
 TEST_CASE("Matrix ports share column-major storage and inputs are read-only") {
     double values[]{0, 1, 2, 3, 4, 5};
     const Out<Matrix<double, 2>, "y"> y{values, 3};
@@ -128,6 +178,21 @@ static_assert(!UncheckedRead<In<Matrix<Sample, 2, 2>, "x">>);
 static_assert(!UncheckedRead<EventIn<Matrix<Sample>, "x">>);
 static_assert(!WholeValidity<In<Vector<double>, "x">>);
 static_assert(!WholeValidity<EventIn<Matrix<double>, "x">>);
+
+TEST_CASE("A tensor event can publish partially valid nonassignable samples") {
+    Sample values[]{{1}, {2}};
+    bool fired = false;
+    EventOut<Vector<Sample, 2>, "samples"> out{values, fired};
+    const EventIn<Vector<Sample, 2>, "x"> in{values};
+    out.invalidate();
+    out[1].value = 7;
+    CHECK_FALSE(fired);
+    out.trigger();
+    CHECK(fired);
+    CHECK(in.valid_ref(0) == nullptr);
+    REQUIRE(in.valid_ref(1) != nullptr);
+    CHECK(in.valid_ref(1)->value == 7);
+}
 
 TEST_CASE("Checked inputs borrow only valid elements, even for nonassignable values") {
     Sample values[]{{1}, {-1}, {2}, {-1}};

@@ -501,9 +501,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
             if method.kind == "cleanup":
                 raise ValueError(f"native boards do not support cleanup methods on {nodes[i].name}")
             for port in method.ports:
-                if port.is_aggregate or port.kind == "event_tensor" or (
-                    port.is_tensor and (port.ephemeral or port.dims is None)
-                ):
+                if port.is_aggregate or (port.is_tensor and (port.ephemeral or port.dims is None)):
                     raise ValueError(f"unsupported native port {port.name!r}: {port.kind}")
                 if port.is_param:
                     continue
@@ -513,6 +511,10 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
                     continue
                 output = OutputRef(i, port.name)
                 names[output] = concrete
+                if port.is_event:
+                    if output in spec.in_place:
+                        raise ValueError(f"cannot place event output {output} in a buffer")
+                    triggers.add(output)
                 if port.is_tensor:
                     if output in spec.in_place:
                         raise ValueError(f"cannot place tensor output {output} in a gather")
@@ -525,10 +527,6 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
                     if output in spec.in_place:
                         raise ValueError(f"cannot place immutable output {output} in a buffer")
                     continue
-                if port.kind == "event":
-                    if output in spec.in_place:
-                        raise ValueError(f"cannot place event output {output} in a buffer")
-                    triggers.add(output)
                 if port.ephemeral and output not in spec.in_place:
                     candidates[output] = concrete
     for trigger in events:

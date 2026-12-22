@@ -267,6 +267,20 @@ class NodeOutputs:
         self._port_cache[port] = handle
         return handle
 
+    def _cached_event_tensor[S: Scalar[Value], D: tuple[int, ...]](
+        self, port: str, element_type: type[ScalarFactory[S]], shape: D
+    ) -> Tensor[S, D, Event]:
+        cached: Tensor[S, D, Event] | None = self._port_cache.get(port)
+        if cached is not None:
+            return cached
+        from tapeout.types.tensor import event_tensor
+
+        handle = event_tensor(
+            self._graph, self._node_id, port, element_type, shape, tags=self._tags
+        )
+        self._port_cache[port] = handle
+        return handle
+
     def tag(self, name: str) -> Self:
         if not name:
             raise ValueError("tag name must be non-empty")
