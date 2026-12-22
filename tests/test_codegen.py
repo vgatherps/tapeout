@@ -360,6 +360,52 @@ def test_graph_int_does_not_shadow_param_types(tmp_path: Path, split: bool) -> N
             sys.modules.pop(f"{name}.{child}", None)
 
 
+@pytest.mark.parametrize("split", [False, True], ids=["bundle", "split"])
+def test_shadowed_family_preserves_inferred_dimension_and_explicit_zero(
+    tmp_path: Path, split: bool
+) -> None:
+    from tapeout.registry import StructuralScalar, ValueType
+
+    n = {"name": "n", "type": "u64", "cpp_type": "std::size_t"}
+    bias = {"name": "bias", "type": "f64", "cpp_type": "double"}
+    value = {"name": "tuple", "kind": "opaque", "cpp_type": "Tuple", "nttp_params": [n, bias]}
+    x = {"name": "x", "access": "read", "type": "F64", "kind": "tensor", "dims": ["n"]}
+    out = {
+        "name": "out",
+        "access": "write",
+        "type": "tuple",
+        "kind": "scalar",
+        "type_args": [{"kind": "parameter", "value": arg} for arg in ("n", "bias")],
+    }
+    node = {
+        **_NODE,
+        "nttp_params": [n, bias],
+        "methods": [{**_COMPUTE, "ports": [x, out]}],
+    }
+    data = {"schema_version": 2, "types": [_F64, value], "nodes": [node]}
+    source = tmp_path / "registry.json"
+    source.write_text(json.dumps(data))
+    target = tmp_path / ("family" if split else "family.py")
+    codegen_cli([str(source), "--split-dir" if split else "-o", str(target)])
+    name = "_tapeout_test_family"
+    try:
+        m = _import_module_from_path(name, target / "__init__.py" if split else target)
+        with Graph():
+            samples = m.F64.external_tensor("samples", (3,))
+            neg = m.Read(x=samples, bias=-0.0)
+            pos = m.Read(x=samples, bias=0.0)
+            assert type(neg) is m.tuple
+            assert neg.value_type == ValueType(
+                "tuple",
+                (("n", StructuralScalar("u64", 3)), ("bias", StructuralScalar("f64", -0.0))),
+            )
+            assert pos.value_type != neg.value_type
+            assert pos.ref != neg.ref
+    finally:
+        for child in ("types", "nodes"):
+            sys.modules.pop(f"{name}.{child}", None)
+
+
 def test_generate_bundle_from_real_cpp_basic_registry(tmp_path: Path) -> None:
     registry = load_registry(BASIC_REGISTRY_PATH)
     code = generate_bundle(registry)
@@ -561,6 +607,61 @@ g.add_trigger_group("originals", [x, m, v])
         runtime.append(f"with pytest.raises(TypeError, match={message!r}):\n    {line}")
     client.write_text("\n".join(runtime))
     subprocess.run([sys.executable, str(client)], check=True)
+
+
+def test_split_factories_check_nested_declarations_from_package_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tapeout.prep import index_registry, load_graph_json, prepare_graph
+
+    package = "_shared_book_types"
+    codegen_cli([str(BASIC_REGISTRY_PATH), "--split-dir", str(tmp_path / package)])
+    monkeypatch.syspath_prepend(str(tmp_path))
+    raw = json.loads(BASIC_REGISTRY_PATH.read_text())
+    raw["nodes"] = [node for node in raw["nodes"] if node["name"] == "MidPrice"]
+    types = {spec["name"]: spec for spec in raw["types"]}
+    types["Level"]["cpp_header"] = "other.hpp"
+    types["Point2D"]["cpp_type"] = "Unrelated"
+
+    def factories(name: str) -> Any:
+        module = tmp_path / f"{name}.py"
+        module.write_text(generate_nodes_code(load_registry(raw), types_module=package))
+        return _import_module_from_path(name, module)
+
+    try:
+        prices = factories("_standalone_prices")
+        with Graph() as graph:
+            graph.add_output("mid", prices.MidPrice(bbo=prices.BBO.external("book")))
+        registry = index_registry(load_registry(BASIC_REGISTRY_PATH))
+        for source in (graph, load_graph_json(graph.to_json())):
+            prepare_graph(source, registry, require_contracts=True)
+
+        # BBO and its nested F64 have both been checked before the F64 export.
+        for alias in ("BBO", "Point2D"):
+            with monkeypatch.context() as patch:
+                shared = sys.modules[package]
+                patch.setattr(shared, "F64", getattr(shared, alias))
+                with pytest.raises(ValueError, match=f"expected 'F64', found '{alias}'"):
+                    factories("_aliased_prices")
+
+        # A factory with only a struct port doesn't otherwise depend on F64.
+        raw["nodes"][0]["methods"][0]["ports"] = [
+            {"name": "book", "access": "write", "type": "BBO", "kind": "scalar"}
+        ]
+        raw["types"].append({"name": "F32", "cpp_type": "float", "kind": "builtin"})
+        for field in types["Level"]["fields"]:
+            field["type"] = "F32"
+        diagnostic = r"Level.fields\[0\].type: expected 'F32', found 'F64'"
+        with pytest.raises(ValueError, match=diagnostic):
+            factories("_stale_prices")
+
+        types["BBO"]["name"] = "old::BBO"
+        raw["nodes"][0]["methods"][0]["ports"][0]["type"] = "old::BBO"
+        with pytest.raises(ValueError, match="BBO.name: expected 'old::BBO', found 'BBO'"):
+            factories("_renamed_book")
+    finally:
+        for suffix in ("", ".types", ".nodes", ".params"):
+            sys.modules.pop(package + suffix, None)
 
 
 def test_generated_bundle_split_empty_and_shadowing_pass_strict_mypy_and_ruff(

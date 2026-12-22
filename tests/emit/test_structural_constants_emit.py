@@ -1607,8 +1607,7 @@ def test_stale_bindings_against_matching_reordered_registry_and_headers_caught_i
             compile_board(target, new_reg, name="stale_mat", shared=False)
         msg = str(exc_info.value)
         assert "Template contract mismatch: value family 'Matrix'" in msg
-        assert "parameter 0: expected rows (u64), found cols (u64)" in msg
-        assert "parameter 1: expected cols (u64), found rows (u64)" in msg
+        assert "nttp_params[0].name: expected 'rows', found 'cols'" in msg
 
 
 def test_stale_header_added_defaulted_nttp_struct_field_fails_compilation_with_positive_control(

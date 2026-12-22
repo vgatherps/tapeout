@@ -26,8 +26,7 @@ from tapeout.registry.contracts import (
     GraphContracts,
     NodeFamilyContract,
     ValueFamilyContract,
-    diff_node_contract,
-    diff_type_contract,
+    _contract_difference,
 )
 from tapeout.registry.structural import ValueType
 
@@ -188,35 +187,41 @@ class Graph:
         except KeyError:
             raise TypeError(f"unknown output port {port!r} on node {node_id}") from None
 
-    def record_type_contract(self, contract: ValueFamilyContract) -> None:
-        """Record the originating value-family contract used while authoring this graph."""
+    def _record_contracts(
+        self,
+        types: tuple[ValueFamilyContract, ...],
+        node: NodeFamilyContract | None = None,
+    ) -> None:
+        """Record a generated factory's precomputed, name-unique declarations atomically."""
         self._check_ambient()
-        existing = self._type_contracts.get(contract.name)
-        if existing is not None:
-            if existing is contract:
-                return
-            if diff_type_contract(existing, contract):
-                raise ValueError(
-                    f"conflicting generated bindings for value family {contract.name!r} "
-                    f"in the same Graph"
-                )
-            return
-        self._type_contracts[contract.name] = contract
+        existing_node = self._node_contracts.get(node.name) if node is not None else None
+        if (
+            node is not None
+            and existing_node is not None
+            and existing_node is not node
+            and (diff := _contract_difference(existing_node, node))
+        ):
+            raise ValueError(
+                f"conflicting generated bindings for node family {node.name!r} "
+                f"in the same Graph: {diff}; regenerate Python bindings from one registry"
+            )
 
-    def record_node_contract(self, contract: NodeFamilyContract) -> None:
-        """Record the originating node-family contract used while authoring this graph."""
-        self._check_ambient()
-        existing = self._node_contracts.get(contract.name)
-        if existing is not None:
-            if existing is contract:
-                return
-            if diff_node_contract(existing, contract):
+        new_types = False
+        for spec in types:
+            existing = self._type_contracts.get(spec.name)
+            if existing is None:
+                new_types = True
+            elif existing is not spec and (diff := _contract_difference(existing, spec)):
                 raise ValueError(
-                    f"conflicting generated bindings for node family {contract.name!r} "
-                    f"in the same Graph"
+                    f"conflicting generated bindings for value family {spec.name!r} "
+                    f"in the same Graph: {diff}; regenerate Python bindings from one registry"
                 )
-            return
-        self._node_contracts[contract.name] = contract
+
+        if node is not None and existing_node is None:
+            self._node_contracts[node.name] = node
+        if new_types:
+            for spec in types:
+                self._type_contracts.setdefault(spec.name, spec)
 
     def snapshot_node_ids(self) -> frozenset[int]:
         """Return the current set of registered node IDs (for delta-capture)."""

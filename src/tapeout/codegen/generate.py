@@ -9,11 +9,7 @@ from typing import Any
 
 from tapeout.codegen.magic_gen import render_type_methods, resolve_magic_spec
 from tapeout.codegen.magic_spec import MagicSpec, load_magic_spec
-from tapeout.codegen.nodes_gen import (
-    generate_nodes_code,
-    render_family_types_block,
-    render_node_block,
-)
+from tapeout.codegen.nodes_gen import generate_nodes_code, render_node_block
 from tapeout.codegen.params_gen import (
     collect_param_structs,
     generate_params_code,
@@ -121,17 +117,12 @@ def generate_bundle(
         body_blocks.append(render_type_class(spec, type_py_names, methods_code=methods_code))
         all_exports.append(spec.python_name)
 
-    if has_types:
+    if has_types or has_nodes:
         body_blocks.append(render_type_contracts_block(registry))
-    elif has_nodes:
-        body_blocks.append("_to_TYPE_CONTRACTS = _to_rt.precompute_type_contracts(())")
 
     for pspec in param_structs:
         body_blocks.append(render_param_struct(pspec))
         all_exports.append(pspec.python_struct_name)
-
-    if has_nodes:
-        body_blocks.append(render_family_types_block(registry))
 
     for node, ports in resolved:
         code, exports = render_node_block(node, ports, type_py_names)
