@@ -164,6 +164,10 @@ with Graph() as g:
     g.add_output("total", Sum(x=y))
 ```
 
+An output sized by a number or a template parameter needs nothing more. If the size is
+dynamic or computed, like `Vector<double, 2 * N>`, name a
+[Python function that returns it](src/tapeout/codegen/README.md#tensor-output-shapes).
+
 To sample on another event, pass `x.trigger_like(tick)` instead of `x`. To emit an event,
 write the `EventOut` elements and call `trigger()` when they're ready. Writing alone
 doesn't fire the event.
@@ -172,8 +176,9 @@ Tensor ports require contiguous, column-major storage. A 2×3 matrix stores the 
 elements of column 0 first, then column 1, then column 2. Use `m(r, c)` to index it.
 `Matrix<double, 2>` fixes the row count and leaves `m.cols()` dynamic. `Matrix<double>`
 leaves both `m.rows()` and `m.cols()` dynamic. Inside a node, `m.col(c)` is contiguous
-and `m.row(r)` steps by `m.rows()` elements. A row, transpose or stepped slice can't
-feed a tensor port. Use a node to write the reordered elements into a new output.
+and `m.row(r)` steps by `m.rows()` elements. In Python, a column such as `m[:, 1]` can feed
+a tensor port. A row, transpose or stepped slice can't. Use a node to write the reordered
+elements into a new output.
 
 If a node header includes `<tapeout/eigen.hpp>`, make Eigen's include directory `PUBLIC`
 on the node library, for example `target_include_directories(my_nodes SYSTEM PUBLIC "${EIGEN_DIR}")`
