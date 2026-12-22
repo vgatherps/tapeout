@@ -38,7 +38,9 @@ Registered `ConstOut` nodes (such as `tapeout::ConstantF64` and `tapeout::Consta
 
 Native nodes can read a whole external tensor, gather or node output without a copy.
 For example, `DotTensor(a=x, b=RollingTensor(x=x, window=100))` reads the current
-vector and its rolling sum. The [tensor board tests](../../../tests/emit/test_tensor_board.py)
+vector and its rolling sum. The vector length fixes the C++ node type. The window is
+a [runtime parameter](../prep/README.md#runtime-parameter-identity) you can change
+when creating the board. The [tensor board tests](../../../tests/emit/test_tensor_board.py)
 cover fixed and dynamic input dimensions. Output sizes come from the C++ declarations
 or a [Python shape function](../codegen/README.md#tensor-output-shapes) at graph construction.
 
@@ -87,7 +89,4 @@ keeps a consumer under `tick`. See the
 [C++ board API](../../../cpp/README.md) in applications. The
 [end-to-end tests](../../../tests/compile/test_compile_board.py) send JSON lines to a
 native test server. [The BBO example](../../../tests/compile/book_server.cpp) supplies the
-C++ type and lets the server reflect its fields. The
-[rolling vector test](../../../tests/emit/test_structural_constants_emit.py) indexes a tensor
-of `Vec<3>` and calls `RollingVector(x=vectors[1].trigger_like(vectors), window=5)`. The input supplies the vector
-width, so only the window needs to be specified.
+C++ type and lets the server reflect its fields.

@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
+#include <vector>
 
 namespace tapeout_test {
 
@@ -86,27 +88,18 @@ struct DotTensor {
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, DotTensor, compute)>;
 };
 
-template <std::size_t N, std::size_t Window>
-struct TensorWindowSum {
-    std::array<std::array<float, N>, Window> history{};
-    std::size_t next = 0;
-
-    void on_x(EventIn<Vector<float, N>, "x"> x, Out<Vector<float, N>, "sum"> sum) {
-        for (std::size_t i = 0; i < N; ++i) {
-            history[next][i] = x[i];
-            sum[i] = 0;
-            for (const auto& sample : history) sum[i] += sample[i];
-        }
-        next = (next + 1) % Window;
-    }
-    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, TensorWindowSum, on_x)>;
-};
-
-template <std::size_t N, std::size_t Window>
+template <std::size_t N>
 struct RollingTensor {
-    std::array<std::array<double, N>, Window> history{};
+    std::vector<std::array<double, N>> history;
     std::array<double, N> total{};
     std::size_t next = 0;
+
+    static RollingTensor init(tapeout::Param<std::size_t, "window"> window) {
+        if (*window == 0) throw std::invalid_argument("RollingTensor window must be positive");
+        RollingTensor node;
+        node.history.resize(*window);
+        return node;
+    }
 
     void on_x(EventIn<Vector<double, N>, "x"> x, Out<Vector<double, N>, "out"> out) {
         for (std::size_t i = 0; i < N; ++i) {
@@ -115,9 +108,10 @@ struct RollingTensor {
             history[next][i] = x[i];
             out[i] = total[i];
         }
-        next = (next + 1) % Window;
+        if (++next == history.size()) next = 0;
     }
-    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, RollingTensor, on_x)>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, RollingTensor, init),
+                                             TAPEOUT_METHOD(event, RollingTensor, on_x)>;
 };
 
 template <std::size_t N>
@@ -263,10 +257,7 @@ TAPEOUT_TYPE(tapeout_test::TileConfig, "nodes/tensors.hpp");
 TAPEOUT_TEMPLATE(tapeout_test::TilePrefix, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "N">,
                  tapeout::Nttp<tapeout_test::TileConfig, "cfg">);
 TAPEOUT_TEMPLATE(tapeout_test::DotTensor, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">);
-TAPEOUT_TEMPLATE(tapeout_test::TensorWindowSum, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">,
-                 tapeout::Nttp<std::size_t, "window">);
-TAPEOUT_TEMPLATE(tapeout_test::RollingTensor, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">,
-                 tapeout::Nttp<std::size_t, "window">);
+TAPEOUT_TEMPLATE(tapeout_test::RollingTensor, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(tapeout_test::BarBuilder, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TYPE(tapeout_test::OrderBook, "nodes/tensors.hpp");
 TAPEOUT_TYPE(tapeout_test::Quote, "nodes/tensors.hpp");

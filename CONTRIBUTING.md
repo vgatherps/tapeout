@@ -85,22 +85,36 @@ Use `Vector<T, N>` or `Matrix<T, Rows, Cols>` inside `In`, `Out`, `EventIn` or `
 The port borrows the board's storage for the duration of the call. Write `double`, not
 `const double`, even on an input. Tapeout makes inputs read-only.
 
-Here are two nodes for `nodes/tensors.hpp`. `RollingTensor` adds the last `Window` vectors
-element by element. It expects finite samples. Put history updates in an event handler:
-`compute` can run any number of times, even when no new sample has arrived.
+Here are two nodes for `nodes/tensors.hpp`. `RollingTensor` keeps a running sum of the last
+`window` vectors. Each event subtracts the oldest sample and adds the new one. It expects
+finite samples. Update history in an event handler: `compute` can run any number of times,
+even when no new sample has arrived.
+
+`N` is a template parameter because it's part of the port type and the compiler can use it
+to optimize the loop. `window` is a runtime parameter because it only sizes the node's history.
+One compiled `RollingTensor<N>` works for every window, so you can change the length when
+you create the board.
 
 ```cpp
 #pragma once
 #include <tapeout/node.hpp>
 #include <array>
 #include <cstddef>
+#include <stdexcept>
+#include <vector>
 
-template <std::size_t N, std::size_t Window>
+template <std::size_t N>
 struct RollingTensor {
-    static_assert(Window > 0);
-    std::array<std::array<double, N>, Window> history{};
+    std::vector<std::array<double, N>> history;
     std::array<double, N> total{};
     std::size_t next = 0;
+
+    static RollingTensor init(tapeout::Param<std::size_t, "window"> window) {
+        if (*window == 0) throw std::invalid_argument("RollingTensor window must be positive");
+        RollingTensor node;
+        node.history.resize(*window);
+        return node;
+    }
 
     void on_x(tapeout::EventIn<tapeout::Vector<double, N>, "x"> x,
               tapeout::Out<tapeout::Vector<double, N>, "out"> out) {
@@ -110,13 +124,13 @@ struct RollingTensor {
             history[next][i] = x[i];
             out[i] = total[i];
         }
-        next = (next + 1) % Window;
+        if (++next == history.size()) next = 0;
     }
-    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, RollingTensor, on_x)>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, RollingTensor, init),
+                                             TAPEOUT_METHOD(event, RollingTensor, on_x)>;
 };
 
-TAPEOUT_TEMPLATE(RollingTensor, "nodes/tensors.hpp",
-                 tapeout::Nttp<std::size_t, "n">, tapeout::Nttp<std::size_t, "window">);
+TAPEOUT_TEMPLATE(RollingTensor, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "n">);
 ```
 
 `Sum` needs no storage of its own. Leave out the length and one compiled function works
@@ -192,12 +206,12 @@ examples](cpp/tests/eigen_test.cpp). Other Tapeout headers don't need Eigen.
 ### Templated node families and compile-time outputs
 
 Use `TAPEOUT_TEMPLATE` for a node or custom value with C++20 non-type template parameters.
-Put domain rules in the template. For example, Python accepts zero as an unsigned `window`,
-but `RollingTensor` needs a positive divisor, so its `static_assert` rejects zero when the
-board compiles.
+Put rules about those parameters in the template. For example, if `FFT<N>` requires a
+power-of-two input length, use `static_assert(std::has_single_bit(N))` with `<bit>` and
+an unsigned `N`.
 
 If the default registration probes don't compile, give two distinct, finite examples.
-For an `FFT<N>` that requires powers of two, use `tapeout::Nttp<std::size_t, "n", 8, 16>`.
+For that `FFT<N>`, use `tapeout::Nttp<std::size_t, "n", 8, 16>`.
 For a struct use `tapeout::Nttp<Cfg, "cfg", Cfg{1, 10}, Cfg{1, 20}>`.
 The compiler rejects non-finite scalar examples. The registry dumper checks struct fields.
 Registration uses the examples to infer port types. They don't restrict graph arguments:

@@ -39,8 +39,8 @@ Keeping wire declarations and C++ structural invariants here guarantees that `co
   - Runtime and template parameters are required scalars or non-empty structs of scalars.
     Declarations for the same C++ struct must agree. The registry and saved graph contracts
     reject the obsolete `bounds` key. Put node-specific constraints in C++, such as
-    `static_assert(Window > 0)`. Python still checks that template arguments fit their
-    declared types and that tensor dimensions are positive.
+    `static_assert(N % 2 == 0)` for a node that reads pairs of elements. Python still checks
+    that template arguments fit their declared types and that tensor dimensions are positive.
   - Node & method invariants: non-empty `methods`, `init` static with at most one `param`
     port and no event ports, stateless nodes (`has_state=False`) static-only, `params`
     consistent with the `init` param port, `event` methods referencing a matching read event

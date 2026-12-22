@@ -27,7 +27,7 @@ def tensor_registry(tmp_path_factory: pytest.TempPathFactory) -> Path:
 tapeout::RegisterFamily<tapeout_test::DotTensor> dot{};
 tapeout::RegisterFamily<tapeout_test::BarBuilder> bars{};
 tapeout::Register<tapeout_test::Quote> quote{};
-tapeout::RegisterFamily<tapeout_test::TensorWindowSum> window{};
+tapeout::RegisterFamily<tapeout_test::RollingTensor> rolling{};
 tapeout::Register<tapeout_test::Sum> sum{};
 tapeout::Register<tapeout_test::ReverseThree> reverse{};
 tapeout::RegisterFamily<tapeout_test::MatMul> matmul{};
@@ -104,8 +104,8 @@ def test_dynamic_columns_are_independent(tensors: Any) -> None:
 
 def test_window_preserves_external_trigger_and_data(tensors: Any) -> None:
     with Graph() as g:
-        x = tensors.F32.external_tensor("x", (32,))
-        y = tensors.TensorWindowSum(x=x, window=100)
+        x = tensors.F64.external_tensor("x", (32,))
+        y = tensors.RollingTensor(x=x, window=100)
         assert y.shape == (32,)
         call = g.nodes[y.ref.node_id]
         assert isinstance(call, NodeCall)
@@ -114,10 +114,10 @@ def test_window_preserves_external_trigger_and_data(tensors: Any) -> None:
 
 def test_window_samples_plain_data_on_another_trigger(tensors: Any) -> None:
     with Graph() as g:
-        x = tensors.F32.external_tensor("x", (32,))
+        x = tensors.F64.external_tensor("x", (32,))
         tick = tensors.F64.external("tick")
-        data = tensors.TensorWindowSum(x=x, window=2)
-        y = tensors.TensorWindowSum(x=data.trigger_like(tick), window=5)
+        data = tensors.RollingTensor(x=x, window=2)
+        y = tensors.RollingTensor(x=data.trigger_like(tick), window=5)
         call = g.nodes[y.ref.node_id]
         assert isinstance(call, NodeCall)
         sampled = EventRef(trigger=ExternalRef("tick"), data=data.ref)
@@ -126,23 +126,22 @@ def test_window_samples_plain_data_on_another_trigger(tensors: Any) -> None:
 
 def test_window_rejects_plain_data(tensors: Any) -> None:
     with Graph():
-        x = tensors.F32.external_tensor("x", (32,))
-        data = tensors.TensorWindowSum(x=x, window=2)
+        x = tensors.F64.external_tensor("x", (32,))
+        data = tensors.RollingTensor(x=x, window=2)
         with pytest.raises(TypeError, match="event port 'x' requires an event"):
-            tensors.TensorWindowSum(x=data, window=5)
+            tensors.RollingTensor(x=data, window=5)
 
 
 def test_mypy_checks_tensor_input_rank_and_trigger(tensor_registry: Path, tmp_path: Path) -> None:
     (tmp_path / "nodes.py").write_text(generate_bundle(tensor_registry))
     valid = """\
 from typing import assert_type
-from nodes import F32, F64, BarBuilder, MatMul, Quote, RowSums, Sum, TensorWindowSum
+from nodes import F64, BarBuilder, MatMul, Quote, RollingTensor, RowSums, Sum
 from tapeout import Event, Graph, Tensor1D, Tensor2D
 
 with Graph():
     v = F64.external_tensor("v", (2,))
     m = F64.external_tensor("m", (2, 2))
-    x = F32.external_tensor("x", (2,))
     Sum(v)
     bar = assert_type(BarBuilder(v), Tensor1D[F64, Event])
     Sum(bar)
@@ -151,14 +150,14 @@ with Graph():
     assert_type(quote.book, Tensor2D[F64, Event])
     RowSums(a=quote.book, b=m)
     RowSums(a=m, b=MatMul(a=m, b=m))
-    data = TensorWindowSum(x=x, window=2)
-    TensorWindowSum(x=data.trigger_like(v), window=2)
+    data = RollingTensor(x=v, window=2)
+    RollingTensor(x=data.trigger_like(v), window=2)
 """
     invalid = [
         "Sum(m)",
         "MatMul(a=m, b=v)",
         "RowSums(a=v, b=m)",
-        "TensorWindowSum(x=data, window=2)",
+        "RollingTensor(x=data, window=2)",
     ]
     client = tmp_path / "client.py"
     client.write_text(valid + "".join(f"    {call}\n" for call in invalid))
