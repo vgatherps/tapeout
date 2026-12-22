@@ -18,6 +18,7 @@ from tapeout.ir.nodes import (
     TensorTranspose,
 )
 from tapeout.ir.refs import OutputRef, data_of
+from tapeout.ir.tensor_view import tensor_view
 from tests._sample_types import Price, Tick
 
 
@@ -395,6 +396,27 @@ def test_dense_inverse_rejects_mismatched_shape() -> None:
     bad_swap: Tensor2D[Price] = Tensor(Price, g, spec=TensorSpec(m.T.spec.ref, (2, 3)))
     with pytest.raises(ValueError, match="TensorTranspose shape"):
         _ = bad_swap.T
+
+
+def test_column_and_vector_slice_select_same_storage_indices() -> None:
+    g = Graph()
+    m = g.add_external_tensor("m", Price, (3, 4))
+    v = g.add_external_tensor("v", Price, (12,))
+    column = tensor_view(g.nodes, m[:, 1].spec.ref).source_indices()
+    run = tensor_view(g.nodes, v[3:6].spec.ref).source_indices()
+    assert not column.flags.writeable
+    np.testing.assert_array_equal(column, [3, 4, 5])
+    np.testing.assert_array_equal(run, column)
+
+
+def test_view_of_lazy_gather_selects_without_materializing() -> None:
+    g = Graph()
+    a, b, c = (g.add_external(name, Price) for name in "abc")
+    x = Tensor.from_1d([a, b, c])
+    selected = x.view[::2]
+    assert selected.is_lazy and x.is_lazy and g.node_count == 0
+    assert _gather(selected).sources == (data_of(a.ref), data_of(c.ref))
+    assert x.is_lazy
 
 
 def test_realized_tensor_views_reshape_unsqueeze_squeeze_and_stacking() -> None:

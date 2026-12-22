@@ -1,4 +1,4 @@
-"""Clean tensor index normalization, output shape computation, and contiguity checks."""
+"""Tensor index normalization and output shape computation."""
 
 from __future__ import annotations
 
@@ -76,29 +76,3 @@ def normalize_indices(index: Any, shape: tuple[int, ...]) -> tuple[DimSpec, ...]
 def compute_output_shape(dims: tuple[DimSpec, ...]) -> tuple[int, ...]:
     """Return output shape after applying ``dims`` (empty tuple means 0D scalar)."""
     return tuple(d.length for d in dims if isinstance(d, DimRange))
-
-
-def is_contiguous_col_major(input_shape: tuple[int, ...], dims: tuple[DimSpec, ...]) -> bool:
-    """Return True iff slicing ``input_shape`` by ``dims`` forms a contiguous column-major block."""
-    out_shape = compute_output_shape(dims)
-    if len(out_shape) == 0:
-        return True
-
-    if len(input_shape) == 1:
-        d0 = dims[0]
-        return isinstance(d0, DimRange) and d0.step == 1
-
-    if len(input_shape) == 2:
-        d0, d1 = dims[0], dims[1]
-        if isinstance(d0, DimRange) and isinstance(d1, DimIndex):
-            return d0.step == 1
-        if isinstance(d0, DimIndex) and isinstance(d1, DimRange):
-            return d1.step == 1 and input_shape[0] == 1
-        if isinstance(d0, DimRange) and isinstance(d1, DimRange):
-            if d0.step != 1 or d1.step != 1:
-                return False
-            if d1.length == 1:
-                return True
-            return d0.start == 0 and d0.stop == input_shape[0]
-
-    return False

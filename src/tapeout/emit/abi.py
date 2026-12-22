@@ -1,5 +1,6 @@
 """Emit the C++20 descriptor for shared and ordinarily linked boards."""
 
+import math
 from collections.abc import Sequence
 from itertools import batched
 
@@ -193,8 +194,8 @@ def _ports(render: Render, inputs: bool) -> list[str]:
     cases = []
     for i, (key, ref) in enumerate(ports.items()):
         resolved = render.bound.resolve(ref)
-        buffer = render.bound.buffers.get(resolved.base)
-        count = buffer.size if buffer is not None and resolved.index is None else 0
+        shape = render.bound.shape_of(resolved)
+        count = math.prod(shape) if shape is not None else 0
         vt = render.bound.type_of(ref)
         abi_type = format_abi_type(vt, render.types_by_name[vt.family])
         event = None if inputs else spec.output_events.get(key)
@@ -203,7 +204,7 @@ def _ports(render: Render, inputs: bool) -> list[str]:
             f"    {{{_literal(key)}, {_literal(abi_type)}, "
             f"typeid({render.types[vt]}).name(), {count}, {is_event}}},"
         )
-        value = render.value(ref) + ("[0]" if count else "")
+        value = render.value(ref) + ("[0]" if count and resolved.index is None else "")
         if inputs:
             flag = render.flag(ExternalRef(key))
             extra = f"std::addressof({flag}), &b->pending, b, cleanup"

@@ -28,11 +28,7 @@ from tapeout.types.scalar import (
     order,
     output_scalar,
 )
-from tapeout.types.slice_utils import (
-    compute_output_shape,
-    is_contiguous_col_major,
-    normalize_indices,
-)
+from tapeout.types.slice_utils import compute_output_shape, normalize_indices
 from tapeout.types.tensor import (
     Tensor,
     Tensor1D,
@@ -66,7 +62,6 @@ __all__ = [
     "ensure_same_graph",
     "event_scalar",
     "float_to_wire",
-    "is_contiguous_col_major",
     "normalize_indices",
     "order",
     "output_scalar",

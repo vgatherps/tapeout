@@ -6,19 +6,14 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 
 from tapeout.ir.nodes import (
-    DimIndex,
     EventTensorSpec,
     FieldAccess,
     GraphNode,
     NodeCall,
     TensorGather,
-    TensorIndex,
-    TensorReshape,
-    TensorSlice,
     TensorSpec,
-    TensorTranspose,
 )
-from tapeout.ir.refs import Endpoint, EventRef, Link, OutputRef
+from tapeout.ir.refs import Endpoint, EventRef, Link
 from tapeout.prep.errors import GraphValidationError
 from tapeout.prep.registry import PortKind
 
@@ -91,47 +86,6 @@ def node_call_port_maps(node: NodeCall, *, node_id: int | None = None) -> NodeCa
             node.aggregate_tensor_inputs, bucket_name="aggregate_tensor_inputs", node_id=node_id
         ),
     )
-
-
-def column_major_index(indices: tuple[int, ...], shape: tuple[int, ...]) -> int:
-    return indices[0] if len(indices) == 1 else indices[0] + indices[1] * shape[0]
-
-
-@dataclass(frozen=True, slots=True)
-class TensorView:
-    source: Endpoint
-    transforms: tuple[TensorSlice | TensorTranspose, ...]
-
-    def source_index(self, index: TensorIndex) -> int:
-        """Map a flat index back to storage. Reshaping preserves column-major offsets."""
-        flat = column_major_index(index.indices, index.source.shape)
-        for view in self.transforms:
-            rows = view.output_shape[0]
-            if isinstance(view, TensorTranspose):
-                flat = flat // rows + (flat % rows) * view.source.shape[0]
-            else:
-                selected = iter(
-                    (flat,) if len(view.output_shape) == 1 else (flat % rows, flat // rows)
-                )
-                indices = tuple(
-                    d.index if isinstance(d, DimIndex) else d.start + d.step * next(selected)
-                    for d in view.dims
-                )
-                flat = column_major_index(indices, view.source.shape)
-        return flat
-
-
-def tensor_view(nodes: Mapping[int, GraphNode], ep: Endpoint) -> TensorView:
-    """Collect the transforms shared by every index into this tensor."""
-    transforms: list[TensorSlice | TensorTranspose] = []
-    while isinstance(ep, OutputRef):
-        node = nodes[ep.node_id]
-        if not isinstance(node, (TensorSlice, TensorReshape, TensorTranspose)):
-            break
-        if not isinstance(node, TensorReshape):
-            transforms.append(node)
-        ep = node.source.ref
-    return TensorView(ep, tuple(transforms))
 
 
 def iter_node_call_links(

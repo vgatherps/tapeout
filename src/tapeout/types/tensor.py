@@ -21,16 +21,13 @@ from tapeout.ir.nodes import (
 )
 from tapeout.ir.refs import Endpoint, ExternalRef, OutputRef
 from tapeout.ir.tags import Tags
+from tapeout.ir.tensor_view import tensor_view
 from tapeout.registry.structural import ValueType
 from tapeout.types.edge import Edge, _resolve_value_type, ensure_same_graph
 from tapeout.types.lazy_bag import LazyBag, _ScalarInput, _Sources, _TensorData
 from tapeout.types.links import PLAIN, Event, External, Value
 from tapeout.types.scalar import Scalar, ScalarFactory
-from tapeout.types.slice_utils import (
-    compute_output_shape,
-    is_contiguous_col_major,
-    normalize_indices,
-)
+from tapeout.types.slice_utils import compute_output_shape, normalize_indices
 
 Elem = TypeVar("Elem", covariant=True, bound=Scalar[Value])
 Shape = TypeVar("Shape", covariant=True, bound=tuple[int, ...], default=tuple[int, ...])
@@ -374,12 +371,6 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
 
     def _slice(self, index: Any, *, require_contiguous: bool) -> Any:
         dims = normalize_indices(index, self.shape)
-        if require_contiguous and not is_contiguous_col_major(self.shape, dims):
-            raise ValueError(
-                f"non-contiguous slice {index!r} on shape {self.shape} cannot be a "
-                f"zero-copy view; use tensor[...] instead of tensor.view[...]"
-            )
-
         if isinstance(self._data, LazyBag):
             result = self._data.slice_by_dims(dims)
             if isinstance(result, LazyBag):
@@ -390,6 +381,14 @@ class Tensor(Edge[L], Generic[Elem, Shape, L]):
                 source=self.spec, dims=dims, output_shape=out_shape,
                 element_type=self.element_value_type,
             )
+            if (
+                require_contiguous
+                and tensor_view(self.graph.nodes, node).contiguous_offset() is None
+            ):
+                raise ValueError(
+                    f"non-contiguous slice {index!r} on shape {self.shape} cannot be a "
+                    f"zero-copy view; use tensor[...] instead of tensor.view[...]"
+                )
             return Tensor(_data=self._view_data(node, out_shape))
         endpoint = self._index(tuple(d.index for d in dims if isinstance(d, DimIndex)))
         return self.element_type._make_value(

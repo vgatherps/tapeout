@@ -20,13 +20,8 @@ from tapeout.ir.nodes import (
     TensorTranspose,
 )
 from tapeout.ir.refs import Endpoint, ExternalRef, Link, OutputRef, data_of
-from tapeout.prep._ir_walk import (
-    TensorView,
-    iter_link_endpoints,
-    iter_node_call_links,
-    iter_node_links,
-    tensor_view,
-)
+from tapeout.ir.tensor_view import TensorView, tensor_view
+from tapeout.prep._ir_walk import iter_link_endpoints, iter_node_call_links, iter_node_links
 from tapeout.prep.access_table import CallId, CallKind, MethodAccess
 from tapeout.prep.call_graph import PreparedGraph
 from tapeout.prep.validator import ValidatedGraph
@@ -260,7 +255,8 @@ def lower_schedule(
 
     views: dict[Endpoint, TensorView] = {}
 
-    def read_storage(ep: Endpoint) -> tuple[Endpoint, int | None]:
+    def read_storage(ep: Endpoint) -> tuple[Endpoint, int | TensorView | None]:
+        """Return the root and gather selection: one slot, a slice or None for all."""
         while isinstance(ep, OutputRef):
             node = snapshot.nodes[ep.node_id]
             if isinstance(node, FieldAccess):
@@ -274,12 +270,13 @@ def lower_schedule(
                 views[ep] = tensor_view(snapshot.nodes, ep)
             view = views[ep]
             source = view.source
-            if (
-                isinstance(node, TensorIndex)
-                and isinstance(source, OutputRef)
-                and isinstance(snapshot.nodes[source.node_id], TensorGather)
+            if isinstance(source, OutputRef) and isinstance(
+                snapshot.nodes[source.node_id], TensorGather
             ):
-                return source, view.source_index(node)
+                if isinstance(node, TensorIndex):
+                    return source, view.source_index(node)
+                if view.has_slice:
+                    return source, view
             return source, None
         return ep, None
 
@@ -302,7 +299,7 @@ def lower_schedule(
         source, slot = read_storage(group.source)
         upstream: Endpoint | NodeId = source
         if slot is not None:
-            assert isinstance(source, OutputRef)
+            assert isinstance(source, OutputRef) and isinstance(slot, int)
             inner = copies_by_buffer.get(source.node_id, {}).get(slot)
             if inner is not None:
                 upstream = inner[0]
@@ -369,13 +366,17 @@ def lower_schedule(
             assert isinstance(ir_node, NodeCall)
             method_reads = methods_by_node[call.graph_node_id].get(call.method_name, frozenset())
             for link in iter_node_call_links(ir_node, method_reads):
-                source, slot = read_storage(data_of(link))
+                source, selected = read_storage(data_of(link))
                 if isinstance(source, OutputRef) and source.node_id in copies_by_buffer:
                     slots = copies_by_buffer[source.node_id]
-                    if slot is None:
+                    if selected is None:
                         deps_set.update(cid for cid, _ in slots.values())
-                    elif slot in slots:
-                        deps_set.add(slots[slot][0])
+                    elif isinstance(selected, TensorView):
+                        for j in selected.source_indices():
+                            if (item := slots.get(int(j))) is not None:
+                                deps_set.add(item[0])
+                    elif selected in slots:
+                        deps_set.add(slots[selected][0])
 
         triggered = tuple(
             event_ids[ev_ref]
