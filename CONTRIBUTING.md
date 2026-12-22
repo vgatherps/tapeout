@@ -14,7 +14,9 @@ ctest --test-dir build --output-on-failure
 Add `-DTAPEOUT_SANITIZE=ON` to the configure line to build the tests with AddressSanitizer and
 UndefinedBehaviorSanitizer.
 CMake fetches [reflect-cpp](https://github.com/munich-data-engineering/reflect-cpp) headers for
-registration. For offline builds set `-DFETCHCONTENT_SOURCE_DIR_REFLECTCPP=/path/to/reflect-cpp`.
+registration. The C++ tests also fetch Eigen 3.4.0. For offline builds set
+`-DFETCHCONTENT_SOURCE_DIR_REFLECTCPP=/path/to/reflect-cpp` and
+`-DFETCHCONTENT_SOURCE_DIR_EIGEN=/path/to/eigen-3.4.0`.
 
 After configuring CMake, `pytest tests/emit` compiles generated boards with `CXX` (default `clang++`)
 and `CXXFLAGS`. Add include paths to `CXXFLAGS` for `nlohmann/json.hpp` and `boost/dll/import.hpp` if needed; set
@@ -77,50 +79,110 @@ in a separate `.cpp` so a board can link those methods without pulling in the re
 the registration constructors. Link the whole node library into the dump program.
 See [custom values](cpp/tests/nodes/structs.hpp) and [Registry and Python bindings](src/tapeout/codegen/README.md).
 
-### Templated node families and compile-time outputs
+### Tensor ports
 
-For nodes whose internal storage or port value types depend on C++20 non-type template parameters,
-declare the value type and node template with `TAPEOUT_TEMPLATE` and register the family once with
-`tapeout::RegisterFamily<Template>`:
+Use `Vector<T, N>` or `Matrix<T, Rows, Cols>` inside `In`, `Out`, `EventIn` or `EventOut`.
+The port borrows the board's storage for the duration of the call. Write `double`, not
+`const double`, even on an input. Tapeout makes inputs read-only.
+
+Here are two nodes for `nodes/tensors.hpp`. `RollingTensor` adds the last `Window` vectors
+element by element. It expects finite samples. Put history updates in an event handler:
+`compute` can run any number of times, even when no new sample has arrived.
 
 ```cpp
-template <std::size_t N>
-struct Vec {
-    static_assert(N > 0);
-    std::array<double, N> data{};
-};
-
-template <std::size_t N>
-struct tapeout::ValueSpec<Vec<N>> {
-    static constexpr Vec<N> invalid() noexcept {
-        Vec<N> v{};
-        v.data.fill(std::numeric_limits<double>::quiet_NaN());
-        return v;
-    }
-    static constexpr void invalidate(Vec<N>& v) noexcept {
-        v.data.fill(std::numeric_limits<double>::quiet_NaN());
-    }
-    static constexpr bool is_valid(const Vec<N>& v) noexcept { return v.data[0] == v.data[0]; }
-};
-
-TAPEOUT_TEMPLATE(Vec, "nodes/vec.hpp", tapeout::Nttp<std::size_t, "n">);
+#pragma once
+#include <tapeout/node.hpp>
+#include <array>
+#include <cstddef>
 
 template <std::size_t N, std::size_t Window>
-struct RollingVector {
+struct RollingTensor {
     static_assert(Window > 0);
-    std::array<double, N * Window> history{};
-    void compute(tapeout::In<Vec<N>, "x"> x, tapeout::Out<Vec<N>, "out"> out);
-    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, RollingVector, compute)>;
-};
-TAPEOUT_TEMPLATE(RollingVector, "nodes/rolling.hpp",
-                 tapeout::Nttp<std::size_t, "n">, tapeout::Nttp<std::size_t, "window">);
+    std::array<std::array<double, N>, Window> history{};
+    std::array<double, N> total{};
+    std::size_t next = 0;
 
-static const tapeout::RegisterFamily<RollingVector> reg_rolling{};
+    void on_x(tapeout::EventIn<tapeout::Vector<double, N>, "x"> x,
+              tapeout::Out<tapeout::Vector<double, N>, "out"> out) {
+        for (std::size_t i = 0; i < N; ++i) {
+            total[i] += x[i] - history[next][i];
+            history[next][i] = x[i];
+            out[i] = total[i];
+        }
+        next = (next + 1) % Window;
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, RollingTensor, on_x)>;
+};
+
+TAPEOUT_TEMPLATE(RollingTensor, "nodes/tensors.hpp",
+                 tapeout::Nttp<std::size_t, "n">, tapeout::Nttp<std::size_t, "window">);
 ```
 
-Put domain rules in the template. For example, `Vec` reads element zero and `RollingVector`
-takes a remainder modulo `Window`. Python accepts zero as an unsigned argument, but the
-`static_assert` rejects it when the board compiles.
+`Sum` needs no storage of its own. Leave out the length and one compiled function works
+for every input length. The graph still fixes the size before the board runs.
+
+```cpp
+struct Sum {
+    static void compute(tapeout::In<tapeout::Vector<double>, "x"> x,
+                        tapeout::Out<double, "out"> out) {
+        double total = 0;
+        for (double value : x.span()) total += value;
+        out.set(total);
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Sum, compute)>;
+};
+
+TAPEOUT_TYPE(Sum, "nodes/tensors.hpp");
+```
+
+Register the template once, alongside the ordinary node, in `nodes/tensors.cpp`:
+
+```cpp
+#include "nodes/tensors.hpp"
+#include <tapeout/registry.hpp>
+
+static const tapeout::RegisterFamily<RollingTensor> rolling{};
+static const tapeout::Register<Sum> sum{};
+```
+
+Add `nodes/tensors.cpp` to `SOURCES` in the [node library](#building-a-node-library-in-another-project)
+and rebuild `my_nodes_generate`. Put the directory that contains `my_nodes.py` on your
+Python path. Python infers `N` from the input, so you supply only `window`. Each update
+of `x` adds one sample to the window.
+
+```python
+from tapeout import Graph
+from my_nodes import F64, RollingTensor, Sum
+
+with Graph() as g:
+    x = F64.external_tensor("x", (32,))
+    y = RollingTensor(x=x, window=100)
+    g.add_output("total", Sum(x=y))
+```
+
+To sample on another event, pass `x.trigger_like(tick)` instead of `x`. To emit an event,
+write the `EventOut` elements and call `trigger()` when they're ready. Writing alone
+doesn't fire the event.
+
+Tensor ports require contiguous, column-major storage. A 2×3 matrix stores the two
+elements of column 0 first, then column 1, then column 2. Use `m(r, c)` to index it.
+`Matrix<double, 2>` fixes the row count and leaves `m.cols()` dynamic. `Matrix<double>`
+leaves both `m.rows()` and `m.cols()` dynamic. Inside a node, `m.col(c)` is contiguous
+and `m.row(r)` steps by `m.rows()` elements. A row, transpose or stepped slice can't
+feed a tensor port. Use a node to write the reordered elements into a new output.
+
+If you use Eigen, add its headers to your target and include `<tapeout/eigen.hpp>`.
+For example, the body of `Sum::compute` can be `out.set(tapeout::as_eigen(x).sum());`.
+The map shares the original storage and keeps fixed sizes in its type. Like `data()`,
+it requires an always-loadable input element type. See the [matrix product and row
+examples](cpp/tests/eigen_test.cpp). Other Tapeout headers don't need Eigen.
+
+### Templated node families and compile-time outputs
+
+Use `TAPEOUT_TEMPLATE` for a node or custom value with C++20 non-type template parameters.
+Put domain rules in the template. For example, Python accepts zero as an unsigned `window`,
+but `RollingTensor` needs a positive divisor, so its `static_assert` rejects zero when the
+board compiles.
 
 If the default registration probes don't compile, give two distinct, finite examples.
 For an `FFT<N>` that requires powers of two, use `tapeout::Nttp<std::size_t, "n", 8, 16>`.
@@ -128,14 +190,6 @@ For a struct use `tapeout::Nttp<Cfg, "cfg", Cfg{1, 10}, Cfg{1, 20}>`.
 The compiler rejects non-finite scalar examples. The registry dumper checks struct fields.
 Registration uses the examples to infer port types. They don't restrict graph arguments:
 `FFT<32>` still works.
-
-Parameters bound by input ports (`n` above) are inferred automatically in Python, while unbound
-parameters (`window`) become explicit compile-time arguments:
-
-```python
-x = Vec.external("x", n=32)
-y = RollingVector(x=x, window=100)  # instantiates RollingVector<32, 100>, output is Vec<32>
-```
 
 For compile-time constants that should live in shared `inline constexpr` storage rather than
 per-board memory, use a stateless `init`-only node with `tapeout::ConstOut<T, Name>` (such as

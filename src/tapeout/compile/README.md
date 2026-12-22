@@ -89,5 +89,5 @@ keeps a consumer under `tick`. See the
 native test server. [The BBO example](../../../tests/compile/book_server.cpp) supplies the
 C++ type and lets the server reflect its fields. The
 [rolling vector test](../../../tests/emit/test_structural_constants_emit.py) indexes a tensor
-of `Vec<3>` and calls `RollingVector(x=vectors[1], window=5)`. The input supplies the vector
+of `Vec<3>` and calls `RollingVector(x=vectors[1].trigger_like(vectors), window=5)`. The input supplies the vector
 width, so only the window needs to be specified.

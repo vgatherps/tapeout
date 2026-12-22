@@ -13,6 +13,10 @@
 #include <utility>
 #include <vector>
 
+#ifdef EIGEN_WORLD_VERSION
+#error "Core tensor headers must not include Eigen"
+#endif
+
 using overloads::Sample;
 using tapeout::EventIn;
 using tapeout::EventOut;

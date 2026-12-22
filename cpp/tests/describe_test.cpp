@@ -546,11 +546,11 @@ struct RollingVector {
     std::array<double, N * Window> history{};
     std::size_t pos = 0;
 
-    void compute(tapeout::In<Vec<N>, "x"> x, tapeout::Out<Vec<N>, "out"> out) {
+    void on_x(tapeout::EventIn<Vec<N>, "x"> x, tapeout::Out<Vec<N>, "out"> out) {
         out.set(*x);
         pos = (pos + 1) % Window;
     }
-    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, RollingVector, compute)>;
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, RollingVector, on_x)>;
 };
 
 template <std::size_t N>

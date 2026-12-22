@@ -239,3 +239,20 @@ add_test(NAME golden_registry_json
     COMMAND ${Python3_EXECUTABLE} -c
         "import json, sys; r = json.load(open(sys.argv[1])); assert len(r['nodes']) == 10"
         ${TAPEOUT_GOLDEN_REGISTRY})
+
+FetchContent_Declare(eigen
+    URL https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz
+    URL_HASH SHA256=8586084f71f9bde545ee7fa6d00288b264a2b7ac3607b974e54d13e7162c1c72
+    SOURCE_SUBDIR Eigen)
+FetchContent_MakeAvailable(eigen)
+
+get_property(core_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(target IN LISTS core_targets)
+    list(APPEND core_includes "$<TARGET_PROPERTY:${target},INCLUDE_DIRECTORIES>")
+endforeach()
+add_test(NAME core_without_eigen
+    COMMAND ${Python3_EXECUTABLE} -c "import sys; assert sys.argv[1] not in sys.argv[2].split(';'), sys.argv[1]"
+        "${eigen_SOURCE_DIR}" "${core_includes}")
+
+tapeout_doctest(eigen_test)
+target_include_directories(eigen_test SYSTEM PRIVATE "${eigen_SOURCE_DIR}")
