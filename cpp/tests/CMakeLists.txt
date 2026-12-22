@@ -180,7 +180,19 @@ add_executable(tensor_bounds tensor_bounds.cpp)
 target_link_libraries(tensor_bounds PRIVATE tapeout_headers)
 target_compile_options(tensor_bounds PRIVATE -UNDEBUG)
 tapeout_test_target(tensor_bounds)
-tapeout_expect_output(tensor_bounds -DEXIT=23 "-DSTDERR_CONTAINS=tensor.hpp$<SEMICOLON>i < size()")
+function(tapeout_tensor_bounds case assertion)
+    add_test(NAME tensor_bounds_${case}
+        COMMAND ${CMAKE_COMMAND} "-DPROGRAM=$<TARGET_FILE:tensor_bounds>$<SEMICOLON>${case}" -DEXIT=23
+            "-DSTDERR_CONTAINS=tensor.hpp$<SEMICOLON>${assertion}"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/expect_program_output.cmake)
+endfunction()
+
+tapeout_tensor_bounds(vector "i < size()")
+tapeout_tensor_bounds(matrix_row "r < rows() && c < cols()")
+tapeout_tensor_bounds(matrix_col "r < rows() && c < cols()")
+tapeout_tensor_bounds(row "r < rows()")
+tapeout_tensor_bounds(col "c < cols()")
+tapeout_tensor_bounds(row_element "i < size()")
 
 tapeout_dump_program(dump_test_registry tapeout_test_nodes)
 tapeout_expect_output(dump_test_registry -DEXIT=0 "-DSTDOUT_FILE=${TAPEOUT_GOLDEN_REGISTRY}" -DSTDERR_EMPTY=ON)

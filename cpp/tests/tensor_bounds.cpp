@@ -2,11 +2,30 @@
 
 #include <csignal>
 #include <cstdlib>
+#include <string_view>
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc != 2) {
+        return 1;
+    }
     // CTest treats an unhandled signal as a crash even with WILL_FAIL.
     std::signal(SIGABRT, [](int) { std::_Exit(23); });
-    int data[2]{};
-    tapeout::Vector<int, 1> v{data};
-    v[1] = 42;
+    // Even the out-of-view accesses stay inside the backing array.
+    int data[7]{};
+    tapeout::Matrix<int, 2, 3> m{data};
+    const std::string_view test = argv[1];
+    if (test == "vector") {
+        tapeout::Vector<int, 1> v{data};
+        v[1] = 42;
+    } else if (test == "matrix_row") {
+        m(2, 0) = 42;
+    } else if (test == "matrix_col") {
+        m(0, 3) = 42;
+    } else if (test == "row") {
+        (void)m.row(2);
+    } else if (test == "col") {
+        (void)m.col(3);
+    } else if (test == "row_element") {
+        m.row(0)[3] = 42;
+    }
 }

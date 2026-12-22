@@ -6,7 +6,6 @@
 #include <concepts>
 #include <cstddef>
 #include <span>
-#include <type_traits>
 
 using tapeout::Matrix;
 using tapeout::Vector;
@@ -103,21 +102,12 @@ TEST_CASE("a matrix takes only the dimensions missing from its type") {
     CHECK(fixed_cols.span().size() == 6);
 }
 
-TEST_CASE("only vectors of the same extent convert to read-only views") {
-    int data[]{1, 2};
-    Vector<const int, 2> fixed = Vector<int, 2>{data};
-    Vector<const int> dynamic = Vector<int>{data, 2};
-    CHECK(fixed.data() == data);
-    CHECK(dynamic.data() == data);
-    CHECK(dynamic.size() == 2);
-    static_assert(std::same_as<decltype(dynamic[0]), const int&>);
-    static_assert(!std::is_convertible_v<Vector<int, 2>, Vector<const int>>);
-    static_assert(!std::is_convertible_v<Vector<int>, Vector<const int, 2>>);
-    static_assert(!std::is_convertible_v<Matrix<int>, Matrix<const int>>);
-
+TEST_CASE("a read-only matrix preserves element constness in its views") {
+    const int data[]{1, 2};
     Matrix<const int> m{data, 1, 2};
     static_assert(std::same_as<decltype(m(0, 0)), const int&>);
     static_assert(std::same_as<decltype(m.row(0)[0]), const int&>);
     static_assert(std::same_as<decltype(m.col(0)), Vector<const int>>);
+    static_assert(std::same_as<decltype(m.col(0)[0]), const int&>);
     static_assert(std::same_as<decltype(m.span()), std::span<const int>>);
 }

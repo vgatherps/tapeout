@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cassert>
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -15,10 +14,6 @@ class Vector {
 public:
     constexpr explicit Vector(T* data) noexcept requires (N != std::dynamic_extent) : values_(data, N) {}
     constexpr Vector(T* data, std::size_t size) noexcept requires (N == std::dynamic_extent) : values_(data, size) {}
-
-    template <class U>
-        requires std::same_as<T, const U>
-    constexpr Vector(Vector<U, N> other) noexcept : values_(other.span()) {}
 
     constexpr T* data() const noexcept { return values_.data(); }
     constexpr std::size_t size() const noexcept { return values_.size(); }
@@ -100,7 +95,7 @@ public:
 
     constexpr detail::SteppedRow<T, C, R> row(std::size_t r) const noexcept {
         assert(r < rows());
-        return {cols() == 0 ? data_ : data_ + r, cols_, rows_};
+        return {data_ + r, cols_, rows_};
     }
 
     constexpr Vector<T, R> col(std::size_t c) const noexcept {
