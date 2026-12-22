@@ -276,6 +276,14 @@ void add_value_type(NodeDesc& node, std::vector<std::string_view>& seen_template
     }
 }
 
+inline void check_output_dims(NodeDesc& node, const PortDesc& port) {
+    if (port.access == PortAccess::write &&
+        std::ranges::find(port.dims, PortDimDesc{std::dynamic_extent}) != port.dims.end()) {
+        node.error = "Node '" + node.name + "': output port '" + port.name +
+                     "' has a dynamic dimension; use a literal or a template parameter.";
+    }
+}
+
 template <class F>
 void add_port(NodeDesc& node, MethodDesc& method, std::vector<std::string_view>& seen_templates,
               std::vector<const void*>& seen) {
@@ -290,14 +298,8 @@ void add_port(NodeDesc& node, MethodDesc& method, std::vector<std::string_view>&
                       info::ephemeral, info::immutable, value_type_args<T>()};
         if constexpr (Tensor<typename info::value>) {
             constexpr auto extents = TensorTraits<typename info::value>::extents;
-            port.dims.reserve(extents.size());
-            for (auto extent : extents) {
-                if (info::access == PortAccess::write && extent == std::dynamic_extent) {
-                    node.error = "Node '" + node.name + "': output port '" + port.name +
-                                 "' has a dynamic dimension; use a literal or a template parameter.";
-                }
-                port.dims.emplace_back(extent);
-            }
+            port.dims.assign(extents.begin(), extents.end());
+            if (node.nttp_params.empty()) check_output_dims(node, port);
         }
         method.ports.push_back(std::move(port));
         if constexpr (is_event_input(info::kind)) {
@@ -498,8 +500,11 @@ NodeDesc describe_family_impl(std::tuple<Params...>*) {
                             if (args[j] == alt) continue;
                             if (parameter || !matches_probe(args[j], base_vals[k]) || !matches_probe(alt, alt_vals[k])) {
                                 base.error = "Node '" + base.name + "': port '" + port.name + "' " + label + " " +
-                                             std::to_string(j) + " of '" + port.type +
-                                             "' has an unrepresentable dependency on template parameters.";
+                                             std::to_string(j);
+                                if constexpr (std::is_same_v<decltype(member), decltype(&PortDesc::type_args)>) {
+                                    base.error += " of '" + port.type + "'";
+                                }
+                                base.error += " has an unrepresentable dependency on template parameters.";
                                 return false;
                             }
                             parameter = k;
@@ -515,6 +520,7 @@ NodeDesc describe_family_impl(std::tuple<Params...>*) {
                 if (!resolve(&PortDesc::type_args, "type argument") || !resolve(&PortDesc::dims, "dimension")) {
                     return base;
                 }
+                check_output_dims(base, port);
             }
         }
         return base;

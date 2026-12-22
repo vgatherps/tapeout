@@ -9,6 +9,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <fstream>
 #include <ostream>
@@ -54,6 +55,15 @@ struct First {
         first.set(x[0]);
     }
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, First, compute)>;
+};
+
+template <std::size_t R, std::size_t C>
+struct Echo {
+    using Matrix = tapeout::Matrix<double, R, C>;
+    static void compute(tapeout::In<Matrix, "x"> x, tapeout::Out<Matrix, "out"> out) {
+        std::ranges::copy(x.span(), out.data());
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Echo, compute)>;
 };
 
 struct DynamicOutput {
@@ -102,6 +112,9 @@ struct AskQuoter {
 }  // namespace registry_fixture
 
 TAPEOUT_TEMPLATE(registry_fixture::First, "registry_test.cpp", tapeout::Nttp<std::size_t, "n", std::dynamic_extent, 4>);
+TAPEOUT_TEMPLATE(registry_fixture::Echo, "registry_test.cpp",
+                 tapeout::Nttp<std::size_t, "rows", std::dynamic_extent, 4>,
+                 tapeout::Nttp<std::size_t, "cols", 4, std::dynamic_extent>);
 TAPEOUT_TYPE(registry_fixture::DynamicOutput, "registry_test.cpp");
 TAPEOUT_TEMPLATE(registry_fixture::ComputedOutput, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(registry_fixture::ComputedInput, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
@@ -136,6 +149,16 @@ TEST_CASE("a dynamic extent example still identifies the input size parameter") 
     CHECK(node["nttp_params"][0]["source"] == "inferred");
 }
 
+TEST_CASE("a dynamic extent in either example can identify an output size parameter") {
+    const auto desc = tapeout::describe_family<registry_fixture::Echo>();
+    const auto result = tapeout::registry_json({&desc, 1});
+    REQUIRE(result.error.empty());
+    const auto doc = nlohmann::json::parse(result.json);
+    const auto& ports = doc["nodes"][0]["methods"][0]["ports"];
+    CHECK(ports[0]["dims"] == nlohmann::json::array({"rows", "cols"}));
+    CHECK(ports[1]["dims"] == nlohmann::json::array({"rows", "cols"}));
+}
+
 TEST_CASE("a dynamic output dimension prevents the dump and names the port") {
     const auto desc = tapeout::describe<registry_fixture::DynamicOutput>();
     const auto result = tapeout::registry_json({&desc, 1});
@@ -148,16 +171,14 @@ TEST_CASE("a computed output dimension prevents the dump and names the port") {
     const auto desc = tapeout::describe_family<registry_fixture::ComputedOutput>();
     const auto result = tapeout::registry_json({&desc, 1});
     CHECK(result.json.empty());
-    CHECK(result.error.find("pairs") != std::string::npos);
-    CHECK(result.error.find("dimension") != std::string::npos);
+    CHECK(result.error.find("port 'pairs' dimension 0 has an unrepresentable dependency") != std::string::npos);
 }
 
 TEST_CASE("an input dimension must not require solving an expression for the parameter") {
     const auto desc = tapeout::describe_family<registry_fixture::ComputedInput>();
     const auto result = tapeout::registry_json({&desc, 1});
     CHECK(result.json.empty());
-    CHECK(result.error.find("padded") != std::string::npos);
-    CHECK(result.error.find("dimension") != std::string::npos);
+    CHECK(result.error.find("port 'padded' dimension 0 has an unrepresentable dependency") != std::string::npos);
 }
 
 TEST_CASE("a tensor port must keep its rank across specializations") {
