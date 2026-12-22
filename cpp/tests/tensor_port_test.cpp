@@ -89,6 +89,18 @@ static_assert(!std::is_constructible_v<EventOut<Vector<double, 2>, "v">, double*
 static_assert(!std::is_constructible_v<EventOut<Vector<double>, "v">, double*, std::size_t, FlagProxy&>);
 static_assert(!std::is_constructible_v<EventOut<Matrix<double>, "m">, double*, std::size_t, std::size_t, FlagProxy>);
 
+TEST_CASE("A dynamic tensor event writes and triggers the original fixed argument") {
+    bool fired = false;
+    double values[6]{};
+    EventOut<Matrix<double, 2>, "m"> out = EventOut<Matrix<double, 2, 3>, "m">{values, fired};
+    CHECK(out.cols() == 3);
+    out(1, 2) = 7;
+    CHECK(values[5] == 7);
+    CHECK_FALSE(fired);
+    out.trigger();
+    CHECK(fired);
+}
+
 TEST_CASE("Tensor events take dynamic sizes before the flag and only fire on trigger") {
     bool fired = false;
     double values[]{1, 2, 3, 4, 5, 6};

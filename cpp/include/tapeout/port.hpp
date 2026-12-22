@@ -265,6 +265,13 @@ class EventOutPort<V> : public TensorPort<V, false> {
     using Base = TensorPort<V, false>;
     using T = typename TensorTraits<V>::element;
 
+    template <class>
+    friend class EventOutPort;
+
+protected:
+    template <FixedTensorFor<V> U>
+    constexpr explicit EventOutPort(const EventOutPort<U>& arg) noexcept : Base(arg), trigger_(arg.trigger_) {}
+
 public:
     template <std::same_as<bool> B>
     constexpr explicit EventOutPort(T* data, B& trigger) noexcept
@@ -398,6 +405,9 @@ class EventOut : public detail::EventOutPort<T> {
 public:
     static constexpr std::string_view port_name{Name.data, sizeof(Name.data) - 1};
     using detail::EventOutPort<T>::EventOutPort;
+
+    template <detail::FixedTensorFor<T> U>
+    constexpr EventOut(const EventOut<U, Name>& arg) noexcept : detail::EventOutPort<T>(arg) {}
 };
 
 template <class T, detail::FixedString Name>
