@@ -52,6 +52,8 @@ add_subdirectory(nodes)
         "-S", str(tmp_path),
         "-B", str(tmp_path / "build space"),
         "-DCMAKE_DISABLE_FIND_PACKAGE_doctest=ON",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_Eigen3=ON",
+        f"-DFETCHCONTENT_SOURCE_DIR_EIGEN={tmp_path / 'missing-eigen'}",
         f"-DFETCHCONTENT_SOURCE_DIR_REFLECTCPP={_reflectcpp_include().parent}",
     ]
 

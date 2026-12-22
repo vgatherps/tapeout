@@ -297,7 +297,7 @@ struct RollingVector {
     std::size_t count = 0;
 
     static RollingVector init() { return {}; }
-    void compute(tapeout::In<Vec<N>, "x"> x, tapeout::Out<Vec<N>, "out"> out) {
+    void on_x(tapeout::EventIn<Vec<N>, "x"> x, tapeout::Out<Vec<N>, "out"> out) {
         if (!x.is_valid()) {
             out.invalidate();
             return;
@@ -321,7 +321,7 @@ struct RollingVector {
     }
     using tapeout_methods = tapeout::methods<
         TAPEOUT_METHOD(init, RollingVector, init),
-        TAPEOUT_METHOD(compute, RollingVector, compute)>;
+        TAPEOUT_METHOD(event, RollingVector, on_x)>;
 };
 
 template <std::size_t N>
@@ -771,18 +771,20 @@ def test_templated_family_rolling_vector_end_to_end(
 
     with Graph() as g:
         x = m.F64.external("x")
+        offset = m.F64.external("offset")
         ext_v3 = m.Vec.external("ext_v3", n=3)
 
         # Two previously unspecified sizes (3 and 5) in one graph; n is inferred by RollingVector
         # and DotVec without being passed at the Python call site.
-        v3 = m.FillVec(x=x, n=3)
-        roll3 = m.RollingVector(x=v3, window=2)
+        v3 = m.FillVec(x=m.AddF64(a=x, b=offset), n=3)
+        roll3 = m.RollingVector(x=v3.trigger_like(x), window=2)
         dot3 = m.DotVec(a=roll3, b=ext_v3)
 
         v5 = m.FillVec(x=x, n=5)
-        roll5 = m.RollingVector(x=v5, window=3)
+        roll5 = m.RollingVector(x=v5.trigger_like(x), window=3)
         dot5 = m.DotVec(a=roll5, b=v5)
 
+        g.add_output("v3", v3)
         g.add_output("roll3", roll3)
         g.add_output("dot3", dot3)
         g.add_output("dot5", dot5)
@@ -814,6 +816,9 @@ def test_templated_family_rolling_vector_end_to_end(
             const auto& d = lookup("family_board");
             Host h(d);
 
+            auto offset = h.input("offset");
+            *static_cast<double*>(offset.data) = 0.0;
+            offset.mark();
             auto ext = h.input("ext_v3");
             *static_cast<struct_test::Vec<3>*>(ext.data) = struct_test::Vec<3>{{1.0, 2.0, 3.0}};
             ext.mark();
@@ -829,6 +834,18 @@ def test_templated_family_rolling_vector_end_to_end(
                 assert(r3.data[0] == 1.0 && r3.data[1] == 2.0 && r3.data[2] == 3.0);
                 assert(value(h.output("dot3")) == 14.0);
                 assert(value(h.output("dot5")) == 55.0);
+            }
+            // Changing offset updates v3, but only x samples it into the window.
+            {
+                *static_cast<double*>(offset.data) = 2.0;
+                offset.mark();
+                h.run();
+                const auto& v3 = *static_cast<const struct_test::Vec<3>*>(h.output("v3").data);
+                const auto& r3 = *static_cast<const struct_test::Vec<3>*>(h.output("roll3").data);
+                assert(v3.data[0] == 3.0);
+                assert(r3.data[0] == 1.0 && r3.data[1] == 2.0 && r3.data[2] == 3.0);
+                *static_cast<double*>(offset.data) = 0.0;
+                offset.mark();
             }
             // Step 2: x = 2.0 -> v3 = [2, 4, 6], roll3 (window=2) = [3, 6, 9], dot3 = 42
             //                    v5 = [2..10], roll5 = [3, 6, 9, 12, 15], dot5 = 3*55*2 = 330
@@ -869,7 +886,7 @@ def test_rolling_vector_from_external_tensor_over_stdio(
 
     with Graph() as g:
         vectors = m.Vec.external_tensor("vectors", (2,), n=3)
-        g.add_output("rolling", m.RollingVector(x=vectors[1], window=5))
+        g.add_output("rolling", m.RollingVector(x=vectors[1].trigger_like(vectors), window=5))
 
     bundle = compile_board(g, registry, name="rolling_board")
     assert bundle == compile_board(load_graph_json(g.to_json()), registry, name="rolling_board")

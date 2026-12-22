@@ -34,6 +34,8 @@ In a node, write `In<Vector<double, 4>, "x">` without `const`. `In` and `EventIn
 
 `EventOut<Vector<double, N>, "bar"> bar` writes the same way as `Out`. Call `bar.trigger()` when the vector is ready for downstream event handlers. Ordinary inputs can read the latest values even when `bar` hasn't fired. Cleanup clears the flag and keeps the values.
 
+For a [complete tensor node](../CONTRIBUTING.md#tensor-ports), see the contributor guide. If you use Eigen, include [tapeout/eigen.hpp](include/tapeout/eigen.hpp) to map a view or port without copying it. `tapeout::as_eigen(m.row(r))` preserves the row stride. See the [Eigen tests](tests/eigen_test.cpp).
+
 Register [tensor nodes](tests/nodes/tensors.hpp) like scalar nodes. Use a literal or a template parameter for each input dimension, or leave it dynamic. `In<Matrix<double, R>, "x">` has `R` rows and accepts any column count. Python infers `R` from the input.
 
 An output sized by literals or template parameters needs no extra declaration. For a dynamic output like `Out<Vector<double>, "y">` or a computed one like `Out<Vector<double, 2 * N>, "y">`, name a [Python shape function](../src/tapeout/codegen/README.md#tensor-output-shapes) inside the node:

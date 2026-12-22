@@ -13,6 +13,10 @@
 #include <utility>
 #include <vector>
 
+#ifdef EIGEN_WORLD_VERSION
+#error "Core tensor headers must not include Eigen"
+#endif
+
 using overloads::Sample;
 using tapeout::EventIn;
 using tapeout::EventOut;
@@ -49,6 +53,15 @@ TEST_CASE("TensorWindowSum keeps the last two events") {
         node.on_x(EventIn<Vector<float, 1>, "x">{&x}, Out<Vector<float, 1>, "sum">{output.values()});
     }
     CHECK(output.values()[0] == 5);
+}
+
+TEST_CASE("RollingTensor keeps a small sample when it replaces a large one") {
+    tapeout_test::RollingTensor<1, 1> node;
+    double output = 0;
+    for (const double sample : {0x1p54, 1.0}) {
+        node.on_x(EventIn<Vector<double, 1>, "x">{&sample}, Out<Vector<double, 1>, "out">{&output});
+        CHECK(output == sample);
+    }
 }
 
 TEST_CASE("An empty vector needs no backing storage") {

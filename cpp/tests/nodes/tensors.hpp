@@ -110,7 +110,8 @@ struct RollingTensor {
 
     void on_x(EventIn<Vector<double, N>, "x"> x, Out<Vector<double, N>, "out"> out) {
         for (std::size_t i = 0; i < N; ++i) {
-            total[i] += x[i] - history[next][i];
+            total[i] -= history[next][i];
+            total[i] += x[i];
             history[next][i] = x[i];
             out[i] = total[i];
         }
