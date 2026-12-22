@@ -1,5 +1,7 @@
 """C++20 spellings for registry entries used by a native board."""
 
+import re
+
 from tapeout.registry import NodeSpec, TypeSpec
 
 # Match the public spellings accepted by <tapeout/name.hpp>.
@@ -29,6 +31,13 @@ _CPP_KEYWORDS = frozenset({
 
 def is_builtin_cpp_type(name: str) -> bool:
     return name in _BUILTIN_CPP_TYPES
+
+
+def is_arithmetic_cpp_type(name: str) -> bool:
+    """Built-in types and the standard integer aliases. Other aliases can name anything."""
+    return is_builtin_cpp_type(name) or re.fullmatch(
+        r"(::)?(std::)?(u?int(8|16|32|64)_t|size_t|ptrdiff_t)", name
+    ) is not None
 
 
 def cpp_type(name: str) -> str:

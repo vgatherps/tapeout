@@ -30,6 +30,8 @@ tapeout::Register<tapeout_test::Add> add{};
 tapeout::Register<tapeout_test::ScaleVector> scale{};
 tapeout::Register<tapeout_test::EphemeralScale> ephemeral{};
 tapeout::Register<tapeout_test::MakePoints> points{};
+tapeout::Register<tapeout_test::Round> round_{};
+tapeout::Register<tapeout_test::SumCounts> counts{};
 tapeout::Register<tapeout_test::FillMatrix> fill{};
 tapeout::RegisterFamily<tapeout_test::DotTensor> dot{};
 
@@ -113,6 +115,20 @@ def test_small_struct_tensor_uses_scratch_but_doubles_stay_local(
         write(h, "x", 2);
         h.run();
         assert(value(h.output("total")) == 10);
+    """, board=compile_board(g, registry, shared=False))
+
+
+def test_small_standard_integer_tensor_stays_local(
+    tmp_path: Path, registry: RegistrySpec, m: Any,
+) -> None:
+    with Graph() as g:
+        g.add_output("total", m.SumCounts(m.Round(m.F64.external_tensor("x", (2,)))))
+    run(tmp_path, """
+        Host h(lookup("board"));
+        assert(h.api.scratch_bytes == 0);
+        write(h, "x", 2);
+        h.run();
+        assert(value(h.output("total")) == 3);
     """, board=compile_board(g, registry, shared=False))
 
 

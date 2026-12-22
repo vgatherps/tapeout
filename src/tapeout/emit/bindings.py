@@ -7,7 +7,7 @@ from dataclasses import KW_ONLY, dataclass, field
 from itertools import chain
 from types import MappingProxyType
 
-from tapeout.emit._cpp import is_builtin_cpp_type
+from tapeout.emit._cpp import is_arithmetic_cpp_type
 from tapeout.emit.storage import Access, TensorSlot
 from tapeout.ir.nodes import _canonical_output_shapes
 from tapeout.ir.refs import Endpoint, ExternalRef, OutputRef, invalid_node_id_message
@@ -542,7 +542,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
                     if port.ephemeral:
                         candidates[output] = TensorSlot(
                             concrete, buffers[output].size,
-                            builtin=is_builtin_cpp_type(types[concrete.family].cpp_type),
+                            arithmetic=is_arithmetic_cpp_type(types[concrete.family].cpp_type),
                         )
                     continue
                 if port.immutable:

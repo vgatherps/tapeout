@@ -51,7 +51,7 @@ tapeout_compile_fail(tensor_ephemeral_out "tapeout: EphemeralOut tensor elements
 tapeout_compile_fail(tensor_ephemeral_two_writers "tapeout: an EphemeralOut port has one writer")
 tapeout_compile_fail(tensor_const_out "tapeout: ConstOut does not support tensors")
 tapeout_compile_fail(tensor_param "tapeout: Param does not support tensors")
-foreach(port IN ITEMS in event_in out event_out)
+foreach(port IN ITEMS in event_in out ephemeral_out event_out)
     tapeout_compile_fail(tensor_const_element_${port} "tapeout: declare tensor ports without const on the element type")
     tapeout_compile_fail(tensor_empty_element_${port} "tapeout: a tensor port cannot have an empty element type")
 endforeach()
