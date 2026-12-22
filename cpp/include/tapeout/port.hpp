@@ -266,11 +266,14 @@ class EventOutPort<V> : public TensorPort<V, false> {
     using T = typename TensorTraits<V>::element;
 
 public:
-    constexpr explicit EventOutPort(T* data, bool& trigger) noexcept
+    template <std::same_as<bool> B>
+    constexpr explicit EventOutPort(T* data, B& trigger) noexcept
         requires std::constructible_from<Base, T*> : Base(data), trigger_(trigger) {}
-    constexpr explicit EventOutPort(T* data, std::size_t size, bool& trigger) noexcept
+    template <std::same_as<bool> B>
+    constexpr explicit EventOutPort(T* data, std::size_t size, B& trigger) noexcept
         requires std::constructible_from<Base, T*, std::size_t> : Base(data, size), trigger_(trigger) {}
-    constexpr explicit EventOutPort(T* data, std::size_t rows, std::size_t cols, bool& trigger) noexcept
+    template <std::same_as<bool> B>
+    constexpr explicit EventOutPort(T* data, std::size_t rows, std::size_t cols, B& trigger) noexcept
         requires std::constructible_from<Base, T*, std::size_t, std::size_t>
         : Base(data, rows, cols), trigger_(trigger) {}
 

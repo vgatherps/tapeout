@@ -80,6 +80,15 @@ TEST_CASE("Tensor handlers leave unwritten elements alone") {
     CHECK(result[2] == last);
 }
 
+struct FlagProxy {
+    bool value = false;
+    operator bool&() { return value; }
+};
+
+static_assert(!std::is_constructible_v<EventOut<Vector<double, 2>, "v">, double*, FlagProxy>);
+static_assert(!std::is_constructible_v<EventOut<Vector<double>, "v">, double*, std::size_t, FlagProxy&>);
+static_assert(!std::is_constructible_v<EventOut<Matrix<double>, "m">, double*, std::size_t, std::size_t, FlagProxy>);
+
 TEST_CASE("Tensor events take dynamic sizes before the flag and only fire on trigger") {
     bool fired = false;
     double values[]{1, 2, 3, 4, 5, 6};
