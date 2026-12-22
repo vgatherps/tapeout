@@ -278,7 +278,9 @@ void add_port(NodeDesc& node, MethodDesc& method, std::vector<std::string_view>&
               std::vector<const void*>& seen) {
     using info = port_traits<F>;
     constexpr auto name = F::port_name;
-    if constexpr (info::kind == PortKind::param) {
+    if constexpr (Tensor<typename info::value>) {
+        static_assert(!Tensor<typename info::value>, "tapeout: tensor ports cannot be registered yet");
+    } else if constexpr (info::kind == PortKind::param) {
         node.params = params_desc<typename info::value>();
         method.ports.push_back({std::string(name), info::access, info::kind, node.params->type});
     } else {

@@ -74,6 +74,7 @@ struct method_signature<R (C::*)(Args...) const & noexcept> : method_signature<R
 template <class T, PortAccess Access, PortKind Kind, bool Ephemeral = false, bool Immutable = false>
 struct PortInfo {
     using value = T;
+    using element = typename TensorTraits<T>::element;
     static constexpr PortAccess access = Access;
     static constexpr PortKind kind = Kind;
     static constexpr bool ephemeral = Ephemeral;
@@ -291,7 +292,7 @@ consteval bool check_port_type() {
     if constexpr (port_traits<F>::kind == PortKind::param) {
         return check_param_type<T>();
     } else {
-        return check_value_type<T>();
+        return check_value_type<typename port_traits<F>::element>();
     }
 }
 
@@ -452,7 +453,7 @@ constexpr bool unique_port_value_name(std::vector<ValueFact>& seen) {
     if constexpr (port_traits<F>::kind == PortKind::param) {
         return true;
     } else {
-        return unique_value_name<typename port_traits<F>::value>(seen);
+        return unique_value_name<typename port_traits<F>::element>(seen);
     }
 }
 

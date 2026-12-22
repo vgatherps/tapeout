@@ -1,6 +1,7 @@
 #pragma once
 
 #include <tapeout/name.hpp>
+#include <tapeout/tensor.hpp>
 #include <tapeout/value.hpp>
 
 #include <cassert>
@@ -31,6 +32,11 @@ template <class T>
 inline constexpr bool pass_by_value_v = false;
 template <ValueType T>
 inline constexpr bool pass_by_value_v<T> = Value<T>::pass_by_value;
+
+template <class T>
+inline constexpr bool always_loadable_v = false;
+template <ValueType T>
+inline constexpr bool always_loadable_v<T> = Value<T>::always_loadable;
 
 // Generated calls must pass addressable board storage. A const bit-field would bind through a temporary.
 template <class T>
@@ -102,7 +108,105 @@ private:
 };
 
 template <class T>
+struct TensorTraits {
+    using element = T;
+};
+
+template <class T, std::size_t N>
+struct TensorTraits<Vector<T, N>> {
+    using element = T;
+    using read_view = Vector<const T, N>;
+    static constexpr bool matrix = false;
+};
+
+template <class T, std::size_t R, std::size_t C>
+struct TensorTraits<Matrix<T, R, C>> {
+    using element = T;
+    using read_view = Matrix<const T, R, C>;
+    static constexpr bool matrix = true;
+};
+
+template <class V>
+concept Tensor = requires { typename TensorTraits<V>::read_view; };
+
+template <Tensor V, bool Read>
+class TensorPort {
+    using T = typename TensorTraits<V>::element;
+    static_assert(!std::is_const_v<T>, "tapeout: declare tensor ports without const on the element type");
+    static_assert(!std::is_empty_v<T>, "tapeout: a tensor port cannot have an empty element type");
+    static_assert(ValueType<T>, "tapeout: a tensor element type needs a ValueSpec specialization");
+
+    using Element = std::conditional_t<Read, const T, T>;
+    using View = std::conditional_t<Read, typename TensorTraits<V>::read_view, V>;
+    static constexpr bool matrix = TensorTraits<V>::matrix;
+    static constexpr bool accessible = !Read || always_loadable_v<T>;
+
+    template <class U>
+    static constexpr bool valid_storage = std::same_as<U, T> || (Read && std::same_as<U, const T>);
+
+    static const T* valid_address(const T& value) noexcept {
+        return Value<T>::is_valid(value) ? __builtin_addressof(value) : nullptr;
+    }
+
+    View view_;
+
+public:
+    template <class U>
+        requires (valid_storage<U> && std::constructible_from<View, U*>)
+    constexpr explicit TensorPort(U* data) noexcept : view_(data) {}
+    template <class U>
+        requires (valid_storage<U> && std::constructible_from<View, U*, std::size_t>)
+    constexpr explicit TensorPort(U* data, std::size_t size) noexcept : view_(data, size) {}
+    template <class U>
+        requires (valid_storage<U> && std::constructible_from<View, U*, std::size_t, std::size_t>)
+    constexpr explicit TensorPort(U* data, std::size_t rows, std::size_t cols) noexcept : view_(data, rows, cols) {}
+    constexpr TensorPort(const TensorPort&) = default;
+    TensorPort& operator=(const TensorPort&) = delete;
+
+    constexpr std::size_t size() const noexcept { return view_.size(); }
+    constexpr std::size_t rows() const noexcept requires matrix { return view_.rows(); }
+    constexpr std::size_t cols() const noexcept requires matrix { return view_.cols(); }
+    constexpr Element* data() const noexcept requires accessible { return view_.data(); }
+    constexpr auto span() const noexcept requires accessible { return view_.span(); }
+    constexpr Element& operator[](std::size_t i) const noexcept requires (!matrix && accessible) {
+        return view_[i];
+    }
+    constexpr Element& operator()(std::size_t r, std::size_t c) const noexcept requires (matrix && accessible) {
+        return view_(r, c);
+    }
+    constexpr auto row(std::size_t r) const noexcept requires (matrix && accessible) { return view_.row(r); }
+    constexpr auto col(std::size_t c) const noexcept requires (matrix && accessible) { return view_.col(c); }
+
+    const T* valid_ref(std::size_t i) const noexcept requires (Read && !matrix) {
+        return valid_address(view_[i]);
+    }
+    const T* valid_ref(std::size_t r, std::size_t c) const noexcept requires (Read && matrix) {
+        return valid_address(view_(r, c));
+    }
+    bool is_valid(std::size_t i) const noexcept requires (Read && !matrix) { return valid_ref(i) != nullptr; }
+    bool is_valid(std::size_t r, std::size_t c) const noexcept requires (Read && matrix) {
+        return valid_ref(r, c) != nullptr;
+    }
+    constexpr void invalidate() const noexcept requires (!Read) {
+        for (T& value : view_.span()) Value<T>::invalidate(value);
+    }
+};
+
+template <Tensor V>
+class ReadPort<V> : public TensorPort<V, true> {
+public:
+    using TensorPort<V, true>::TensorPort;
+};
+
+template <Tensor V>
+class WritePort<V> : public TensorPort<V, false> {
+public:
+    using TensorPort<V, false>::TensorPort;
+};
+
+template <class T>
 class EventOutPort {
+    static_assert(!Tensor<T>, "tapeout: EventOut does not support tensors");
     static_assert(ValueType<T>,
                   "tapeout: a port value type needs a ValueSpec specialization (see tapeout::ValueType in value.hpp)");
 
@@ -122,6 +226,8 @@ private:
 
 template <class T>
 class ParamPort {
+    static_assert(!Tensor<T>, "tapeout: Param does not support tensors");
+
 public:
     template <std::same_as<T> U>
     constexpr explicit ParamPort(const U& value) : value_(value) {}
@@ -166,6 +272,7 @@ class
 #endif
     EphemeralOut {
     static_assert(detail::check_port_name<Name>());
+    static_assert(!detail::Tensor<T>, "tapeout: EphemeralOut does not support tensors");
     static_assert(ValueType<T>,
                   "tapeout: a port value type needs a ValueSpec specialization (see tapeout::ValueType in value.hpp)");
     static_assert(!std::is_empty_v<T>,
@@ -244,6 +351,11 @@ class ConstOut : public detail::WritePort<T> {
 public:
     static constexpr std::string_view port_name{Name.data, sizeof(Name.data) - 1};
     using detail::WritePort<T>::WritePort;
+};
+
+template <detail::Tensor T, detail::FixedString Name>
+class ConstOut<T, Name> {
+    static_assert(!detail::Tensor<T>, "tapeout: ConstOut does not support tensors");
 };
 
 }  // namespace tapeout
