@@ -11,6 +11,7 @@ from typing import Any
 from tapeout.ir.nodes import (
     DimIndex,
     DimRange,
+    EventTensorSpec,
     FieldAccess,
     NodeCall,
     TensorGather,
@@ -33,7 +34,6 @@ from tapeout.prep.snapshot import GraphSnapshot
 from tapeout.registry import (
     ContractMismatchError,
     ResolvedFamilyCall,
-    StructuralScalar,
     StructuralValue,
     ValueType,
     coerce_value_type_input,
@@ -413,60 +413,6 @@ class _GraphValidator:
         )
         return resolved_shape
 
-    def _check_port_shape_constraints(
-        self,
-        shape: tuple[int, ...],
-        port_spec: PortSpec,
-        *,
-        resolved_shape: tuple[int, ...] | None,
-        resolved_nttp: Mapping[str, StructuralValue] = MappingProxyType({}),
-        context: str,
-        node_id: int,
-        port: str,
-    ) -> None:
-        if port_spec.ndim is not None and len(shape) != port_spec.ndim:
-            raise GraphValidationError(
-                f"{context} expects tensor rank {port_spec.ndim}, got shape {shape!r}",
-                node_id=node_id,
-                port=port,
-            )
-        if port_spec.dims is not None:
-            if len(shape) != len(port_spec.dims):
-                raise GraphValidationError(
-                    f"{context} expects tensor rank {len(port_spec.dims)} "
-                    f"(dims={port_spec.dims!r}), got shape {shape!r}",
-                    node_id=node_id,
-                    port=port,
-                )
-            for axis, (actual, expected) in enumerate(zip(shape, port_spec.dims, strict=True)):
-                if isinstance(expected, int) and actual != expected:
-                    raise GraphValidationError(
-                        f"{context} expects dim[{axis}] == {expected} "
-                        f"(dims={port_spec.dims!r}), got shape {shape!r}",
-                        node_id=node_id,
-                        port=port,
-                    )
-                if isinstance(expected, str):
-                    bound_sv = resolved_nttp.get(expected)
-                    if (
-                        isinstance(bound_sv, StructuralScalar)
-                        and isinstance(bound_sv.value, int)
-                        and not isinstance(bound_sv.value, bool)
-                        and actual != bound_sv.value
-                    ):
-                        raise GraphValidationError(
-                            f"{context} expects dim[{axis}] == {bound_sv.value} "
-                            f"(from {expected!r} in dims={port_spec.dims!r}), got shape {shape!r}",
-                            node_id=node_id,
-                            port=port,
-                        )
-        if resolved_shape is not None and shape != resolved_shape:
-            raise GraphValidationError(
-                f"{context} expects resolved shape {resolved_shape!r}, got shape {shape!r}",
-                node_id=node_id,
-                port=port,
-            )
-
     # ------------------------------------------------------------------
     # Link resolution & shared link checks
     # ------------------------------------------------------------------
@@ -514,12 +460,12 @@ class _GraphValidator:
     def _check_scalar_link(
         self,
         link: Link,
-        expected_type: ValueType,
+        expected_type: ValueType | None = None,
         *,
         label: str,
         node_id: int | None,
         port: str | None,
-    ) -> ValueTypeInfo:
+    ) -> ValueType:
         info = self._resolve_link(link, node_id=node_id, port=port)
         if info.shape is not None:
             raise GraphValidationError(
@@ -527,14 +473,14 @@ class _GraphValidator:
                 node_id=node_id,
                 port=port,
             )
-        if info.value_type != expected_type:
+        if expected_type is not None and info.value_type != expected_type:
             raise GraphValidationError(
                 f"{label} expects type {expected_type.format_display()!r}, "
                 f"got {info.value_type.format_display()!r}",
                 node_id=node_id,
                 port=port,
             )
-        return info
+        return info.value_type
 
     def _check_tensor_source_shape(
         self,
@@ -560,46 +506,26 @@ class _GraphValidator:
                 port=port,
             )
 
-    def _check_tensor_port_spec(
+    def _check_tensor_input(
         self,
-        pname: str,
-        port_spec: PortSpec,
-        link: Link,
-        wired_shape: tuple[int, ...],
+        spec: TensorSpec | EventTensorSpec,
         *,
-        expected_type: ValueType,
-        resolved_shape: tuple[int, ...] | None,
-        resolved_nttp: Mapping[str, StructuralValue] = MappingProxyType({}),
         label: str,
         node_id: int,
-    ) -> None:
+        port: str,
+    ) -> ValueType:
+        info = self._resolve_link(spec.ref, node_id=node_id, port=port)
         self._validate_tensor_shape(
-            wired_shape,
-            value_type=expected_type,
+            spec.shape,
+            value_type=info.value_type,
             context=label,
             node_id=node_id,
-            port=pname,
+            port=port,
         )
-        src_info = self._resolve_link(link, node_id=node_id, port=pname)
         self._check_tensor_source_shape(
-            src_info, wired_shape, context=label, node_id=node_id, port=pname
+            info, spec.shape, context=label, node_id=node_id, port=port
         )
-        if src_info.value_type != expected_type:
-            raise GraphValidationError(
-                f"{label} expects element type {expected_type.format_display()!r}, "
-                f"got {src_info.value_type.format_display()!r}",
-                node_id=node_id,
-                port=pname,
-            )
-        self._check_port_shape_constraints(
-            wired_shape,
-            port_spec,
-            resolved_shape=resolved_shape,
-            resolved_nttp=resolved_nttp,
-            context=label,
-            node_id=node_id,
-            port=pname,
-        )
+        return info.value_type
 
     def _validate_concrete_type(
         self, value_type: ValueType, *, context: str, node_id: int | None = None
@@ -818,95 +744,6 @@ class _GraphValidator:
                     port=pname,
                 )
 
-    def _check_node_call_input_links(
-        self,
-        nid: int,
-        node: NodeCall,
-        expected_reads: Mapping[str, PortSpec],
-        ports: NodeCallPortMaps,
-        resolved: ResolvedFamilyCall,
-    ) -> None:
-        """Type- and shape-check every scalar, event, tensor, and aggregate input link."""
-        for pname, link in ports.inputs.items():
-            self._check_scalar_link(
-                link,
-                resolved.port_types[pname],
-                label=f"scalar port {pname!r} on {node.definition!r}",
-                node_id=nid,
-                port=pname,
-            )
-
-        for pname, ev in ports.events.items():
-            self._check_scalar_link(
-                ev,
-                resolved.port_types[pname],
-                label=f"scalar event port {pname!r} on {node.definition!r}",
-                node_id=nid,
-                port=pname,
-            )
-
-        for pname, tspec in ports.tensor_inputs.items():
-            self._check_tensor_port_spec(
-                pname,
-                expected_reads[pname],
-                tspec.ref,
-                tspec.shape,
-                expected_type=resolved.port_types[pname],
-                resolved_shape=resolved.port_shapes[pname],
-                resolved_nttp=resolved.nttp_args,
-                label=f"tensor port {pname!r} on {node.definition!r}",
-                node_id=nid,
-            )
-
-        for pname, tev_spec in ports.tensor_events.items():
-            self._check_tensor_port_spec(
-                pname,
-                expected_reads[pname],
-                tev_spec.ref,
-                tev_spec.shape,
-                expected_type=resolved.port_types[pname],
-                resolved_shape=resolved.port_shapes[pname],
-                resolved_nttp=resolved.nttp_args,
-                label=f"tensor event port {pname!r} on {node.definition!r}",
-                node_id=nid,
-            )
-
-        for pname, links in ports.aggregate_inputs.items():
-            if not links:
-                raise GraphValidationError(
-                    f"aggregate port {pname!r} on {node.definition!r} must be non-empty",
-                    node_id=nid,
-                    port=pname,
-                )
-            for idx, link in enumerate(links):
-                self._check_scalar_link(
-                    link,
-                    resolved.port_types[pname],
-                    label=f"aggregate port {pname!r}[{idx}] on {node.definition!r}",
-                    node_id=nid,
-                    port=pname,
-                )
-
-        for pname, tspecs in ports.aggregate_tensor_inputs.items():
-            if not tspecs:
-                raise GraphValidationError(
-                    f"aggregate_tensor port {pname!r} on {node.definition!r} must be non-empty",
-                    node_id=nid,
-                    port=pname,
-                )
-            for idx, tspec in enumerate(tspecs):
-                self._check_tensor_port_spec(
-                    pname,
-                    expected_reads[pname],
-                    tspec.ref,
-                    tspec.shape,
-                    expected_type=resolved.port_types[pname],
-                    resolved_shape=resolved.port_shapes[pname],
-                    resolved_nttp=resolved.nttp_args,
-                    label=f"aggregate_tensor port {pname!r}[{idx}] on {node.definition!r}",
-                    node_id=nid,
-                )
-
     def _register_node_call_outputs(
         self,
         nid: int,
@@ -959,7 +796,7 @@ class _GraphValidator:
         node_def: NodeDef,
         ports: NodeCallPortMaps,
     ) -> ResolvedFamilyCall:
-        """Resolve explicit + inferred NTTP arguments and concrete port ``ValueType``s/shapes."""
+        """Check wiring against producers before unifying inputs with the family declaration."""
         provided: dict[str, Any] = {}
         for key, value in node.nttp_args:
             if key in provided:
@@ -976,39 +813,69 @@ class _GraphValidator:
         agg_shapes: dict[str, list[tuple[int, ...]]] = {}
 
         for pname, link in ports.inputs.items():
-            info = self._resolve_endpoint(link, node_id=nid, port=pname)
-            if info.shape is None:
-                input_types[pname] = info.value_type
+            input_types[pname] = self._check_scalar_link(
+                link, label=f"scalar port {pname!r} on {node.definition!r}", node_id=nid, port=pname
+            )
         for pname, ev in ports.events.items():
-            info = self._resolve_link(ev, node_id=nid, port=pname)
-            if info.shape is None:
-                input_types[pname] = info.value_type
+            input_types[pname] = self._check_scalar_link(
+                ev,
+                label=f"scalar event port {pname!r} on {node.definition!r}",
+                node_id=nid,
+                port=pname,
+            )
         for pname, tspec in ports.tensor_inputs.items():
-            info = self._resolve_endpoint(tspec.ref, node_id=nid, port=pname)
-            input_types[pname] = info.value_type
+            input_types[pname] = self._check_tensor_input(
+                tspec,
+                label=f"tensor port {pname!r} on {node.definition!r}",
+                node_id=nid,
+                port=pname,
+            )
             input_shapes[pname] = tspec.shape
         for pname, tev_spec in ports.tensor_events.items():
-            info = self._resolve_link(tev_spec.ref, node_id=nid, port=pname)
-            input_types[pname] = info.value_type
+            input_types[pname] = self._check_tensor_input(
+                tev_spec,
+                label=f"tensor event port {pname!r} on {node.definition!r}",
+                node_id=nid,
+                port=pname,
+            )
             input_shapes[pname] = tev_spec.shape
         for pname, links in ports.aggregate_inputs.items():
-            member_vts: list[ValueType] = []
-            for link in links:
-                info = self._resolve_endpoint(link, node_id=nid, port=pname)
-                if info.shape is None:
-                    member_vts.append(info.value_type)
-            if member_vts:
-                agg_types[pname] = member_vts
+            if not links:
+                raise GraphValidationError(
+                    f"aggregate port {pname!r} on {node.definition!r} must be non-empty",
+                    node_id=nid,
+                    port=pname,
+                )
+            agg_types[pname] = [
+                self._check_scalar_link(
+                    link,
+                    label=f"aggregate port {pname!r}[{idx}] on {node.definition!r}",
+                    node_id=nid,
+                    port=pname,
+                )
+                for idx, link in enumerate(links)
+            ]
         for pname, tspecs in ports.aggregate_tensor_inputs.items():
-            member_vts_t: list[ValueType] = []
-            member_shps_t: list[tuple[int, ...]] = []
-            for tspec in tspecs:
-                info = self._resolve_endpoint(tspec.ref, node_id=nid, port=pname)
-                member_vts_t.append(info.value_type)
-                member_shps_t.append(tspec.shape)
-            if member_vts_t:
-                agg_types[pname] = member_vts_t
-                agg_shapes[pname] = member_shps_t
+            if not tspecs:
+                raise GraphValidationError(
+                    f"aggregate_tensor port {pname!r} on {node.definition!r} must be non-empty",
+                    node_id=nid,
+                    port=pname,
+                )
+            member_types: list[ValueType] = []
+            member_shapes: list[tuple[int, ...]] = []
+            for idx, tspec in enumerate(tspecs):
+                member_types.append(
+                    self._check_tensor_input(
+                        tspec,
+                        label=f"aggregate_tensor port {pname!r}[{idx}] on {node.definition!r}",
+                        node_id=nid,
+                        port=pname,
+                    )
+                )
+                member_shapes.append(tspec.shape)
+            agg_types[pname] = member_types
+            agg_shapes[pname] = member_shapes
 
         try:
             resolved = resolve_node_family(
@@ -1048,7 +915,7 @@ class _GraphValidator:
                 f"node {node.definition!r} requires params", node_id=nid
             )
 
-        # 2. Validate port bucket wiring, resolve template family, and check all input links.
+        # 2. Check the wiring and resolve the template family from the actual inputs.
         expected_reads = {
             pname: pspec
             for pname, pspec in node_def.all_read_ports().items()
@@ -1057,7 +924,6 @@ class _GraphValidator:
         ports = node_call_port_maps(node, node_id=nid)
         self._check_node_call_buckets(nid, node, expected_reads, ports)
         resolved = self._resolve_node_call_family(nid, node, node_def, ports)
-        self._check_node_call_input_links(nid, node, expected_reads, ports, resolved)
 
         # 3. Validate write shapes and register outputs for downstream consumers.
         self._register_node_call_outputs(nid, node, node_def, resolved)

@@ -33,9 +33,11 @@ from tapeout.prep import (
     eliminate_dead_nodes,
     load_graph_json,
     load_registry,
+    prepare_graph,
     snapshot_from_graph,
     validate_graph,
 )
+from tapeout.registry import NodeSpec, NttpParamSpec, PortSpec, StructuralScalar
 from tests.prep.builders import (
     BASIC_REGISTRY_PATH,
     import_generated_basic_module,
@@ -133,6 +135,97 @@ def test_live_malformed_event_bindings_rejected_pre_dce() -> None:
             "TensorLogger",
             tensor_events=(("ev", TensorSpec(x, (4,))),),  # type: ignore[arg-type]
         )
+
+
+def test_dead_tensor_event_must_match_its_data_producer_live_and_wire() -> None:
+    reg = make_registry(
+        node_def(
+            "Sample",
+            method(
+                "event",
+                "on_sample",
+                port("xs", "read", "event_tensor_payload", "F64", dims=(2,)),
+                port("out", "write", "scalar", "F64"),
+            ),
+        )
+    )
+    g = Graph()
+    g.declare_scalar_external("tick", "Unit")
+    g.declare_tensor_external("values", "F64", (3,))
+    sample = EventRef(ExternalRef("tick"), ExternalRef("values"))
+    # The claimed shape fits the port, but not the payload. Nothing reads this call.
+    nid = g.add_node(NodeCall("Sample", tensor_events=(("xs", EventTensorSpec(sample, (2,))),)))
+    for graph in (g, load_graph_json(g.to_json())):
+        with pytest.raises(
+            GraphValidationError, match=r"wired shape \(2,\) does not match source shape \(3,\)"
+        ) as err:
+            prepare_graph(graph, reg)
+        assert (err.value.node_id, err.value.port) == (nid, "xs")
+
+
+def test_aggregate_tensor_members_determine_output_shape_live_and_wire() -> None:
+    reg = make_registry(
+        NodeSpec(
+            name="Sum",
+            cpp_type="app::Sum",
+            nttp_params=(NttpParamSpec(name="n", type="u64", cpp_type="std::size_t"),),
+            methods=(
+                method(
+                    "compute",
+                    "compute",
+                    PortSpec(
+                        name="xs", access="read", kind="aggregate_tensor", type="F64", dims=("n",)
+                    ),
+                    PortSpec(name="out", access="write", kind="tensor", type="F64", dims=("n",)),
+                ),
+            ),
+        )
+    )
+
+    def graph_with_last_member(size: int) -> tuple[Graph, int]:
+        g = Graph()
+        g.declare_tensor_external("a", "F64", (3,))
+        g.declare_tensor_external("b", "F64", (size,))
+        members = (TensorSpec(ExternalRef("a"), (3,)), TensorSpec(ExternalRef("b"), (size,)))
+        nid = g.add_node(NodeCall("Sum", aggregate_tensor_inputs=(("xs", members),)))
+        g.add_output_ref("total", OutputRef(nid, "out"), type_name="F64", shape=(3,))
+        return g, nid
+
+    valid, nid = graph_with_last_member(3)
+    for graph in (valid, load_graph_json(valid.to_json())):
+        result = prepare_graph(graph, reg).validated
+        assert result.resolved_nttp_args[nid] == {"n": StructuralScalar("u64", 3)}
+        assert result.node_output_types[nid, "out"] == ValueTypeInfo("F64", (3,))
+
+    invalid, _ = graph_with_last_member(4)
+    for graph in (invalid, load_graph_json(invalid.to_json())):
+        with pytest.raises(
+            GraphValidationError,
+            match=r"conflicting bindings for template parameter 'n'.*port 'xs'\[1\] dims\[0\]",
+        ):
+            prepare_graph(graph, reg)
+
+
+def test_scalar_aggregate_reports_tensor_member_before_unifying_later_types() -> None:
+    reg = make_registry(
+        node_def(
+            "Sum",
+            method(
+                "compute",
+                "compute",
+                port("xs", "read", "aggregate_scalar", "F64"),
+                port("out", "write", "scalar", "F64"),
+            ),
+        )
+    )
+    g = Graph()
+    g.declare_scalar_external("a", "F64")
+    g.declare_tensor_external("b", "F64", (3,))
+    g.declare_scalar_external("c", "I64")
+    members = (ExternalRef("a"), ExternalRef("b"), ExternalRef("c"))
+    g.add_node(NodeCall("Sum", aggregate_inputs=(("xs", members),)))
+    with pytest.raises(GraphValidationError, match=r"port 'xs'\[1\].*cannot read tensor"):
+        prepare_graph(g, reg)
 
 
 def test_output_only_event_keeps_both_producers_live() -> None:
