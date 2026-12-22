@@ -272,13 +272,7 @@ def test_wire_tensor_dimensions_cannot_round_to_the_producer_shape() -> None:
     g = Graph()
     g.declare_tensor_external("x", "F64", (1,))
     x = ExternalRef("x")
-    rolling = g.add_node(
-        NodeCall(
-            "RollingTensor",
-            tensor_inputs=(("x", TensorSpec(x, (1,))),),
-            nttp_args=(("window", StructuralScalar("u64", 2)),),
-        )
-    )
+    rolling = g.add_node(NodeCall("RollingTensor", tensor_inputs=(("x", TensorSpec(x, (1,))),)))
     sample = g.add_node(
         NodeCall("Sample", tensor_events=(("x", EventTensorSpec(EventRef(x, x), (1,))),))
     )

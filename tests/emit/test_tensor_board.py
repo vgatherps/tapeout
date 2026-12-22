@@ -1,8 +1,11 @@
 """Tensor ports from a C++ registry through the Python graph and native server."""
 
+import json
+import subprocess
 from collections.abc import Callable
 from dataclasses import replace
 from enum import IntEnum
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +16,7 @@ from tapeout.codegen import generate_bundle
 from tapeout.compile import compile_board, export_params_json, lower_board
 from tapeout.emit import Buffer, Ref, emit_board
 from tapeout.ir.refs import ExternalRef
-from tapeout.registry import RegistrySpec, load_registry_schema
+from tapeout.registry import RegistrySpec, StructuralScalar, load_registry_schema
 from tapeout.types import Tensor
 from tests.compile.test_compile_board import check_transcript
 from tests.emit import (
@@ -38,10 +41,10 @@ def registry_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 tapeout::RegisterFamily<tapeout_test::DotTensor> dot{};
 tapeout::RegisterFamily<tapeout_test::RollingTensor> rolling{};
+tapeout::Register<tapeout_test::SwapPair> swap_pair{};
 tapeout::RegisterFamily<tapeout_test::BarBuilder> bars{};
 tapeout::Register<tapeout_test::OrderBook> order_book{};
 tapeout::Register<tapeout_test::Quote> quote{};
-tapeout::RegisterFamily<tapeout_test::TensorWindowSum> window{};
 tapeout::RegisterFamily<tapeout_test::MatMul> matmul{};
 tapeout::RegisterFamily<tapeout_test::RowSums> rows{};
 tapeout::Register<tapeout_test::Sum> sum{};
@@ -70,7 +73,9 @@ def m(registry_path: Path) -> Any:
 
 
 @pytest.fixture(scope="module")
-def bar_board(tmp_path_factory: pytest.TempPathFactory, registry: RegistrySpec, m: Any) -> Server:
+def bar_board(
+    tmp_path_factory: pytest.TempPathFactory, registry: RegistrySpec, m: Any
+) -> Callable[..., None]:
     with Graph() as g:
         bar = m.BarBuilder(trade=m.F64.external_tensor("trade", (2,)))
         g.add_output("bar", bar)
@@ -78,13 +83,13 @@ def bar_board(tmp_path_factory: pytest.TempPathFactory, registry: RegistrySpec, 
         g.add_output("values", bar[:])
         g.add_output("sum", m.RollingTensor(x=bar, window=2))
         g.add_output("dot", m.DotTensor(a=bar, b=bar))
-    return build_server(tmp_path_factory.mktemp("bars"), compile_board(g, registry))
+    run = build_server(tmp_path_factory.mktemp("bars"), compile_board(g, registry))
+    return partial(check_transcript, run, params=export_params_json(g))
 
 
-def test_tensor_handler_runs_once_only_when_triggered(bar_board: Server) -> None:
+def test_tensor_handler_runs_once_only_when_triggered(bar_board: Callable[..., None]) -> None:
     total = {"cmd": "get_output", "name": "sum"}
-    check_transcript(
-        bar_board,
+    bar_board(
         ({"cmd": "set_external", "name": "trade", "value": [0, 7]}, {}),
         ({"cmd": "call"}, {}), (total, {"data": [None, None]}),
         ({"cmd": "set_external", "name": "trade", "value": [2, 3]}, {}),
@@ -94,20 +99,20 @@ def test_tensor_handler_runs_once_only_when_triggered(bar_board: Server) -> None
     )
 
 
-def test_tensor_event_cleanup_keeps_values(bar_board: Server) -> None:
+def test_tensor_event_cleanup_keeps_values(bar_board: Callable[..., None]) -> None:
     bar = {"cmd": "get_event", "name": "bar"}
-    check_transcript(
-        bar_board,
+    bar_board(
         ({"cmd": "set_external", "name": "trade", "value": [2, 3]}, {}),
         ({"cmd": "call_main_only"}, {}), (bar, {"data": [2, 3], "fired": True}),
         ({"cmd": "call_cleanup"}, {}), (bar, {"data": [2, 3], "fired": False}),
     )
 
 
-def test_exported_tensor_event_buffer_reports_writes_and_fires(bar_board: Server) -> None:
+def test_exported_tensor_event_buffer_reports_writes_and_fires(
+    bar_board: Callable[..., None],
+) -> None:
     bar = {"cmd": "get_event", "name": "bar"}
-    check_transcript(
-        bar_board,
+    bar_board(
         ({"cmd": "set_external", "name": "trade", "value": [0, 7]}, {}),
         ({"cmd": "call_main_only"}, {}), (bar, {"data": [0, 7], "fired": False}),
         ({"cmd": "set_external", "name": "trade", "value": [2, 3]}, {}),
@@ -115,20 +120,18 @@ def test_exported_tensor_event_buffer_reports_writes_and_fires(bar_board: Server
     )
 
 
-def test_plain_tensor_input_reads_untriggered_write(bar_board: Server) -> None:
-    check_transcript(
-        bar_board,
+def test_plain_tensor_input_reads_untriggered_write(bar_board: Callable[..., None]) -> None:
+    bar_board(
         ({"cmd": "set_external", "name": "trade", "value": [0, 7]}, {}),
         ({"cmd": "call"}, {}),
         ({"cmd": "get_output", "name": "dot"}, {"data": 49}),
     )
 
 
-def test_tensor_event_element_and_slice_export_plain_values(bar_board: Server) -> None:
+def test_tensor_event_element_and_slice_export_plain_values(bar_board: Callable[..., None]) -> None:
     first = {"cmd": "get_output", "name": "first"}
     values = {"cmd": "get_output", "name": "values"}
-    check_transcript(
-        bar_board,
+    bar_board(
         ({"cmd": "set_external", "name": "trade", "value": [2, 3]}, {}),
         ({"cmd": "call_main_only"}, {}),
         (first, {"data": 2}), (values, {"data": [2, 3]}),
@@ -163,6 +166,7 @@ def test_two_writers_fire_once_with_the_latest_column(
         ({"cmd": "set_external", "name": "ask", "value": [12, 5]}, {}),
         ({"cmd": "call_main_only"}, {}),
         (current, {"data": [10, 3, 12, 5], "fired": True}), (total, {"data": [23, 9]}),
+        params=export_params_json(g),
     )
 
 
@@ -213,6 +217,73 @@ def test_rolling_dot_only_advances_on_x(tmp_path: Path, registry: RegistrySpec, 
         ({"cmd": "call"}, {}), (z, {"data": 32}),
         ({"cmd": "set_external", "name": "x", "value": [2] * 32}, {}),
         ({"cmd": "call"}, {}), (z, {"data": 192}),
+        params=export_params_json(g),
+    )
+
+
+@pytest.fixture(scope="module")
+def rolling_board(
+    tmp_path_factory: pytest.TempPathFactory, registry: RegistrySpec, m: Any
+) -> tuple[Server, str]:
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (2,))
+        g.add_output("a", m.RollingTensor(x=x, window=1))
+        g.add_output("b", m.RollingTensor(x=x, window=2))
+
+    spec = lower_board(g, registry)
+    a, b = spec.instances.values()
+    assert a.nttp_args == b.nttp_args == {"n": StructuralScalar("u64", 2)}
+    run = build_server(tmp_path_factory.mktemp("rolling"), emit_board(registry, spec))
+    return run, export_params_json(g)
+
+
+def test_two_windows_share_a_type_and_can_change_at_creation(
+    rolling_board: tuple[Server, str],
+) -> None:
+    run, defaults = rolling_board
+    params = json.loads(defaults)
+    params[0]["value"] = 3
+    for config, expected in [(defaults, [4, 5]), (json.dumps(params), [7, 10])]:
+        check_transcript(
+            run,
+            ({"cmd": "set_external", "name": "x", "value": [1, 2]}, {}),
+            ({"cmd": "call"}, {}),
+            ({"cmd": "set_external", "name": "x", "value": [2, 3]}, {}),
+            ({"cmd": "call"}, {}),
+            ({"cmd": "set_external", "name": "x", "value": [4, 5]}, {}),
+            ({"cmd": "call"}, {}),
+            ({"cmd": "get_output", "name": "a"}, {"data": expected}),
+            ({"cmd": "get_output", "name": "b"}, {"data": [6, 8]}),
+            params=config,
+        )
+
+
+def test_zero_window_rejected_at_board_creation(rolling_board: tuple[Server, str]) -> None:
+    run, defaults = rolling_board
+    params = json.loads(defaults)
+    params[1]["value"] = 0
+    with pytest.raises(subprocess.CalledProcessError) as failure:
+        run([], params=json.dumps(params))
+    assert failure.value.returncode == 1
+    assert "RollingTensor window must be positive" in failure.value.stderr
+
+
+def test_float_vector_samples_on_double_tick(
+    tmp_path: Path, registry: RegistrySpec, m: Any
+) -> None:
+    with Graph() as g:
+        x = m.F32.external_tensor("x", (2,))
+        tick = m.F64.external("tick")
+        g.add_output("swapped", m.SwapPair(x=x.trigger_like(tick)))
+
+    run = build_server(tmp_path, compile_board(g, registry))
+    swapped = {"cmd": "get_output", "name": "swapped"}
+    check_transcript(
+        run,
+        ({"cmd": "set_external", "name": "x", "value": [1.5, -2.25]}, {}),
+        ({"cmd": "call"}, {}), (swapped, {"data": [None, None]}),
+        ({"cmd": "set_external", "name": "tick", "value": 1}, {}),
+        ({"cmd": "call"}, {}), (swapped, {"data": [-2.25, 1.5]}),
     )
 
 
@@ -220,9 +291,9 @@ def test_window_samples_current_data_once_per_tick(
     tmp_path: Path, registry: RegistrySpec, m: Any
 ) -> None:
     with Graph() as g:
-        x = m.F32.external_tensor("x", (2,))
+        x = m.F64.external_tensor("x", (2,))
         tick = m.F64.external("tick")
-        g.add_output("sum", m.TensorWindowSum(x=x.trigger_like(tick), window=2))
+        g.add_output("sum", m.RollingTensor(x=x.trigger_like(tick), window=2))
 
     run = build_server(tmp_path, compile_board(g, registry))
     total = {"cmd": "get_output", "name": "sum"}
@@ -236,6 +307,7 @@ def test_window_samples_current_data_once_per_tick(
         ({"cmd": "call"}, {}), (total, {"data": [2, 3]}),
         (pulse, {}), ({"cmd": "call"}, {}), (total, {"data": [6, 8]}),
         (pulse, {}), ({"cmd": "call"}, {}), (total, {"data": [8, 10]}),
+        params=export_params_json(g),
     )
 
 
@@ -256,6 +328,7 @@ def test_unexported_tensor_survives_between_updates(
         ({"cmd": "call"}, {}),
         ({"cmd": "set_external", "name": "x", "value": [5, 7]}, {}),
         ({"cmd": "call"}, {}), ({"cmd": "get_output", "name": "dot"}, {"data": 31}),
+        params=export_params_json(g),
     )
 
 
@@ -592,6 +665,7 @@ def test_event_samples_column_and_scalar_node_reads_element(
         ({"cmd": "call"}, {}),
         ({"cmd": "get_output", "name": "sample"}, {"data": [4, 5, 6, 7, 8, 9]}),
         ({"cmd": "get_output", "name": "sum"}, {"data": 11}),
+        params=export_params_json(g),
     )
 
 

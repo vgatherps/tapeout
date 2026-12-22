@@ -26,7 +26,7 @@ using tapeout::Out;
 using tapeout::Vector;
 
 using tapeout_test::DotTensor;
-using tapeout_test::TensorWindowSum;
+using tapeout_test::RollingTensor;
 
 struct UpdateFirst {
     static void on_first(EventIn<double, "first"> x, Out<Vector<double>, "y"> y) { y[0] = *x; }
@@ -45,18 +45,18 @@ TEST_CASE("DotTensor multiplies two fixed vectors") {
     CHECK(result == 30);
 }
 
-TEST_CASE("TensorWindowSum keeps the last two events") {
-    static_assert(tapeout::check_node<TensorWindowSum<1, 2>>());
-    TensorWindowSum<1, 2> node;
-    tapeout::detail::FixedBuffer<float, 1> output;
-    for (const float x : {1.f, 2.f, 3.f}) {
-        node.on_x(EventIn<Vector<float, 1>, "x">{&x}, Out<Vector<float, 1>, "sum">{output.values()});
+TEST_CASE("RollingTensor keeps the last two events") {
+    static_assert(tapeout::check_node<RollingTensor<1>>());
+    auto node = RollingTensor<1>::init(tapeout::Param<std::size_t, "window">{std::size_t{2}});
+    double output = 0;
+    for (const double x : {1.0, 2.0, 3.0}) {
+        node.on_x(EventIn<Vector<double, 1>, "x">{&x}, Out<Vector<double, 1>, "out">{&output});
     }
-    CHECK(output.values()[0] == 5);
+    CHECK(output == 5);
 }
 
 TEST_CASE("RollingTensor keeps a small sample when it replaces a large one") {
-    tapeout_test::RollingTensor<1, 1> node;
+    auto node = RollingTensor<1>::init(tapeout::Param<std::size_t, "window">{std::size_t{1}});
     double output = 0;
     for (const double sample : {0x1p54, 1.0}) {
         node.on_x(EventIn<Vector<double, 1>, "x">{&sample}, Out<Vector<double, 1>, "out">{&output});
