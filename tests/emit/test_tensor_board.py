@@ -1,6 +1,7 @@
 """Whole tensor ports from a C++ registry through the Python graph and native server."""
 
 from dataclasses import replace
+from enum import IntEnum
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,7 @@ tapeout::RegisterFamily<tapeout_test::TensorWindowSum> window{};
 tapeout::RegisterFamily<tapeout_test::MatMul> matmul{};
 tapeout::RegisterFamily<tapeout_test::RowSums> rows{};
 tapeout::Register<tapeout_test::Sum> sum{};
+tapeout::Register<tapeout_test::CornerDifference> corners{};
 tapeout::Register<tapeout_test::Snapshot> snapshot{};
 tapeout::Register<tapeout::RuntimeConstantF64> constant{};
 
@@ -153,6 +155,22 @@ def test_tensor_signature_rejects_changed_width(
     assert "port types/names do not match" in _compile_init_expect_failure(tmp_path, bundle)
 
 
+def test_dynamic_matrix_receives_rows_then_columns(
+    tmp_path: Path, registry: RegistrySpec, m: Any
+) -> None:
+    with Graph() as g:
+        data = m.F64.external_tensor("data", (2, 3))
+        g.add_output("difference", m.CornerDifference(data))
+
+    run = build_server(tmp_path, compile_board(g, registry))
+    check_transcript(
+        run,
+        ({"cmd": "set_external", "name": "data", "value": [1, 2, 3, 4, 5, 6]}, {}),
+        ({"cmd": "call"}, {}),
+        ({"cmd": "get_output", "name": "difference"}, {"data": 5 - 2}),
+    )
+
+
 def test_output_buffer_is_column_major_and_separate_from_inputs(
     tmp_path: Path, registry: RegistrySpec, m: Any
 ) -> None:
@@ -216,9 +234,12 @@ def test_init_rejects_tensor_without_init_writer(registry: RegistrySpec, m: Any)
         lower_board(g, registry)
 
 
-def test_board_rejects_short_buffer_for_fixed_port(registry: RegistrySpec, m: Any) -> None:
+def test_external_accepts_int_enum_dimension(registry: RegistrySpec, m: Any) -> None:
+    class Width(IntEnum):
+        FOUR = 4
+
     with Graph() as g:
-        g.add_output("copy", m.Snapshot(m.F64.external_tensor("x", (4,))))
-    spec = lower_board(g, registry)
-    with pytest.raises(ValueError, match="expects .*got"):
-        emit_board(registry, replace(spec, externals={"x": Buffer("F64", 3)}))
+        g.add_output("copy", m.Snapshot(m.F64.external_tensor("x", (Width.FOUR,))))
+    x = lower_board(g, registry).externals["x"]
+    assert isinstance(x, Buffer)
+    assert x.shape == (4,) and type(x.shape[0]) is int

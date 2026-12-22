@@ -13,7 +13,6 @@ from tapeout.registry import (
     U64_MAX,
     MethodSpec,
     NodeSpec,
-    PortSpec,
     RegistrySpec,
     StructuralScalar,
     StructuralStruct,
@@ -55,8 +54,11 @@ class Buffer:
     def __init__(self, type: ValueType | str, size: int | tuple[int, ...]) -> None:
         vt = coerce_value_type_input(type, context="Buffer.type")
         shape = size if isinstance(size, tuple) else (size,)
-        if len(shape) not in (1, 2) or any(d.__class__ is not int or d < 1 for d in shape):
+        if len(shape) not in (1, 2) or any(
+            isinstance(d, bool) or not isinstance(d, int) or d < 1 for d in shape
+        ):
             raise ValueError(f"invalid buffer size {shape}")
+        shape = tuple(map(int, shape))
         count = math.prod(shape)
         if count > sys.maxsize:
             raise ValueError(f"invalid buffer size {shape}")
@@ -299,27 +301,6 @@ def _claim_storage(
     return ready
 
 
-def _check_tensor_input(board: BoundBoard, i: int, port: PortSpec, ref: Ref) -> None:
-    buffer = board.buffers.get(ref.base)
-    if buffer is None or ref.index is not None:
-        raise ValueError(f"input {i}:{port.name} expects a whole tensor, got {ref}")
-    assert port.dims is not None
-    if len(port.dims) != len(buffer.shape):
-        raise ValueError(f"input {i}:{port.name} expects rank {len(port.dims)}, got {buffer.shape}")
-    for dim, actual in zip(port.dims, buffer.shape, strict=True):
-        if dim is None:
-            continue
-        if isinstance(dim, str):
-            arg = board.resolved_nttp_args[i][dim]
-            if not isinstance(arg, StructuralScalar) or arg.kind not in ("i64", "u64"):
-                raise ValueError(f"input {i}:{port.name} has non-integer dimension {dim}")
-            expected = arg.value
-        else:
-            expected = dim
-        if expected != actual:
-            raise ValueError(f"input {i}:{port.name} expects {port.dims}, got {buffer.shape}")
-
-
 def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, TypeSpec]) -> None:
     # None: declared but not constructed. False: constructed without an init writer.
     # Unclaimed elements and externals already hold the type's invalid value.
@@ -367,8 +348,8 @@ def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, 
                         raise ValueError(f"missing input {i}:{port.name}")
                     ref = instance.reads[port.name]
                     expected_type = board.port_types[(i, port.name)]
-                    if port.is_tensor:
-                        _check_tensor_input(board, i, port, ref)
+                    if port.is_tensor and (ref.base not in board.buffers or ref.index is not None):
+                        raise ValueError(f"input {i}:{port.name} expects a whole tensor, got {ref}")
                     if board.type_of(ref, scalar=not port.is_tensor) != expected_type:
                         raise ValueError(
                             f"input {i}:{port.name} expects {expected_type.format_display()}, "

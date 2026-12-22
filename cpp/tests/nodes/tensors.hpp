@@ -71,6 +71,13 @@ struct Sum {
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Sum, compute)>;
 };
 
+struct CornerDifference {
+    static void compute(In<Matrix<double>, "m"> m, Out<double, "out"> out) {
+        out.set(m(0, m.cols() - 1) - m(m.rows() - 1, 0));
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, CornerDifference, compute)>;
+};
+
 struct ReversePair {
     static void compute(In<Vector<double, 2>, "x"> x, Out<Vector<double, 2>, "out"> out) {
         out[0] = x[1];
@@ -146,6 +153,7 @@ TAPEOUT_TEMPLATE(tapeout_test::RollingTensor, "nodes/tensors.hpp", tapeout::Nttp
                  tapeout::Nttp<std::size_t, "window">);
 TAPEOUT_TYPE(tapeout_test::Snapshot, "nodes/tensors.hpp");
 TAPEOUT_TYPE(tapeout_test::Sum, "nodes/tensors.hpp");
+TAPEOUT_TYPE(tapeout_test::CornerDifference, "nodes/tensors.hpp");
 TAPEOUT_TYPE(tapeout_test::ReversePair, "nodes/tensors.hpp");
 TAPEOUT_TEMPLATE(tapeout_test::MatMul, "nodes/tensors.hpp", tapeout::Nttp<std::size_t, "M">,
                  tapeout::Nttp<std::size_t, "K">, tapeout::Nttp<std::size_t, "N">);
