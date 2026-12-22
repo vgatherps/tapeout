@@ -27,6 +27,7 @@ from tapeout.ir.nodes import (
     TensorTranspose,
 )
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, OutputRef, data_of
+from tapeout.ir.tensor_view import TensorView, tensor_view
 from tapeout.prep import (
     GraphSnapshot,
     NodeRegistry,
@@ -34,7 +35,6 @@ from tapeout.prep import (
     index_registry,
     prepare_graph,
 )
-from tapeout.prep._ir_walk import TensorView, tensor_view
 from tapeout.registry import RegistrySpec, ValueType
 from tapeout.sort import CutConfig, NodeId, SchedulerFactory
 

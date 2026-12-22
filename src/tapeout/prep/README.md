@@ -37,9 +37,9 @@ The single entry point `prepare_graph(graph, registry)` runs all four stages in 
   `TypeDef`) built directly over `tapeout.registry.RegistrySpec`.
 - **`snapshot.py`**: Immutable `GraphSnapshot` (`nodes: Mapping[int, GraphNode]`) captured
   from live `Graph` objects or strict RFC-8259 `graph.json` v2 payloads.
-- **`_ir_walk.py`**: `NodeCall` port maps, IR link iteration and tensor views.
-  `tensor_view` traces a view to its storage and maps scalar indices or contiguous
-  slices to offsets in that storage.
+- **`_ir_walk.py`**: `NodeCall` port maps and IR link iteration.
+  [`tensor_view`](../ir/tensor_view.py) traces a view to its storage and maps
+  scalar indices or contiguous slices to offsets in that storage.
 - **`validator.py`**: Concrete graph validation (DAG acyclicity, types, concrete tensor
   shapes & `PTRDIFF_MAX` lower-bound byte checks, event trigger eligibility, full
   required-port wiring, storage checks for all writes including `cleanup`, presence-only

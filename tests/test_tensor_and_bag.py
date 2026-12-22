@@ -18,6 +18,7 @@ from tapeout.ir.nodes import (
     TensorTranspose,
 )
 from tapeout.ir.refs import OutputRef, data_of
+from tapeout.ir.tensor_view import tensor_view
 from tests._sample_types import Price, Tick
 
 
@@ -395,6 +396,29 @@ def test_dense_inverse_rejects_mismatched_shape() -> None:
     bad_swap: Tensor2D[Price] = Tensor(Price, g, spec=TensorSpec(m.T.spec.ref, (2, 3)))
     with pytest.raises(ValueError, match="TensorTranspose shape"):
         _ = bad_swap.T
+
+
+def test_views_share_read_only_storage_indices_by_size() -> None:
+    g = Graph()
+    m = g.add_external_tensor("m", Price, (3, 4))
+    v = g.add_external_tensor("v", Price, (12,))
+    storage, column = tensor_view(g.nodes, m[:, 1].spec.ref).source_indices()
+    other, run = tensor_view(g.nodes, v[3:6].spec.ref).source_indices()
+    assert storage is other
+    assert not storage.flags.writeable
+    np.testing.assert_array_equal(column, [3, 4, 5])
+    np.testing.assert_array_equal(run, column)
+
+
+def test_view_of_lazy_gather_selects_without_materializing() -> None:
+    g = Graph()
+    a, b = g.add_external("a", Price), g.add_external("b", Price)
+    m = Tensor.from_2d([[a, b], [b, a]])
+    with pytest.raises(ValueError, match="non-contiguous"):
+        _ = m.view[0, :]
+    column = m.view[:, 1]
+    assert column.is_lazy and m.is_lazy and g.node_count == 0
+    assert column[0].ref == data_of(b.ref)
 
 
 def test_realized_tensor_views_reshape_unsqueeze_squeeze_and_stacking() -> None:

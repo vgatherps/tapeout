@@ -20,13 +20,8 @@ from tapeout.ir.nodes import (
     TensorTranspose,
 )
 from tapeout.ir.refs import Endpoint, ExternalRef, Link, OutputRef, data_of
-from tapeout.prep._ir_walk import (
-    TensorView,
-    iter_link_endpoints,
-    iter_node_call_links,
-    iter_node_links,
-    tensor_view,
-)
+from tapeout.ir.tensor_view import TensorView, tensor_view
+from tapeout.prep._ir_walk import iter_link_endpoints, iter_node_call_links, iter_node_links
 from tapeout.prep.access_table import CallId, CallKind, MethodAccess
 from tapeout.prep.call_graph import PreparedGraph
 from tapeout.prep.validator import ValidatedGraph

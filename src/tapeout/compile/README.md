@@ -46,6 +46,9 @@ column-major order. For a 3-by-4 matrix `c`, `Sum(x=c[:, 1])` reads the second
 column in place and `c.reshape(12)` exposes the same storage as a vector.
 `c[1, :]` and `c.T` don't have that order. Index them one element at a time,
 gather the elements, or use a node to reorder the data.
+Use `c.view[...]` to check a slice when building the graph. For example,
+`c.T.view[0, :]` reads the first column of `c` in place, while `c.T.view[:, 0]`
+raises `ValueError` because the first row of `c` is spread across columns.
 
 A method reading `gather([x, y])[0]` or `gather([x, y])[:1]` waits for the copy of `x`,
 not `y`. Updating `y` alone won't run it. A whole-tensor reader waits for every copy,

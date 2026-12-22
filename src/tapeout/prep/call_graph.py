@@ -8,13 +8,8 @@ from types import MappingProxyType
 
 from tapeout.ir.nodes import GraphNode, NodeCall, TensorGather, TensorIndex, TensorSlice
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, OutputRef
-from tapeout.prep._ir_walk import (
-    NodeCallPortMaps,
-    TensorView,
-    node_call_port_maps,
-    tensor_view,
-    transparent_sources,
-)
+from tapeout.ir.tensor_view import TensorView, tensor_view
+from tapeout.prep._ir_walk import NodeCallPortMaps, node_call_port_maps, transparent_sources
 from tapeout.prep.access_table import AccessTable, CallId, CallKind, MethodAccess
 from tapeout.prep.errors import GraphValidationError
 from tapeout.prep.registry import MethodSpec

@@ -324,7 +324,7 @@ def test_gather_from_output_refreshes_in_both_groups(
     ("m.T", lambda x: x.T),
     ("m[1, :]", lambda x: x[1, :]),
     ("m[::2, 0]", lambda x: x[::2, 0]),
-    ("m.T[:, 0]", lambda x: x.T.view[:, 0]),
+    ("m.T[:, 0]", lambda x: x.T[:, 0]),
     ("m.T.reshape(12)", lambda x: x.T.reshape(12)),
     ("m[:2, :2].reshape(4)", lambda x: x[0:2, 0:2].reshape(4)),
 ])
@@ -347,6 +347,45 @@ def test_noncontiguous_view_names_port_and_view(
     message = str(exc.value)
     assert port in message and name in message
     assert "reorders the data" in message and "gather the elements" in message
+
+
+@pytest.mark.parametrize(("source", "index"), [
+    (lambda m: m.T, (slice(None), 0)),
+    (lambda m: m[:2, :], (slice(None), slice(2))),
+    (lambda m: m.T.reshape(12), slice(2)),
+])
+def test_view_rejects_same_slices_as_lowering_without_adding_nodes(
+    registry: RegistrySpec, m: Any, source: Callable[[Any], Any], index: Any
+) -> None:
+    with Graph() as g:
+        x = source(m.F64.external_tensor("m", (3, 4)))
+        before = g.node_count
+        with pytest.raises(ValueError, match="non-contiguous"):
+            _ = x.view[index]
+        assert g.node_count == before
+        g.add_output("bad", x[index])
+
+    with pytest.raises(ValueError, match="non-contiguous"):
+        compile_board(g, registry)
+
+
+@pytest.mark.parametrize(("shape", "source", "index"), [
+    ((3, 4), lambda m: m.T, (0, slice(None))),
+    ((3, 4), lambda m: m, (1, slice(0, 1))),
+    ((3,), lambda v: v, slice(0, 1, 2)),
+    ((3, 4), lambda m: m, (slice(0, 1, 2), 0)),
+    ((3, 4), lambda m: m.T.reshape(12), slice(0, 12, 4)),
+])
+def test_view_accepts_same_slices_as_lowering(
+    registry: RegistrySpec, m: Any, shape: tuple[int, ...], source: Callable[[Any], Any], index: Any
+) -> None:
+    with Graph() as g:
+        x = source(m.F64.external_tensor("x", shape))
+        selected = x[index]
+        g.add_output("result", selected)
+        assert x.view[index].spec == selected.spec
+
+    compile_board(g, registry)
 
 
 def test_scalar_through_transpose_and_irregular_reshape(
