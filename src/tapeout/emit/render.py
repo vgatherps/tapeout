@@ -287,20 +287,13 @@ class Render:
             return f'tapeout::Param<{cpp_type(params.cpp_type)}, "{port.name}">'
         t = self.types[self.bound.port_types[i, port.name]]
         if port.is_tensor:
-            assert port.dims is not None
             root = (
                 OutputRef(i, port.name) if port.access == "write"
                 else self.spec.instances[i].reads[port.name].base
             )
             shape = self.bound.buffers[root].shape
             view = "Vector" if len(shape) == 1 else "Matrix"
-            args = [
-                "std::dynamic_extent" if dim is None else str(size)
-                for dim, size in zip(port.dims, shape, strict=True)
-            ]
-            while args and args[-1] == "std::dynamic_extent":
-                args.pop()
-            t = f"tapeout::{view}<{', '.join([t, *args])}>"
+            t = f"tapeout::{view}<{t}, {', '.join(map(str, shape))}>"
         if port.access == "read":
             wrapper = "EventIn" if port.is_event else "In"
         elif port.immutable:
@@ -345,13 +338,17 @@ class Render:
                 'type does not match registry");'
             )
 
-        # 2. Verify every distinct emitted node specialization.
-        verified_insts: set[str] = set()
+        # Instances of one specialization can receive different tensor sizes.
+        verified_insts: set[tuple[str, tuple[str, ...]]] = set()
         for i, node in self.bound.nodes.items():
             inst_cpp = self._node_cpp_types[i]
-            if inst_cpp in verified_insts:
+            signatures = tuple(
+                ", ".join(self._port_wrapper_type(i, port) for port in method.ports)
+                for method in node.methods
+            )
+            if (inst_cpp, signatures) in verified_insts:
                 continue
-            verified_insts.add(inst_cpp)
+            verified_insts.add((inst_cpp, signatures))
             if (params := node.params) is not None and params.is_struct:
                 struct_arities.add((cpp_type(params.cpp_type), len(params.fields)))
             has_state = "true" if node.has_state else "false"
@@ -362,8 +359,7 @@ class Render:
             )
             for m_idx, method in enumerate(node.methods):
                 is_static = "true" if method.is_static else "false"
-                port_types = [self._port_wrapper_type(i, port) for port in method.ports]
-                ports_suffix = (", " + ", ".join(port_types)) if port_types else ""
+                ports_suffix = f", {signatures[m_idx]}" if signatures[m_idx] else ""
                 checks.append(
                     f"static_assert(tapeout::detail::verify_method_contract<"
                     f'{inst_cpp}, {m_idx}, tapeout::MethodKind::{method.kind}, '
@@ -554,14 +550,7 @@ class Render:
                 if port.kind == "event":
                     value += f", {self.flag(root)}"
             else:
-                ref = instance.reads[port.name]
-                value = self.value(ref, entry)
-                if port.is_tensor:
-                    assert port.dims is not None
-                    shape = self.bound.buffers[ref.base].shape
-                    for dim, size in zip(port.dims, shape, strict=True):
-                        if dim is None:
-                            value += f", {size}"
+                value = self.value(instance.reads[port.name], entry)
             args.append(f"{self._port_wrapper_type(i, port)}{{{value}}}")
         index = node.methods.index(method)
         pointer = f"{self.node_cpp_type(i)}::tapeout_methods::pointer<{index}>"

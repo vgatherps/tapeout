@@ -10,7 +10,8 @@ import pytest
 from tapeout import Graph
 from tapeout.codegen import generate_bundle
 from tapeout.compile import compile_board, export_params_json, lower_board
-from tapeout.emit import Buffer, emit_board
+from tapeout.emit import Buffer, Ref, emit_board
+from tapeout.ir.refs import ExternalRef
 from tapeout.registry import RegistrySpec, load_registry_schema
 from tapeout.types import Tensor
 from tests.compile.test_compile_board import check_transcript
@@ -18,6 +19,7 @@ from tests.emit import (
     _CPP,
     _compile_init_expect_failure,
     _compile_init_expect_success,
+    compile_cpp,
     dump_registry,
 )
 from tests.emit.server import build_server
@@ -38,6 +40,7 @@ tapeout::RegisterFamily<tapeout_test::TensorWindowSum> window{};
 tapeout::RegisterFamily<tapeout_test::MatMul> matmul{};
 tapeout::RegisterFamily<tapeout_test::RowSums> rows{};
 tapeout::Register<tapeout_test::Sum> sum{};
+tapeout::Register<tapeout_test::ReverseThree> reverse{};
 tapeout::Register<tapeout_test::CornerDifference> corners{};
 tapeout::Register<tapeout_test::Snapshot> snapshot{};
 tapeout::Register<tapeout::RuntimeConstantF64> constant{};
@@ -140,18 +143,76 @@ def test_one_out_of_line_sum_at_two_lengths(tmp_path: Path, registry: RegistrySp
     )
 
 
+_SIZE_ERROR = "tapeout: tensor size in the graph differs from the size this port declares"
+
+
+@pytest.fixture
+def header(tmp_path: Path) -> Path:
+    path = tmp_path / "nodes/tensors.hpp"
+    path.parent.mkdir()
+    path.write_text((_CPP / "tests/nodes/tensors.hpp").read_text())
+    return path
+
+
 def test_tensor_signature_rejects_changed_width(
-    tmp_path: Path, registry: RegistrySpec, m: Any
+    tmp_path: Path, registry: RegistrySpec, m: Any, header: Path
 ) -> None:
     with Graph() as g:
         g.add_output("copy", m.Snapshot(m.F64.external_tensor("x", (4,))))
     bundle = compile_board(g, registry)
-    header = tmp_path / "nodes/tensors.hpp"
-    header.parent.mkdir()
-    original = (_CPP / "tests/nodes/tensors.hpp").read_text()
-    header.write_text(original)
     _compile_init_expect_success(tmp_path, bundle)
-    header.write_text(original.replace("width = 4", "width = 3"))
+    header.write_text(header.read_text().replace("width = 4", "width = 3"))
+    assert _SIZE_ERROR in _compile_init_expect_failure(tmp_path, bundle)
+
+
+def test_dynamic_header_accepts_previously_fixed_ports(
+    tmp_path: Path, registry: RegistrySpec, m: Any, header: Path
+) -> None:
+    with Graph() as g:
+        g.add_output("reverse", m.ReverseThree(m.F64.external_tensor("x", (3,))))
+    bundle = compile_board(g, registry, name="reverse", shared=False)
+    header.write_text(header.read_text().replace("Vector<double, 3>", "Vector<double>"))
+    compile_cpp(tmp_path, """\
+#include <tapeout/board.hpp>
+#include <cassert>
+int main() {
+    auto board = tapeout::Board::linked("reverse");
+    auto input = board.input_buffer<double>("x");
+    for (int i = 0; i < 3; ++i) input.values()[i] = i + 1;
+    input.mark();
+    board.group("all")();
+    const auto values = board.output_buffer<double>("reverse").values();
+    assert(values[0] == 3 && values[1] == 2 && values[2] == 1);
+}
+""", link_host=True, reverse=bundle)
+
+
+def test_uncalled_instance_checks_its_own_input_size(
+    tmp_path: Path, registry: RegistrySpec, m: Any, header: Path
+) -> None:
+    with Graph() as g:
+        five = m.F64.external_tensor("five", (2, 5))
+        g.add_output("first", m.RowSums(a=five, b=five))
+        g.add_output("other", m.F64.external_tensor("seven", (2, 7)))
+    spec = lower_board(g, registry)
+    (i, first), = spec.instances.items()
+    unused = replace(first, reads={**first.reads, "b": Ref(ExternalRef("seven"))})
+    bundle = emit_board(registry, replace(spec, instances={i: first, i + 1: unused}))
+    header.write_text(header.read_text().replace('R>, "b">', 'R, 5>, "b">'))
+    assert _SIZE_ERROR in _compile_init_expect_failure(tmp_path, bundle)
+
+
+@pytest.mark.parametrize("port", [
+    'In<Vector<double>, "other">', 'In<Vector<float>, "x">', 'In<Matrix<double>, "x">',
+    'EventIn<Vector<double>, "x">',
+])
+def test_tensor_signature_requires_exact_port(
+    tmp_path: Path, registry: RegistrySpec, m: Any, header: Path, port: str
+) -> None:
+    with Graph() as g:
+        g.add_output("sum", m.Sum(m.F64.external_tensor("x", (5,))))
+    bundle = compile_board(g, registry)
+    header.write_text(header.read_text().replace('In<Vector<double>, "x">', port))
     assert "port types/names do not match" in _compile_init_expect_failure(tmp_path, bundle)
 
 

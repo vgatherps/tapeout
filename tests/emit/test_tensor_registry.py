@@ -27,7 +27,7 @@ def tensor_registry(tmp_path_factory: pytest.TempPathFactory) -> Path:
 tapeout::RegisterFamily<tapeout_test::DotTensor> dot{};
 tapeout::RegisterFamily<tapeout_test::TensorWindowSum> window{};
 tapeout::Register<tapeout_test::Sum> sum{};
-tapeout::Register<tapeout_test::ReversePair> reverse{};
+tapeout::Register<tapeout_test::ReverseThree> reverse{};
 tapeout::RegisterFamily<tapeout_test::MatMul> matmul{};
 tapeout::RegisterFamily<tapeout_test::RowSums> rows{};
 tapeout::RegisterFamily<tapeout_test::Unpack> unpack{};
@@ -56,7 +56,7 @@ def test_mixed_matrix_dimensions(tensor_registry: Path) -> None:
     ("name", "dims"),
     [
         ("DotTensor", {"a": ["n"], "b": ["n"]}),
-        ("ReversePair", {"x": [2], "out": [2]}),
+        ("ReverseThree", {"x": [3], "out": [3]}),
         ("MatMul", {"a": ["M", "K"], "b": ["K", "N"], "out": ["M", "N"]}),
         ("Sum", {"x": [None]}),
     ],
@@ -69,6 +69,13 @@ def test_dump_tensor_dimensions(
     assert {p["name"]: (p["ndim"], p["dims"]) for p in ports if p["kind"] == "tensor"} == {
         key: (len(shape), shape) for key, shape in dims.items()
     }
+
+
+def test_literal_vector_size(tensors: Any) -> None:
+    with Graph():
+        assert tensors.ReverseThree(tensors.F64.external_tensor("x", (3,))).shape == (3,)
+        with pytest.raises(ValueError, match=r"expects dim\[0\] == 3"):
+            tensors.ReverseThree(tensors.F64.external_tensor("y", (4,)))
 
 
 def test_infer_element_argument_and_tensor_length(tensors: Any) -> None:
