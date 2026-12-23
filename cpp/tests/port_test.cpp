@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -212,6 +213,7 @@ using Prices = tapeout::ListIn<double, "prices">;
 using ThreePrices = tapeout::ListIn<double, "prices", 3>;
 using Vectors = tapeout::ListIn<tapeout::Vector<double>, "xs">;
 using TwoVectors = tapeout::ListIn<tapeout::Vector<double>, "xs", 2>;
+static_assert(std::ranges::input_range<const Vectors>);
 
 static_assert(sizeof(ThreePrices) == 2 * sizeof(void*));
 static_assert(sizeof(TwoVectors) == 2 * sizeof(void*));

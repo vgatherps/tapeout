@@ -365,11 +365,15 @@ class ListIn {
     }
 
     struct Iterator {
+        using value_type = Member;
+        using difference_type = std::ptrdiff_t;
+
         const ListIn* list;
         std::size_t i;
 
         Member operator*() const noexcept { return (*list)[i]; }
         Iterator& operator++() noexcept { ++i; return *this; }
+        Iterator operator++(int) noexcept { return {list, i++}; }
         bool operator==(const Iterator&) const = default;
     };
 
@@ -377,7 +381,9 @@ public:
     static constexpr std::string_view port_name{Name.data, sizeof(Name.data) - 1};
 
     constexpr explicit ListIn(const void* base, std::span<const Entry, N> table) noexcept
-        requires (N != std::dynamic_extent) : base_(base), table_(table) {}
+        requires (N != std::dynamic_extent) : base_(base), table_(table) {
+        assert(base != nullptr || N == 0);
+    }
     template <std::size_t M>
         requires (N == std::dynamic_extent && M != std::dynamic_extent)
     constexpr ListIn(const ListIn<T, Name, M>& arg) noexcept : base_(arg.base_), table_(arg.table_) {}
