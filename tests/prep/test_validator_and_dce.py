@@ -206,6 +206,27 @@ def test_aggregate_tensor_members_determine_output_shape_live_and_wire() -> None
             prepare_graph(graph, reg)
 
 
+@pytest.mark.parametrize("dims", [(None, "k"), ("k", None)])
+def test_empty_list_length_cannot_bind_zero_matrix_axis(dims: tuple[str | None, ...]) -> None:
+    weights = PortSpec(
+        name="weights", access="read", kind="aggregate_scalar", type="F64", length="k"
+    )
+    blocks = PortSpec(
+        name="blocks", access="read", kind="aggregate_tensor", type="F64", dims=dims
+    )
+    registry = make_registry(NodeSpec(
+        name="Weighted", cpp_type="Weighted", has_state=False,
+        nttp_params=(NttpParamSpec(name="k", type="u64", cpp_type="std::size_t"),),
+        methods=(method("compute", "compute", weights, blocks),),
+    ))
+    graph = Graph()
+    graph.add_node(NodeCall(
+        "Weighted", aggregate_inputs=(("weights", ()),), aggregate_tensor_inputs=(("blocks", ()),)
+    ))
+    with pytest.raises(GraphValidationError, match="blocks.*invalid dimension 0"):
+        prepare_graph(graph, registry)
+
+
 def test_scalar_aggregate_reports_tensor_member_before_unifying_later_types() -> None:
     reg = make_registry(
         node_def(
