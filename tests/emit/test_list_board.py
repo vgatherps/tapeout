@@ -308,6 +308,15 @@ def test_sequence_argument_and_empty_list_graph_inference(m: Any) -> None:
     g = Graph()
     assert m.ListSum([], graph=g).graph is g
     assert m.ListSum((m.F64.external("a", graph=g),)).graph is g
+    a = m.F64.external("b", graph=g)
+    with Graph() as active:
+        assert m.ListSum([]).graph is active
+        with pytest.raises(ValueError, match="ambient"):
+            m.Add(a=a, b=a)
+        with pytest.raises(ValueError, match="ambient"):
+            m.ListSum([a])
+        with pytest.raises(ValueError, match="explicit `graph` does not match"):
+            m.ListSum([a], graph=active)
 
 
 def test_list_rejects_non_sequences_and_only_suggests_list_for_vectors(m: Any) -> None:

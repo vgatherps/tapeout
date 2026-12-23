@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 from pydantic import BaseModel
 
-from tapeout.ir.graph import Graph, active_graph, resolve_graph
+from tapeout.ir.graph import Graph, resolve_graph
 from tapeout.ir.nodes import EventTensorSpec as EventTensorSpec
 from tapeout.ir.nodes import TensorSpec as TensorSpec
 from tapeout.ir.refs import OutputRef
@@ -89,16 +89,7 @@ def validate_and_resolve_graph(
             value._require_event(f"event port {port_name!r}")
         edges.append(value)
 
-    if edges:
-        inferred = ensure_same_graph(*edges)
-        if graph is not None and graph is not inferred:
-            raise ValueError("explicit `graph` does not match input edges' Graph")
-        if not list_ports:
-            return inferred
-        graph = inferred
-    elif graph is None:
-        graph = active_graph()
-
+    inferred = ensure_same_graph(*edges) if edges else None
     for name, members, expected_cls in list_ports:
         for i, member in enumerate(members):
             if not isinstance(member, expected_cls):
@@ -106,11 +97,15 @@ def validate_and_resolve_graph(
                     f"port {name}[{i}] expected {expected_cls.__name__}, "
                     f"got {type(member).__name__}"
                 )
-            if graph is None:
-                graph = member.graph
-            elif member.graph is not graph:
+            if inferred is None:
+                inferred = member.graph
+            elif member.graph is not inferred:
                 raise ValueError(f"port {name}[{i}] belongs to a different Graph")
-    return resolve_graph(graph)
+    if inferred is None:
+        return resolve_graph(graph)
+    if graph is not None and graph is not inferred:
+        raise ValueError("explicit `graph` does not match input edges' Graph")
+    return inferred
 
 
 def plain_output_types(families: Mapping[str, str]) -> MappingProxyType[str, ValueType]:

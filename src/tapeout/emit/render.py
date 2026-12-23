@@ -407,7 +407,7 @@ class Render:
                 continue
             self._constant_nodes.add(i)
             if i in listed:
-                self.members.append(f"Const{i} c{i};")
+                self.members.append(f"Const{i} c{i} = Const{i}::make();")
             init_m = node.methods[0]
             outs = [port for port in init_m.ports if port.access == "write"]
             args: list[str] = []
@@ -424,9 +424,10 @@ class Render:
             call = f"(void){pointer}({', '.join(args)});"
             out_names = ", ".join(port.name for port in outs)
             self.constants.extend([
-                f"    consteval Const{i}() : {', '.join(inits)} {{",
+                f"    constexpr Const{i}() : {', '.join(inits)} {{",
                 f"        {call}",
                 "    }",
+                f"    static consteval Const{i} make() {{ return Const{i}{{}}; }}",
                 "};",
                 f"inline constexpr Const{i} c{i}{{}};  "
                 f"// ConstOut node {node.name} (outputs: {out_names})",
@@ -463,7 +464,8 @@ class Render:
     def _list_offset(self, ref: Ref) -> str:
         ref = self.bound.resolve(ref)
         member = self._values[ref.base]
-        path = ".".join(ref.fields)
+        root = self.bound.types[ref.base]
+        path = ".".join(field_name(name, f"type {root!r}") for name in ref.fields)
         if ref.index is None:
             return f"offsetof(Board, {member}{'.' + path if path else ''})"
         t = self.cpp[ref.base]
