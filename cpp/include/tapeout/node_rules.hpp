@@ -651,8 +651,8 @@ consteval bool check_across() {
                            a.type != b.type;
                 });
                 static_assert(same_event || param_reused || !inconsistent,
-                              "tapeout: a port name has one access, kind, value type and ephemeral setting across "
-                              "the node's methods");
+                              "tapeout: a port name has one access, kind, value type, list length and ephemeral setting "
+                              "across the node's methods");
                 constexpr bool ephemeral_shared = any_cross_method_pair(ports, [](const PortFact& a, const PortFact& b) {
                     return a.name == b.name && a.ephemeral && b.ephemeral;
                 });

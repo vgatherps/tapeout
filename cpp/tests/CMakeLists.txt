@@ -85,6 +85,7 @@ tapeout_compile_fail(unit_in "tapeout: an empty value type carries no data and c
 tapeout_compile_fail(list_unit "tapeout: an empty value type carries no data and can only be an event payload")
 tapeout_compile_fail(list_const_element "tapeout: a port value type needs a ValueSpec specialization")
 tapeout_compile_fail(list_wrong_length "no matching function for call to 'compute'")
+tapeout_compile_fail(list_short_table "no matching constructor for initialization of 'tapeout::ListIn<double,")
 tapeout_compile_fail(unit_out "tapeout: an empty value type carries no data and can only be an event payload")
 tapeout_compile_fail(ephemeral_empty "tapeout: an empty value type carries no data and can only be an event payload")
 tapeout_compile_fail(ephemeral_nontrivial "tapeout: EphemeralOut requires trivial default construction")
@@ -135,7 +136,7 @@ tapeout_compile_fail(event_name_reused "tapeout: two event methods must have dif
 tapeout_compile_fail(tensor_event_name_reused "tapeout: two event methods must have different EventIn names")
 foreach(conflict IN ITEMS port_value_type port_kind port_access port_ephemeral tensor_size tensor_rank
                           tensor_dynamic tensor_scalar tensor_ephemeral_event list_scalar list_length)
-    tapeout_compile_fail(${conflict}_conflict "tapeout: a port name has one access, kind, value type and ephemeral setting across the node's methods")
+    tapeout_compile_fail(${conflict}_conflict "tapeout: a port name has one access, kind, value type, list length and ephemeral setting across the node's methods")
 endforeach()
 tapeout_compile_fail(param_name_reused "tapeout: the Param port's name is not used by a port of another method")
 tapeout_compile_fail(no_methods "tapeout: a node lists at least one method in tapeout_methods")

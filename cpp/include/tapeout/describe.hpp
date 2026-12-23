@@ -406,7 +406,7 @@ inline std::string verify_probe_structure(const NodeDesc& base, const NodeDesc& 
             if (bp.name != pp.name || bp.access != pp.access || bp.kind != pp.kind || bp.type != pp.type ||
                 bp.ephemeral != pp.ephemeral || bp.immutable != pp.immutable ||
                 bp.type_args.size() != pp.type_args.size() || bp.dims.size() != pp.dims.size() ||
-                bp.length.has_value() != pp.length.has_value() || bp.shape_fn != pp.shape_fn) {
+                bp.shape_fn != pp.shape_fn) {
                 return prefix + "port '" + bp.name + "' interface varies across template specializations.";
             }
         }

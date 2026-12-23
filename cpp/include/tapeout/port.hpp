@@ -343,6 +343,7 @@ public:
 template <class T, detail::FixedString Name, std::size_t N = std::dynamic_extent>
 class ListIn {
     using Member = In<T, Name>;
+    static_assert(sizeof(Member) > 0);
     using Traits = detail::TensorTraits<T>;
     using Element = typename Traits::element;
     using Entry = typename Traits::list_entry;
@@ -373,10 +374,10 @@ class ListIn {
     };
 
 public:
-    static constexpr auto port_name = Member::port_name;
+    static constexpr std::string_view port_name{Name.data, sizeof(Name.data) - 1};
 
-    constexpr explicit ListIn(const void* base, const Entry* table) noexcept requires (N != std::dynamic_extent)
-        : base_(base), table_(table, N) {}
+    constexpr explicit ListIn(const void* base, std::span<const Entry, N> table) noexcept
+        requires (N != std::dynamic_extent) : base_(base), table_(table) {}
     template <std::size_t M>
         requires (N == std::dynamic_extent && M != std::dynamic_extent)
     constexpr ListIn(const ListIn<T, Name, M>& arg) noexcept : base_(arg.base_), table_(arg.table_) {}

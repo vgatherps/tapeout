@@ -451,12 +451,12 @@ def test_invalid_list_length(length: Any, error: str) -> None:
         PortSpec(name="xs", type="F64", access="read", kind="aggregate_tensor", length=length)
 
 
-@pytest.mark.parametrize("length", [None, 2, "n"])
-def test_single_port_has_no_list_length(length: int | str | None) -> None:
-    port = PortSpec(name="x", type="F64", access="read", kind="tensor", dims=(2,))
-    assert "length" not in port.model_dump()
-    with pytest.raises(ValueError, match="must not declare 'length'"):
-        PortSpec.model_validate({**port.model_dump(), "length": length})
+def test_single_port_accepts_null_but_not_a_list_length() -> None:
+    port = dict(name="x", type="F64", access="read", kind="tensor", dims=(2,))
+    assert PortSpec.model_validate({**port, "length": None}) == PortSpec.model_validate(port)
+    for length in (0, 2, "n"):
+        with pytest.raises(ValueError, match="must not declare 'length'"):
+            PortSpec.model_validate({**port, "length": length})
 
 
 def test_list_length_alone_binds_an_inferred_parameter() -> None:

@@ -17,9 +17,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PlainSerializer,
-    SerializerFunctionWrapHandler,
     ValidationError,
-    model_serializer,
     model_validator,
 )
 
@@ -451,13 +449,6 @@ class PortSpec(BaseModel):
     def is_aggregate(self) -> bool:
         return self.kind in _AGGREGATE_PORT_KINDS
 
-    @model_serializer(mode="wrap")
-    def _serialize_port(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        fields: dict[str, Any] = handler(self)
-        if not self.is_aggregate:
-            fields.pop("length", None)
-        return fields
-
     @model_validator(mode="after")
     def _check_port(self) -> PortSpec:
         valid_kinds = _VALID_READ_PORT_KINDS if self.access == "read" else _VALID_WRITE_PORT_KINDS
@@ -487,7 +478,7 @@ class PortSpec(BaseModel):
             if self.ephemeral:
                 raise ValueError(f"port {self.name!r} cannot be both ephemeral and immutable")
 
-        if not self.is_aggregate and "length" in self.model_fields_set:
+        if self.length is not None and not self.is_aggregate:
             raise ValueError(f"non-aggregate port {self.name!r} must not declare 'length'")
         if self.length == "":
             raise ValueError(f"port {self.name!r} length symbolic name is empty")

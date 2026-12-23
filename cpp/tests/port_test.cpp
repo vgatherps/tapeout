@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -249,7 +250,7 @@ TEST_CASE("fixed and open scalar lists accept one member or none") {
     static constexpr double value = 7;
     static constexpr std::uint32_t at[]{0};
     constexpr tapeout::ListIn<double, "prices", 1> one{&value, at};
-    constexpr tapeout::ListIn<double, "prices", 0> none{&value, nullptr};
+    constexpr tapeout::ListIn<double, "prices", 0> none{&value, {}};
     static_assert(one.size() == 1 && !one.empty() && none.empty() && none.size() == 0);
     const Prices open = one;
     const Prices empty = none;
@@ -280,13 +281,13 @@ TEST_CASE("a vector list preserves each member's length and validity during iter
     double sum = 0;
     for (auto x : xs) sum += x[x.size() - 1];
     CHECK(sum == 7);
-    const tapeout::ListIn<tapeout::Vector<double, 2>, "xs", 1> first{&board, at};
+    const tapeout::ListIn<tapeout::Vector<double, 2>, "xs", 1> first{&board, std::span{at}.first<1>()};
     CHECK(first[0][1] == 2);
 }
 
 TEST_CASE("fixed and open tensor lists can be empty") {
     double board = 0;
-    const tapeout::ListIn<tapeout::Vector<double>, "xs", 0> none{&board, nullptr};
+    const tapeout::ListIn<tapeout::Vector<double>, "xs", 0> none{&board, {}};
     const Vectors open = none;
     CHECK(none.empty());
     CHECK(open.begin() == open.end());
@@ -304,7 +305,8 @@ TEST_CASE("a matrix list fixes two rows but keeps each column count") {
     CHECK(m[1](1, 2) == 10);
     const tapeout::ListIn<tapeout::Matrix<double>, "m", 2> dynamic{&board, at};
     CHECK(dynamic[1](1, 2) == 10);
-    const tapeout::ListIn<tapeout::Matrix<double, std::dynamic_extent, 3>, "m", 1> cols{&board, at + 1};
+    const tapeout::ListIn<tapeout::Matrix<double, std::dynamic_extent, 3>, "m", 1> cols{
+        &board, std::span{at}.last<1>()};
     CHECK(cols[0].rows() == 2);
 }
 
