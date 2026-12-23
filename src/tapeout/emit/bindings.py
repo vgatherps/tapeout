@@ -84,6 +84,7 @@ class Instance:
     reads: Mapping[str, Ref | tuple[Ref, ...]]
     nttp_args: Mapping[str, StructuralValue] = field(default_factory=dict)
     output_shapes: tuple[tuple[str, tuple[int, ...]], ...] = ()
+    mapped: NodeSpec | None = None
 
     def __post_init__(self) -> None:
         normalized: dict[str, StructuralValue] = {}
@@ -111,6 +112,7 @@ class Instance:
             self.definition == other.definition
             and self.reads == other.reads
             and self.output_shapes == other.output_shapes
+            and self.mapped == other.mapped
             and tuple(self.nttp_args.items()) == tuple(other.nttp_args.items())
         )
 
@@ -121,6 +123,7 @@ class Instance:
                 tuple(sorted(self.reads.items())),
                 tuple(self.nttp_args.items()),
                 self.output_shapes,
+                self.mapped,
             )
         )
 
@@ -178,6 +181,7 @@ class BoundBoard:
     _fields: Mapping[tuple[str, str], ValueType]
     port_types: Mapping[tuple[int, str], ValueType] = field(default_factory=dict)
     resolved_nttp_args: Mapping[int, Mapping[str, StructuralValue]] = field(default_factory=dict)
+    map_sizes: Mapping[int, int] = field(default_factory=dict)
 
     def resolve(self, ref: Ref) -> Ref:
         if not isinstance(ref.base, OutputRef) or ref.base not in self._in_place:
@@ -391,6 +395,10 @@ def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, 
                                     f"input {i}:{name} expects a tensor of rank {len(port.dims)}, "
                                     f"got {ref} with shape {shape}"
                                 )
+                            if i in board.map_sizes and shape != port.dims:
+                                raise ValueError(
+                                    f"input {i}:{name} expects shape {port.dims}, got {shape}"
+                                )
                         if board.type_of(ref, scalar=not port.is_tensor) != expected:
                             raise ValueError(
                                 f"input {i}:{name} expects {expected.format_display()}, got {ref}"
@@ -507,6 +515,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
 
     definitions = {node.name: node for node in registry.nodes}
     nodes: dict[int, NodeSpec] = {}
+    map_sizes: dict[int, int] = {}
     methods: dict[NodeId, MethodSpec] = {}
     access: dict[NodeId, Access | None] = {}
     candidates: dict[OutputRef, ValueType | TensorSlot] = {}
@@ -518,7 +527,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
     for i, instance in spec.instances.items():
         if instance.definition not in definitions:
             raise ValueError(f"unknown node definition {instance.definition!r} at instance {i}")
-        nodes[i] = definitions[instance.definition]
+        nodes[i] = instance.mapped or definitions[instance.definition]
         resolved_nttp = _check_instance_nttp_args(i, instance, nodes[i])
         resolved_nttp_by_inst[i] = MappingProxyType(resolved_nttp)
         recorded = recorded_output_shapes(nodes[i], instance.output_shapes)
@@ -550,6 +559,8 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
                     if shape is None:
                         raise ValueError(f"tensor output {output} needs a fixed shape")
                     buffers[output] = Buffer(concrete, shape)
+                    if instance.mapped is not None:
+                        map_sizes[i] = buffers[output].size
                     if port.ephemeral:
                         candidates[output] = TensorSlot(
                             concrete, buffers[output].size,
@@ -578,6 +589,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
         ),
         MappingProxyType(port_types),
         MappingProxyType(resolved_nttp_by_inst),
+        MappingProxyType(map_sizes),
     )
     for exported in spec.outputs.values():
         board.type_of(exported)

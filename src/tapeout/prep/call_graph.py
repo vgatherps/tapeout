@@ -291,7 +291,7 @@ def _emit_node_calls(
     for nid, node in validated.snapshot.nodes.items():
         if not isinstance(node, NodeCall):
             continue
-        node_def = validated.registry.nodes[node.definition]
+        node_def = validated.node_defs[nid]
         port_maps = node_call_port_maps(node)
         emitted = sorted(node_def.methods, key=lambda m: kind_order[m.kind])
 

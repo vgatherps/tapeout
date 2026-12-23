@@ -129,7 +129,8 @@ def _build_instance(
             validated, event.ref.data, views, f"{node.definition}.{port_name}"
         )
     resolved = dict(validated.resolved_nttp_args.get(nid, {}))
-    return Instance(node.definition, reads, resolved, node.output_shapes)
+    mapped = validated.node_defs[nid].spec if node.map_shape is not None else None
+    return Instance(node.definition, reads, resolved, node.output_shapes, mapped=mapped)
 
 
 def _assemble_board(

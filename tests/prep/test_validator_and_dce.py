@@ -612,19 +612,6 @@ def test_field_access_chaining_transparent_tensors_always_live_and_error_cases()
     )
     assert validated.node_output_types[(tr_id, "value")] == ValueTypeInfo("F64", (2, 1))
 
-    # Unsupported map_variant rejected pre-DCE even when node is dead
-    g_map = Graph()
-    g_map.declare_scalar_external("x", "F64")
-    g_map.add_node(
-        NodeCall(
-            definition="Add",
-            inputs=(("a", ExternalRef("x")), ("b", ExternalRef("x"))),
-            map_variant="unary",
-        )
-    )
-    with pytest.raises(GraphValidationError, match="map_variant"):
-        validate_graph(snapshot_from_graph(g_map), reg)
-
     # Cycle rejected pre-DCE
     cycle_snap = GraphSnapshot(
         externals=(ExternalDecl("x", "F64"),),

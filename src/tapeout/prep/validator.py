@@ -20,6 +20,7 @@ from tapeout.ir.nodes import (
     TensorSlice,
     TensorSpec,
     TensorTranspose,
+    _validate_positive_shape,
 )
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link, OutputRef
 from tapeout.prep._ir_walk import (
@@ -37,6 +38,8 @@ from tapeout.registry import (
     StructuralValue,
     ValueType,
     coerce_value_type_input,
+    map_error,
+    mapped_node_spec,
     resolve_node_family,
     validate_value_type,
     verify_family_contracts,
@@ -124,6 +127,7 @@ class ValidatedGraph:
 
     snapshot: GraphSnapshot
     registry: NodeRegistry
+    node_defs: Mapping[int, NodeDef]
     field_resolutions: Mapping[int, FieldResolution]
     node_output_types: Mapping[tuple[int, str], ValueTypeInfo]
     resolved_nttp_args: Mapping[int, Mapping[str, StructuralValue]] = field(default_factory=dict)
@@ -131,6 +135,7 @@ class ValidatedGraph:
     external_types: Mapping[str, ValueType] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "node_defs", MappingProxyType(dict(self.node_defs)))
         object.__setattr__(
             self, "field_resolutions", MappingProxyType(dict(self.field_resolutions))
         )
@@ -205,6 +210,7 @@ class _GraphValidator:
         self.types_by_name = registry.spec.type_map()
         self.known_min_byte_sizes = _compute_known_min_byte_sizes(registry)
         self.external_types: dict[str, ValueType] = {}
+        self.node_defs: dict[int, NodeDef] = {}
         self.node_output_types: dict[tuple[int, str], ValueTypeInfo] = {}
         self.node_event_outputs: set[tuple[int, str]] = set()
         self.field_resolutions: dict[int, FieldResolution] = {}
@@ -240,6 +246,7 @@ class _GraphValidator:
         return ValidatedGraph(
             snapshot=self.snapshot,
             registry=self.registry,
+            node_defs=self.node_defs,
             field_resolutions=self.field_resolutions,
             node_output_types=self.node_output_types,
             resolved_nttp_args=self.resolved_nttp_args,
@@ -884,18 +891,27 @@ class _GraphValidator:
         return resolved
 
     def _validate_node_call(self, nid: int, node: NodeCall) -> None:
-        # 1. Resolve definition and check params/map_variant.
+        # 1. Resolve this call's ports once, without changing the registry contract.
         node_def: NodeDef | None = self.registry.nodes.get(node.definition)
         if node_def is None:
             raise GraphValidationError(
                 f"unknown node definition {node.definition!r}", node_id=nid
             )
-        if node.map_variant is not None:
-            raise GraphValidationError(
-                f"map_variant {node.map_variant!r} on {node.definition!r} is not supported "
-                f"(v2 NodeRegistry does not define mapped sibling variants)",
-                node_id=nid,
-            )
+        ports = node_call_port_maps(node, node_id=nid)
+        if node.map_shape is not None:
+            if reason := map_error(node_def.spec):
+                raise GraphValidationError(f"cannot map {node.definition!r}: {reason}", node_id=nid)
+            try:
+                _validate_positive_shape(node.map_shape, context=f"{node.definition} map_shape")
+            except (TypeError, ValueError) as exc:
+                raise GraphValidationError(str(exc), node_id=nid) from exc
+            tensor_ports = ports.tensor_inputs.keys() | ports.tensor_events.keys()
+            if not tensor_ports:
+                raise GraphValidationError(
+                    f"mapped {node.definition!r} requires at least one tensor input", node_id=nid
+                )
+            node_def = NodeDef(mapped_node_spec(node_def.spec, node.map_shape, tensor_ports))
+        self.node_defs[nid] = node_def
         if node_def.params is None and node.params is not None:
             raise GraphValidationError(
                 f"node {node.definition!r} does not accept params", node_id=nid
@@ -911,7 +927,6 @@ class _GraphValidator:
             for pname, pspec in node_def.all_read_ports().items()
             if not pspec.is_param
         }
-        ports = node_call_port_maps(node, node_id=nid)
         self._check_node_call_buckets(nid, node, expected_reads, ports)
         resolved = self._resolve_node_call_family(nid, node, node_def, ports)
 

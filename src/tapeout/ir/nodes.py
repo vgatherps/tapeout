@@ -280,7 +280,7 @@ class NodeCall:
     tensor_events: tuple[tuple[str, EventTensorSpec], ...] = ()
     nttp_args: tuple[tuple[str, StructuralValue], ...] = ()
     params: Hashable | None = None
-    map_variant: str | None = None
+    map_shape: tuple[int, ...] | None = None
     output_shapes: tuple[tuple[str, tuple[int, ...]], ...] = ()
 
     def __post_init__(self) -> None:
@@ -349,7 +349,7 @@ class NodeCall:
             self.output_shapes,
             self.nttp_args,
             canonical_structural_value(self.params) if self.params is not None else None,
-            self.map_variant,
+            canonical_structural_value(self.map_shape) if self.map_shape is not None else None,
         )
 
     def __eq__(self, other: object) -> bool:
