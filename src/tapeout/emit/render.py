@@ -296,8 +296,6 @@ class Render:
                         args.append(str(size.value))
                     else:
                         args.append("std::dynamic_extent" if dim is None else str(dim))
-                while args[-1] == "std::dynamic_extent":
-                    args.pop()
                 t = f"tapeout::{view}<{', '.join(args)}>"
             wrapper = f'tapeout::ListIn<{t}, "{port.name}", {count}>'
             if verify and port.is_tensor and count:

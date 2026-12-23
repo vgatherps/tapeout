@@ -15,7 +15,7 @@ from tapeout.compile import compile_board, export_params_json, lower_board
 from tapeout.prep import load_graph_json
 from tapeout.registry import RegistrySpec, load_registry_schema
 from tests.compile.test_compile_board import check_transcript
-from tests.emit import _CPP, _compile_init_expect_failure, dump_registry
+from tests.emit import _CPP, _compile_init_expect_failure, compile_cpp, dump_registry
 from tests.emit.server import Server, build_server
 from tests.test_codegen import _import_module_from_path
 
@@ -33,6 +33,7 @@ tapeout::Register<tapeout_test::ConcatTensors> concat{};
 tapeout::RegisterFamily<tapeout_test::StackTensors> stack{};
 tapeout::Register<tapeout_test::SumTensors> sum{};
 tapeout::Register<tapeout_test::InitialTensorSum> initial{};
+tapeout::Register<tapeout_test::SumLevelSizes> levels{};
 tapeout::Register<tapeout_test::LastCorners> corners{};
 tapeout::Register<tapeout_test::ShiftValues> shift{};
 tapeout::Register<tapeout_test::Add> add{};
@@ -181,6 +182,27 @@ def test_mix_column_gather_and_ephemeral_tensor(
     )
 
 
+def test_struct_slice_uses_level_stride(tmp_path: Path, registry: RegistrySpec, m: Any) -> None:
+    with Graph() as g:
+        book = m.Level.external_tensor("book", (4,))
+        g.add_output("size", m.SumLevelSizes([book[2:]]))
+    compile_cpp(tmp_path, """\
+#include <host.hpp>
+#include <nodes/lists.hpp>
+int main() {
+    Host h(lookup("board"));
+    auto book = h.input("book");
+    auto* levels = static_cast<tapeout_test::Level*>(book.data);
+    levels[1] = {101, 5};
+    levels[2] = {102, 7};
+    levels[3] = {103, 11};
+    book.mark();
+    h.run();
+    assert(value(h.output("size")) == 18);
+}
+""", board=compile_board(g, registry, shared=False))
+
+
 @pytest.mark.parametrize("view", ["row", "step", "transpose"])
 def test_non_contiguous_view_names_member(m: Any, registry: RegistrySpec, view: str) -> None:
     with Graph() as g:
@@ -197,21 +219,42 @@ def test_non_contiguous_view_names_member(m: Any, registry: RegistrySpec, view: 
         lower_board(g, registry)
 
 
-def test_stale_fixed_header_checks_second_member(
-    tmp_path: Path, m: Any, registry: RegistrySpec
+def _expect_stale_size_error(
+    tmp_path: Path, bundle: dict[str, str], original_port: str, fixed_port: str
 ) -> None:
-    with Graph() as g:
-        a = m.F64.external_tensor("a", (2,))
-        b = m.F64.external_tensor("b", (3,))
-        g.add_output("joined", m.ConcatTensors([a, b]))
     header = tmp_path / "nodes/lists.hpp"
     header.parent.mkdir()
     original = (_CPP / "tests/nodes/lists.hpp").read_text()
-    header.write_text(original.replace(
-        'ListIn<Vector<double>, "tensors">', 'ListIn<Vector<double, 2>, "tensors">', 1
-    ))
-    error = _compile_init_expect_failure(tmp_path, compile_board(g, registry))
+    header.write_text(original.replace(original_port, fixed_port, 1))
+    error = _compile_init_expect_failure(tmp_path, bundle)
     assert "tapeout: tensor size in the graph differs from the size this port declares" in error
+
+
+@pytest.mark.parametrize("lengths", [(3, 2), (2, 3)], ids=["bad-first", "bad-second"])
+def test_stale_fixed_header_checks_each_vector(
+    tmp_path: Path, m: Any, registry: RegistrySpec, lengths: tuple[int, int]
+) -> None:
+    with Graph() as g:
+        a = m.F64.external_tensor("a", (lengths[0],))
+        b = m.F64.external_tensor("b", (lengths[1],))
+        g.add_output("joined", m.ConcatTensors([a, b]))
+    _expect_stale_size_error(
+        tmp_path, compile_board(g, registry),
+        'ListIn<Vector<double>, "tensors">', 'ListIn<Vector<double, 2>, "tensors">'
+    )
+
+
+def test_stale_fixed_header_checks_second_matrix_columns(
+    tmp_path: Path, m: Any, registry: RegistrySpec
+) -> None:
+    with Graph() as g:
+        a = m.F64.external_tensor("a", (2, 2))
+        b = m.F64.external_tensor("b", (2, 3))
+        g.add_output("corners", m.LastCorners([a, b]))
+    _expect_stale_size_error(
+        tmp_path, compile_board(g, registry),
+        'ListIn<Matrix<double, 2>, "matrices">', 'ListIn<Matrix<double, 2, 2>, "matrices">'
+    )
 
 
 def test_init_requires_last_selected_element_of_second_gather(

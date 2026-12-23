@@ -116,6 +116,19 @@ struct InitialTensorSum {
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, InitialTensorSum, init)>;
 };
 
+struct SumLevelSizes {
+    static void compute(ListIn<Vector<Level>, "books"> books, Out<double, "out"> out) {
+        double total = 0;
+        for (auto book : books) {
+            for (std::size_t i = 0; i < book.size(); ++i) {
+                if (const auto* level = book.valid_ref(i)) total += level->size;
+            }
+        }
+        out.set(total);
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, SumLevelSizes, compute)>;
+};
+
 struct LastCorners {
     static void compute(ListIn<Matrix<double, 2>, "matrices"> matrices, Out<double, "out"> out) {
         double total = 0;
@@ -147,5 +160,6 @@ TAPEOUT_TEMPLATE(tapeout_test::StackTensors, "nodes/lists.hpp", tapeout::Nttp<st
                  tapeout::Nttp<std::size_t, "k">);
 TAPEOUT_TYPE(tapeout_test::SumTensors, "nodes/lists.hpp");
 TAPEOUT_TYPE(tapeout_test::InitialTensorSum, "nodes/lists.hpp");
+TAPEOUT_TYPE(tapeout_test::SumLevelSizes, "nodes/lists.hpp");
 TAPEOUT_TYPE(tapeout_test::LastCorners, "nodes/lists.hpp");
 TAPEOUT_TYPE(tapeout_test::ShiftValues, "nodes/lists.hpp");
