@@ -23,6 +23,8 @@ from tapeout.registry import (
     ValueType,
     coerce_structural_value,
     coerce_value_type_input,
+    map_error,
+    mapped_node_spec,
     resolve_port_shape,
     resolve_port_type,
     validate_value_type,
@@ -84,6 +86,8 @@ class Instance:
     reads: Mapping[str, Ref | tuple[Ref, ...]]
     nttp_args: Mapping[str, StructuralValue] = field(default_factory=dict)
     output_shapes: tuple[tuple[str, tuple[int, ...]], ...] = ()
+    map_shape: tuple[int, ...] | None = None
+    mapped_ports: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         normalized: dict[str, StructuralValue] = {}
@@ -100,6 +104,8 @@ class Instance:
                 )
             normalized[k] = v
         object.__setattr__(self, "nttp_args", MappingProxyType(normalized))
+        if self.map_shape is not None:
+            object.__setattr__(self, "map_shape", _buffer_shape(self.map_shape))
         if self.output_shapes:
             shapes = _canonical_output_shapes(self.definition, self.output_shapes)
             object.__setattr__(self, "output_shapes", shapes)
@@ -111,6 +117,8 @@ class Instance:
             self.definition == other.definition
             and self.reads == other.reads
             and self.output_shapes == other.output_shapes
+            and self.map_shape == other.map_shape
+            and self.mapped_ports == other.mapped_ports
             and tuple(self.nttp_args.items()) == tuple(other.nttp_args.items())
         )
 
@@ -121,6 +129,8 @@ class Instance:
                 tuple(sorted(self.reads.items())),
                 tuple(self.nttp_args.items()),
                 self.output_shapes,
+                self.map_shape,
+                self.mapped_ports,
             )
         )
 
@@ -178,6 +188,7 @@ class BoundBoard:
     _fields: Mapping[tuple[str, str], ValueType]
     port_types: Mapping[tuple[int, str], ValueType] = field(default_factory=dict)
     resolved_nttp_args: Mapping[int, Mapping[str, StructuralValue]] = field(default_factory=dict)
+    map_sizes: Mapping[int, int] = field(default_factory=dict)
 
     def resolve(self, ref: Ref) -> Ref:
         if not isinstance(ref.base, OutputRef) or ref.base not in self._in_place:
@@ -391,6 +402,10 @@ def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, 
                                     f"input {i}:{name} expects a tensor of rank {len(port.dims)}, "
                                     f"got {ref} with shape {shape}"
                                 )
+                            if i in board.map_sizes and shape != port.dims:
+                                raise ValueError(
+                                    f"input {i}:{name} expects shape {port.dims}, got {shape}"
+                                )
                         if board.type_of(ref, scalar=not port.is_tensor) != expected:
                             raise ValueError(
                                 f"input {i}:{name} expects {expected.format_display()}, got {ref}"
@@ -507,6 +522,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
 
     definitions = {node.name: node for node in registry.nodes}
     nodes: dict[int, NodeSpec] = {}
+    map_sizes: dict[int, int] = {}
     methods: dict[NodeId, MethodSpec] = {}
     access: dict[NodeId, Access | None] = {}
     candidates: dict[OutputRef, ValueType | TensorSlot] = {}
@@ -519,6 +535,13 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
         if instance.definition not in definitions:
             raise ValueError(f"unknown node definition {instance.definition!r} at instance {i}")
         nodes[i] = definitions[instance.definition]
+        if instance.map_shape is not None:
+            if reason := map_error(nodes[i]):
+                raise ValueError(f"cannot map {instance.definition!r} at instance {i}: {reason}")
+            if not instance.mapped_ports or not instance.mapped_ports <= instance.reads.keys():
+                raise ValueError(f"invalid mapped inputs at instance {i}: {instance.mapped_ports}")
+            nodes[i] = mapped_node_spec(nodes[i], instance.map_shape, instance.mapped_ports)
+            map_sizes[i] = math.prod(instance.map_shape)
         resolved_nttp = _check_instance_nttp_args(i, instance, nodes[i])
         resolved_nttp_by_inst[i] = MappingProxyType(resolved_nttp)
         recorded = recorded_output_shapes(nodes[i], instance.output_shapes)
@@ -578,6 +601,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
         ),
         MappingProxyType(port_types),
         MappingProxyType(resolved_nttp_by_inst),
+        MappingProxyType(map_sizes),
     )
     for exported in spec.outputs.values():
         board.type_of(exported)

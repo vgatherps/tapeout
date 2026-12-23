@@ -15,11 +15,15 @@ def _includes(headers: set[str]) -> list[str]:
 
 
 def _layout(render: Render, namespace: str) -> str:
-    states = [
-        f"    union {{ {render.node_cpp_type(i)} state{i}; }};"
-        for i, node in render.bound.nodes.items()
-        if node.has_state
-    ]
+    states = []
+    for i, node in render.bound.nodes.items():
+        if node.has_state:
+            t = render.node_cpp_type(i)
+            if size := render.bound.map_sizes.get(i):
+                # Like FixedBuffer, the byte array starts the enclosing array's lifetime.
+                states.append(f"    alignas({t}) std::byte state{i}[sizeof({t}[{size}])];")
+            else:
+                states.append(f"    union {{ {t} state{i}; }};")
     return "\n".join([
         "#pragma once",
         "#include <algorithm>",
@@ -54,23 +58,8 @@ def _initializers(render: Render) -> Iterator[str]:
     for call in spec.init_copies.get(0, ()):
         yield render.invoke(call, None)
     for boundary, i in enumerate(spec.instances, start=1):
-        if i in render.bound.nodes:
-            node = render.bound.nodes[i]
-            if not node.has_immutable_outputs:
-                t = render.node_cpp_type(i)
-                value = render.initialize(i)
-                if node.has_state:
-                    # The union is inactive until placement construction succeeds. Never
-                    # forward an immovable init result through a function parameter.
-                    expr = f"({value})" if value else "{}"
-                    yield f"::new (std::addressof(b->state{i})) {t}{expr}; ++b->constructed;"
-                elif value:
-                    yield f"(void){value};"
-                else:
-                    yield (
-                        f"if constexpr (!std::is_trivially_default_constructible_v<{t}> || "
-                        f"!std::is_trivially_destructible_v<{t}>) (void){t}{{}};"
-                    )
+        if not render.bound.nodes[i].has_immutable_outputs:
+            yield render.initialize(i)
         for call in spec.init_copies.get(boundary, ()):
             yield render.invoke(call, None)
     for call in spec.propagation.all_nodes():
@@ -79,8 +68,26 @@ def _initializers(render: Render) -> Iterator[str]:
 
 
 def _init(render: Render, namespace: str) -> str:
-    nodes = render.bound.nodes
-    states = [i for i, node in nodes.items() if node.has_state]
+    destructors = []
+    count = 0
+    for i, node in render.bound.nodes.items():
+        if not node.has_state:
+            continue
+        start = count
+        count += render.bound.map_sizes.get(i, 1)
+        if i in render.bound.map_sizes:
+            # Launder only if the first element is alive. The last array may be partial.
+            destructors.append(
+                f"    if (constructed > {start}) {{\n"
+                f"        {render.mapped_state(i, f'state{i}')}\n"
+                f"        auto end = std::min<std::size_t>(constructed, {count}) - {start};\n"
+                "        while (end) std::destroy_at(map_state + --end);\n"
+                "    }"
+            )
+        else:
+            destructors.append(
+                f"    if (constructed >= {count}) std::destroy_at(std::addressof(state{i}));"
+            )
     node_headers = set(render.node_headers.values())
     for hdrs in render.nttp_headers.values():
         node_headers.update(hdrs)
@@ -96,10 +103,7 @@ def _init(render: Render, namespace: str) -> str:
         *render.verification_checks,
         "TAPEOUT_INIT Board::Board() {}",
         "TAPEOUT_INIT Board::~Board() {",
-        *(
-            f"    if (constructed >= {n}) std::destroy_at(std::addressof(state{i}));"
-            for n, i in zip(range(len(states), 0, -1), reversed(states), strict=True)
-        ),
+        *reversed(destructors),
         "}",
     ]
     if render.init_members:

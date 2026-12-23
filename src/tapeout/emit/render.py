@@ -301,7 +301,7 @@ class Render:
             if verify and port.is_tensor and count:
                 return f"tapeout::detail::TensorListPort<{wrapper}, list{i}_{port.name}>"
             return wrapper
-        if port.is_tensor:
+        if port.is_tensor and i not in self.bound.map_sizes:
             ref = (
                 Ref(OutputRef(i, port.name)) if port.access == "write"
                 else self.spec.instances[i].reads[port.name]
@@ -627,11 +627,25 @@ class Render:
             expr += "." + field_name(name, f"type {self.bound.types[ref.base]!r}")
         return expr
 
-    def _call(self, i: int, method: MethodSpec, entry: int | None) -> str:
+    def mapped_state(self, i: int, storage: str) -> str:
+        t = self.node_cpp_type(i)
+        return f"auto* const map_state = std::launder(reinterpret_cast<{t}*>({storage}));"
+
+    def _loop(self, i: int, pointers: str, statement: str) -> str:
+        if i not in self.bound.map_sizes:
+            return statement
+        size = self.bound.map_sizes[i]
+        return (
+            f"{{ {pointers}for (std::size_t map_index = 0; map_index < {size}; ++map_index) "
+            f"{{ {statement} }} }}"
+        )
+
+    def _call(self, i: int, method: MethodSpec, entry: int | None) -> tuple[str, str]:
         instance = self.spec.instances[i]
         assert isinstance(instance, Instance)
         node = self.bound.nodes[i]
-        args = []
+        pointers = ""
+        args: list[str] = []
         for port in method.ports:
             if port.is_param:
                 value = f"params.p{i}"
@@ -649,17 +663,44 @@ class Render:
                 value = self.value(ref, entry)
                 if port.is_tensor and ref.index is not None:
                     value = f"std::addressof({value})"
+            if port.is_tensor and i in self.bound.map_sizes:
+                # A scratch write starts the whole array's lifetime, exactly once.
+                name = f"map_arg{len(args)}"
+                pointers += f"auto* const {name} = {value}; "
+                value = f"{name}[map_index]"
             args.append(f"{self._port_wrapper_type(i, port)}{{{value}}}")
         index = node.methods.index(method)
         pointer = f"{self.node_cpp_type(i)}::tapeout_methods::pointer<{index}>"
-        target = pointer if method.is_static else f"(b->state{i}.*{pointer})"
-        return f"{target}({', '.join(args)})"
+        target = pointer
+        if not method.is_static:
+            state = f"b->state{i}"
+            if i in self.bound.map_sizes:
+                pointers += self.mapped_state(i, state) + " "
+                state = "map_state[map_index]"
+            target = f"({state}.*{pointer})"
+        return pointers, f"{target}({', '.join(args)})"
 
-    def initialize(self, i: int) -> str | None:
-        for method in self.bound.nodes[i].methods:
-            if method.kind == "init":
-                return self._call(i, method, None)
-        return None
+    def initialize(self, i: int) -> str:
+        node = self.bound.nodes[i]
+        t = self.node_cpp_type(i)
+        init = next((m for m in node.methods if m.kind == "init"), None)
+        pointers, value = self._call(i, init, None) if init else ("", None)
+        if node.has_state:
+            # Construct directly from the init result: even a move may be unavailable.
+            expr = f"({value})" if value else "{}"
+            address = (
+                f"b->state{i} + map_index * sizeof({t})" if i in self.bound.map_sizes
+                else f"std::addressof(b->state{i})"
+            )
+            stmt = f"::new ({address}) {t}{expr}; ++b->constructed;"
+        elif value:
+            stmt = f"(void){value};"
+        else:
+            stmt = (
+                f"if constexpr (!std::is_trivially_default_constructible_v<{t}> || "
+                f"!std::is_trivially_destructible_v<{t}>) (void){t}{{}};"
+            )
+        return self._loop(i, pointers, stmt)
 
     def invoke(self, call: NodeId, entry: int | None) -> str:
         op = self.spec.calls[call]
@@ -669,7 +710,8 @@ class Render:
             method = self.bound.methods[call]
             if entry is None and method.kind == "event":
                 return ""
-            return self._call(op.instance, method, entry) + ";"
+            pointers, expr = self._call(op.instance, method, entry)
+            return self._loop(op.instance, pointers, expr + ";")
         loop = op.count > 1
         source = self.value(op.source, entry, step=op.source_stride if loop else 0)
         target = self.value(op.target, entry, write=True, step=op.target_stride if loop else 0)

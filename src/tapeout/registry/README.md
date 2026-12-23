@@ -61,6 +61,11 @@ Keeping wire declarations and C++ structural invariants here guarantees that `co
 - **Planner indexes** (`tapeout.prep.registry`): builds precomputed read/write/method/field
   lookup tables directly over `RegistrySpec`.
 
+[`map_error` and `mapped_node_spec`](mapping.py) describe which scalar nodes can run
+elementwise and which ports become tensors. Mapping requires an input and an output.
+Nodes with tensor or list ports, event outputs, `ConstOut` or cleanup methods cannot
+be mapped. The registry still describes the original scalar methods.
+
 For template inputs and outputs without a shape function, registration tries two examples
 per parameter. If a computed size happens to match for both, it looks constant. Choose
 examples that give different sizes, such as `Nttp<std::size_t, "N", 2, 6>` for `N / 2 + 1`.
