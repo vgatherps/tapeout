@@ -24,7 +24,9 @@
 namespace tapeout {
 
 enum class PortAccess { read, write };
-enum class PortKind { scalar, tensor, event_payload, event_tensor_payload, event, event_tensor, param };
+enum class PortKind {
+    scalar, tensor, aggregate_scalar, aggregate_tensor, event_payload, event_tensor_payload, event, event_tensor, param
+};
 
 namespace detail {
 
@@ -90,6 +92,11 @@ template <class F>
 struct port_traits;
 template <class T, FixedString Name>
 struct port_traits<In<T, Name>> : PortInfo<T, PortAccess::read, Tensor<T> ? PortKind::tensor : PortKind::scalar> {};
+template <class T, FixedString Name, std::size_t N>
+struct port_traits<ListIn<T, Name, N>>
+    : PortInfo<T, PortAccess::read, Tensor<T> ? PortKind::aggregate_tensor : PortKind::aggregate_scalar> {
+    static constexpr std::size_t length = N;
+};
 template <class T, FixedString Name>
 struct port_traits<Out<T, Name>> : PortInfo<T, PortAccess::write, Tensor<T> ? PortKind::tensor : PortKind::scalar> {};
 template <class T, FixedString Name>
@@ -307,7 +314,7 @@ consteval bool check_port_type() {
 template <class N, MethodKind Kind, class Sig, class... Args>
 consteval bool check_ports(PortList<Args...>) {
     constexpr bool ports = (Port<Args> && ...);
-    static_assert(ports, "tapeout: every method argument must be an In, Out, EphemeralOut, ConstOut, EventIn, "
+    static_assert(ports, "tapeout: every method argument must be an In, ListIn, Out, EphemeralOut, ConstOut, EventIn, "
                          "EventOut or Param passed by value");
     if constexpr (!ports) {
         return false;
@@ -417,8 +424,7 @@ consteval auto all_port_facts() {
     std::size_t method = 0;
     auto append = [&]<class... Args>(PortList<Args...>) {
         ((facts[next++] = {Args::port_name, port_traits<Args>::access, port_traits<Args>::kind,
-                           &type_tag<typename port_traits<Args>::value>, method, port_traits<Args>::ephemeral,
-                           port_traits<Args>::immutable}), ...);
+                           &type_tag<Args>, method, port_traits<Args>::ephemeral, port_traits<Args>::immutable}), ...);
         ++method;
     };
     (append(ports_of<Ms>{}), ...);
@@ -642,12 +648,11 @@ consteval bool check_across() {
                 static_assert(!param_reused, "tapeout: the Param port's name is not used by a port of another method");
                 constexpr bool inconsistent = any_cross_method_pair(ports, [](const PortFact& a, const PortFact& b) {
                     return a.name == b.name && a.kind != PortKind::param && b.kind != PortKind::param &&
-                           (a.access != b.access || a.kind != b.kind || a.type != b.type || a.ephemeral != b.ephemeral ||
-                            a.immutable != b.immutable);
+                           a.type != b.type;
                 });
                 static_assert(same_event || param_reused || !inconsistent,
-                              "tapeout: a port name has one access, kind, value type and ephemeral setting across "
-                              "the node's methods");
+                              "tapeout: a port name has one access, kind, value type, list length and ephemeral setting "
+                              "across the node's methods");
                 constexpr bool ephemeral_shared = any_cross_method_pair(ports, [](const PortFact& a, const PortFact& b) {
                     return a.name == b.name && a.ephemeral && b.ephemeral;
                 });

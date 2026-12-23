@@ -46,7 +46,10 @@ Keeping wire declarations and C++ structural invariants here guarantees that `co
     consistent with the `init` param port, `event` methods referencing a matching read event
     port, no read/write port overlap, cross-method port consistency, no `ephemeral` +
     `has_cleanup` conflict, and tensor rank 1 or 2. Each dimension in `dims` is a positive
-    integer, a template parameter name or `null` for a dynamic size. On template nodes,
+    integer, a template parameter name or `null` for a dynamic size. Only `aggregate_scalar`
+    and `aggregate_tensor` inputs have a `length`. It follows the same rules as a dimension
+    but also accepts zero. A template parameter used as a list length counts as inferred
+    even if no other input uses it. On template nodes,
     outputs with a [Python `shape_fn`](../codegen/README.md#tensor-output-shapes) report
     `null` for every axis. The C++ compiler checks the result against any fixed sizes.
     Non-template nodes report exact sizes, which Python checks when building a graph

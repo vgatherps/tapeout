@@ -4,6 +4,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
+#include <span>
 #include <string_view>
 
 int main(int argc, char** argv) {
@@ -46,6 +47,14 @@ int main(int argc, char** argv) {
         (void)m.col(3);
     } else if (test == "row_element") {
         m.row(0)[3] = 42;
+    } else if (test == "list_scalar") {
+        double x = 0;
+        constexpr std::uint32_t offsets[] = {0, 0};
+        (void)tapeout::ListIn<double, "x", 1>{&x, std::span{offsets}.first<1>()}.valid_ref(1);
+    } else if (test == "list_tensor") {
+        double x = 0;
+        constexpr tapeout::detail::ListTensor<1> entries[] = {{0, {1}}, {0, {1}}};
+        (void)tapeout::ListIn<tapeout::Vector<double>, "x", 1>{&x, std::span{entries}.first<1>()}[1];
     } else if (test == "null_storage") {
         (void)tapeout::In<tapeout::Matrix<double, 2>, "x">{static_cast<double*>(nullptr), 1};
     } else if (test == "null_vector_storage") {

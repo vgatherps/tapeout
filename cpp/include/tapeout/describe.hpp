@@ -84,6 +84,7 @@ struct PortDesc {
     std::vector<PortTypeArgDesc> type_args{};
     std::vector<PortDimDesc> dims{};
     std::string shape_fn{};
+    std::optional<PortDimDesc> length{};
 };
 
 struct MethodDesc {
@@ -297,6 +298,7 @@ void add_port(NodeDesc& node, MethodDesc& method, std::vector<std::string_view>&
         using T = typename info::element;
         PortDesc port{std::string(name), info::access, info::kind, std::string(Value<T>::name),
                       info::ephemeral, info::immutable, value_type_args<T>()};
+        if constexpr (requires { info::length; }) port.length = info::length;
         if constexpr (Tensor<typename info::value>) {
             if constexpr (info::access == PortAccess::write && requires { typename N::tapeout_shapes; }) {
                 [&]<class... Ss>(shapes<Ss...>) {
@@ -495,38 +497,43 @@ NodeDesc describe_family_impl(std::tuple<Params...>*) {
         for (std::size_t m = 0; m < base.methods.size(); ++m) {
             for (std::size_t p = 0; p < base.methods[m].ports.size(); ++p) {
                 auto& port = base.methods[m].ports[p];
-                const auto resolve = [&](auto member, const char* label) {
-                    auto& args = port.*member;
-                    for (std::size_t j = 0; j < args.size(); ++j) {
-                        std::optional<std::size_t> parameter;
-                        for (std::size_t k = 0; k < K; ++k) {
-                            const auto& alt = (probes[k].methods[m].ports[p].*member)[j];
-                            if (args[j] == alt) continue;
-                            if (parameter || !matches_probe(args[j], base_vals[k]) || !matches_probe(alt, alt_vals[k])) {
-                                base.error = "Node '" + base.name + "': port '" + port.name + "' " + label + " " +
-                                             std::to_string(j);
-                                if constexpr (std::is_same_v<decltype(member), decltype(&PortDesc::type_args)>) {
-                                    base.error += " of '" + port.type + "'";
-                                }
-                                base.error += " has an unrepresentable dependency on template parameters.";
-                                return false;
+                const auto resolve = [&](auto get, const char* label, std::optional<std::size_t> index = {}) {
+                    auto& arg = get(port);
+                    std::optional<std::size_t> parameter;
+                    for (std::size_t k = 0; k < K; ++k) {
+                        const auto& alt = get(probes[k].methods[m].ports[p]);
+                        if (arg == alt) continue;
+                        if (parameter || !matches_probe(arg, base_vals[k]) || !matches_probe(alt, alt_vals[k])) {
+                            base.error = "Node '" + base.name + "': port '" + port.name + "' " + label;
+                            if (index) base.error += " " + std::to_string(*index);
+                            if constexpr (std::is_same_v<decltype(arg), PortTypeArgDesc&>) {
+                                base.error += " of '" + port.type + "'";
                             }
-                            parameter = k;
+                            base.error += " has an unrepresentable dependency on template parameters.";
+                            return false;
                         }
-                        if (parameter) {
-                            auto& param = base.nttp_params[*parameter];
-                            args[j] = PortTypeArgParam{param.name};
-                            if (port.access == PortAccess::read) param.source = "inferred";
-                        }
+                        parameter = k;
+                    }
+                    if (parameter) {
+                        auto& param = base.nttp_params[*parameter];
+                        arg = PortTypeArgParam{param.name};
+                        if (port.access == PortAccess::read) param.source = "inferred";
                     }
                     return true;
                 };
-                if (!resolve(&PortDesc::type_args, "type argument")) return base;
+                for (std::size_t j = 0; j < port.type_args.size(); ++j) {
+                    if (!resolve([j](auto& x) -> auto& { return x.type_args[j]; }, "type argument", j)) return base;
+                }
+                if (port.length && !resolve([](auto& x) -> auto& { return *x.length; }, "length")) return base;
                 if (!port.shape_fn.empty()) {
                     std::ranges::fill(port.dims, std::dynamic_extent);
-                } else if (!resolve(&PortDesc::dims, "dimension")) {
-                    if (port.access == PortAccess::write) base.error += " Declare a Shape for this output.";
-                    return base;
+                } else {
+                    for (std::size_t j = 0; j < port.dims.size(); ++j) {
+                        if (!resolve([j](auto& x) -> auto& { return x.dims[j]; }, "dimension", j)) {
+                            if (port.access == PortAccess::write) base.error += " Declare a Shape for this output.";
+                            return base;
+                        }
+                    }
                 }
                 check_output_dims(base, port);
                 if (!base.error.empty()) return base;
