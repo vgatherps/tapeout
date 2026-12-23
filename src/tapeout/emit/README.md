@@ -72,7 +72,7 @@ Supply an `ExecutionPlan` with `CutContinuation` markers where the sorter wants 
 
 One method owns each `EphemeralOut`. For a scalar, call `set`, `emplace` or `invalidate` exactly once on normal return. For a tensor, write every element or call `invalidate()`. Never read unwritten elements or retain a reference after the call. `Out` and conditional `EventOut` payloads stay on the board. A trigger can have several writers; firing proves only the conditions common to all of them.
 
-[Rendering](render.py) also keeps exposed values and any output that can be read before its writer on the board. Other outputs use scratch if they cross a chunk boundary. Within one chunk, scalars stay local. A tensor stays local only if it has at most 64 elements of a built-in arithmetic type or a standard integer alias such as `std::int64_t`. Larger tensors and tensors of structs use scratch.
+[Rendering](render.py) keeps exposed values, [list members](BINDINGS.md) and any output that can be read before its writer on the board. A list that reads a compile-time constant gets a copy on the board. Other temporary outputs use scratch if they cross a chunk boundary. Within one chunk, scalars stay local. A tensor stays local only if it has at most 64 elements of a built-in arithmetic type or a standard integer alias such as `std::int64_t`. Larger tensors and tensors of structs use scratch.
 
 Compiler-owned tensor buffers of 32 bytes or more start on at least a 32-byte boundary. Don't assume that alignment inside a node: a slice or matrix column can start partway through a buffer, so Eigen maps remain unaligned.
 

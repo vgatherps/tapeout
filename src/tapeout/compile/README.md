@@ -36,6 +36,8 @@ LoweredSchedule  (construction order, init_copies, full + per-trigger-group Exec
 
 Registered `ConstOut` nodes (such as `tapeout::ConstantF64` and `tapeout::ConstantF32`) fix outputs at compile time as `inline constexpr` storage. A board can expose them directly or copy them into a gather before a consumer initializes, with no runtime assignment. See the [gather test](../../../tests/compile/test_compile_board.py).
 
+Use `ListIn<double, "values">` to read unrelated scalars without gathering them into a vector. For example, `ListSum(values=[a, x[1], book.price, a])` reads `a` twice. The [list tests](../../../tests/emit/test_list_board.py) also cover empty lists and event handlers.
+
 Native nodes can read a whole external tensor, gather or node output without a copy.
 For example, `DotTensor(a=x, b=RollingTensor(x=x, window=100))` reads the current
 vector and its rolling sum. The vector length fixes the C++ node type. The window is

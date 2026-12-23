@@ -228,6 +228,7 @@ per-board memory, use a stateless `init`-only node with `tapeout::ConstOut<T, Na
 old built-in `Graph.add_constant`: register `static const tapeout::RegisterFamily<tapeout::ConstantF64> reg_c64{};`
 (and `ConstantF32` if needed) in your node library and call the generated `ConstantF64(value=1.5)`
 node (or bind operator literals via `ConstantF64` in your magic-method module).
+If a `ListIn` reads such a constant, the board also holds a copy for the list.
 
 Node and value destructors must not throw, including when a later initializer fails.
 

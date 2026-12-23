@@ -49,7 +49,7 @@ def node_needs_family_resolution(node: NodeSpec, ports: ResolvedNodePorts) -> bo
     if node.nttp_params:
         return True
     for p in (*ports.scalar_inputs, *ports.tensor_inputs, *ports.event_inputs, *ports.outputs):
-        if p.type_args or p.is_tensor:
+        if p.type_args or p.is_tensor or p.length is not None:
             return True
     return False
 
@@ -160,9 +160,13 @@ def render_node_block(
                 cls_lines.append(f"        return self.{helper}({out.name!r}, {py_t})")
         blocks.append("\n".join(cls_lines))
 
+    scalars = [p for p in ports.scalar_inputs if not p.is_aggregate]
+    lists = [p for p in ports.scalar_inputs if p.is_aggregate]
     arg_params: list[str] = []
-    for p in ports.scalar_inputs:
+    for p in scalars:
         arg_params.append(f"{p.name}: {type_py_names[p.type]}")
+    for p in lists:
+        arg_params.append(f"{p.name}: _to_rt.Sequence[{type_py_names[p.type]}]")
     for p in ports.tensor_inputs:
         rank = p.ndim if p.dims is None else len(p.dims)
         elem = type_py_names[p.type]
@@ -217,7 +221,7 @@ def render_node_block(
     ]
 
     checks: list[str] = []
-    for p in ports.scalar_inputs:
+    for p in scalars:
         checks.append(f"({p.name!r}, {p.name}, {type_py_names[p.type]}, False)")
     for p in ports.event_inputs:
         checks.append(f"({p.name!r}, {p.name}, {type_py_names[p.type]}, True)")
@@ -225,7 +229,7 @@ def render_node_block(
         f"({p.name!r}, {p.name}, {type_py_names[p.type]}, {p.is_event})"
         for p in ports.tensor_inputs
     ]
-    if checks or tensor_checks:
+    if checks or tensor_checks or lists:
         fn_lines.append("    _to_g = _to_rt.validate_and_resolve_graph(")
         fn_lines.append("        graph,")
         for c in checks:
@@ -234,6 +238,11 @@ def render_node_block(
             fn_lines.append("        tensor_ports=(")
             for tc in tensor_checks:
                 fn_lines.append(f"            {tc},")
+            fn_lines.append("        ),")
+        if lists:
+            fn_lines.append("        list_ports=(")
+            for p in lists:
+                fn_lines.append(f"            ({p.name!r}, {p.name}, {type_py_names[p.type]}),")
             fn_lines.append("        ),")
         fn_lines.append("    )")
     else:
@@ -263,7 +272,7 @@ def render_node_block(
             for idx, np_spec in enumerate(ports.explicit_nttp_params)
         ]
         in_type_entries = [
-            *(f"{p.name!r}: {p.name}.value_type" for p in ports.scalar_inputs),
+            *(f"{p.name!r}: {p.name}.value_type" for p in scalars),
             *(f"{p.name!r}: {p.name}.value_type" for p in ports.event_inputs),
             *(f"{p.name!r}: {p.name}.element_value_type" for p in ports.tensor_inputs),
         ]
@@ -282,9 +291,13 @@ def render_node_block(
                 *_fmt_dict(explicit_entries),
                 *_fmt_dict(in_type_entries),
                 *_fmt_dict(in_shape_entries),
-                "    )",
             ]
         )
+        if lists:
+            fn_lines.extend(_fmt_dict([
+                f"{p.name!r}: [_to_x.value_type for _to_x in {p.name}]" for p in lists
+            ]))
+        fn_lines.append("    )")
 
     tensor_outputs = [p for p in ports.outputs if p.is_tensor]
     computed: list[str] = []
@@ -331,10 +344,17 @@ def render_node_block(
     fn_lines.append(f"            definition={node.name!r},")
     if computed:
         fn_lines.append(f"            output_shapes=({', '.join(computed)},),")
-    if ports.scalar_inputs:
+    if scalars:
         fn_lines.append("            inputs=(")
-        for p in ports.scalar_inputs:
+        for p in scalars:
             fn_lines.append(f"                ({p.name!r}, {p.name}._to_data),")
+        fn_lines.append("            ),")
+    if lists:
+        fn_lines.append("            aggregate_inputs=(")
+        for p in lists:
+            fn_lines.append(
+                f"                ({p.name!r}, _to_b.tuple(_to_x._to_data for _to_x in {p.name})),"
+            )
         fn_lines.append("            ),")
     tensors = [p for p in ports.tensor_inputs if not p.is_event]
     tensor_events = [p for p in ports.tensor_inputs if p.is_event]
@@ -448,6 +468,7 @@ def generate_nodes_code(
 
     if any(
         len(ports.outputs) > 1
+        or any(p.is_aggregate for p in ports.scalar_inputs)
         or any(p.is_tensor for p in ports.outputs)
         or any(p.is_event and p.ndim is None and p.dims is None for p in ports.tensor_inputs)
         or (node.params is not None and not node.params.is_struct)

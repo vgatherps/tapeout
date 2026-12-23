@@ -173,7 +173,7 @@ def _register_read_port(
         raise ValueError(
             f"node '{node.name}' input port {port.name!r} collides with generated type/param symbol"
         )
-    if port.kind == "scalar":
+    if port.kind in ("scalar", "aggregate_scalar"):
         target = scalar_inputs
         others = (tensor_inputs, event_inputs)
     elif port.kind in ("tensor", "event_tensor_payload"):

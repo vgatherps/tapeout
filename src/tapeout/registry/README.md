@@ -49,7 +49,8 @@ Keeping wire declarations and C++ structural invariants here guarantees that `co
     integer, a template parameter name or `null` for a dynamic size. Only `aggregate_scalar`
     and `aggregate_tensor` inputs have a `length`. It follows the same rules as a dimension
     but also accepts zero. A template parameter used as a list length counts as inferred
-    even if no other input uses it. On template nodes,
+    even if no other input uses it. The [family resolver](family.py) checks list lengths
+    both when you call a factory and when you compile a saved graph. On template nodes,
     outputs with a [Python `shape_fn`](../codegen/README.md#tensor-output-shapes) report
     `null` for every axis. The C++ compiler checks the result against any fixed sizes.
     Non-template nodes report exact sizes, which Python checks when building a graph

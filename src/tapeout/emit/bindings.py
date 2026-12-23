@@ -81,7 +81,7 @@ class Buffer:
 @dataclass(frozen=True)
 class Instance:
     definition: str
-    reads: Mapping[str, Ref]
+    reads: Mapping[str, Ref | tuple[Ref, ...]]
     nttp_args: Mapping[str, StructuralValue] = field(default_factory=dict)
     output_shapes: tuple[tuple[str, tuple[int, ...]], ...] = ()
 
@@ -358,9 +358,9 @@ def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, 
             if not isinstance(copy, Copy) or key in copied:
                 raise ValueError(f"invalid or duplicate init copy {key}")
             copied.add(key)
-            source = board.resolve(copy.source)
+            copy_source = board.resolve(copy.source)
             for j in range(copy.count):
-                src = _cell(source, j * copy.source_stride)
+                src = _cell(copy_source, j * copy.source_stride)
                 dst = _cell(copy.target, j * copy.target_stride)
                 ready[dst] = initialized(src, f"init copy {key}")
         if i is None:
@@ -377,19 +377,31 @@ def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, 
                     inputs.add(port.name)
                     if port.name not in instance.reads:
                         raise ValueError(f"missing input {i}:{port.name}")
-                    ref = instance.reads[port.name]
-                    expected_type = board.port_types[(i, port.name)]
-                    if port.is_tensor and board.shape_of(ref) is None:
-                        raise ValueError(f"input {i}:{port.name} expects a tensor, got {ref}")
-                    if board.type_of(ref, scalar=not port.is_tensor) != expected_type:
-                        raise ValueError(
-                            f"input {i}:{port.name} expects {expected_type.format_display()}, "
-                            f"got {ref}"
-                        )
-                    if method.kind == "init":
-                        context = f"init of instance {i}"
-                        if not initialized(_cell(board.resolve(ref)), context):
-                            raise ValueError(f"{context}: {ref} without an initializing writer")
+                    source = instance.reads[port.name]
+                    if isinstance(source, tuple) != port.is_aggregate:
+                        raise ValueError(f"input {i}:{port.name} expects {port.kind}")
+                    if isinstance(source, tuple) and port.length is not None:
+                        length = port.length
+                        if isinstance(length, str):
+                            arg = board.resolved_nttp_args[i][length]
+                            assert isinstance(arg, StructuralScalar)
+                            length = int(arg.value)
+                        if len(source) != length:
+                            raise ValueError(f"input {i}:{port.name} expects length {length}")
+                    expected = board.port_types[i, port.name]
+                    refs = source if isinstance(source, tuple) else (source,)
+                    for j, ref in enumerate(refs):
+                        name = f"{port.name}[{j}]" if port.is_aggregate else port.name
+                        if port.is_tensor and board.shape_of(ref) is None:
+                            raise ValueError(f"input {i}:{name} expects a tensor, got {ref}")
+                        if board.type_of(ref, scalar=not port.is_tensor) != expected:
+                            raise ValueError(
+                                f"input {i}:{name} expects {expected.format_display()}, got {ref}"
+                            )
+                        if method.kind == "init":
+                            context = f"init of instance {i} input {name}"
+                            if not initialized(_cell(board.resolve(ref)), context):
+                                raise ValueError(f"{context}: {ref} without an initializing writer")
         if extra := instance.reads.keys() - inputs:
             raise ValueError(f"unknown inputs on {i}: {sorted(extra)}")
         ready.update(writes)
@@ -435,8 +447,8 @@ def _bind_calls(
             access[key] = None
             continue
         if isinstance(call, Copy):
-            source = board.resolve(call.source).base
-            access[key] = Access((source,) if isinstance(source, OutputRef) else ())
+            root = board.resolve(call.source).base
+            access[key] = Access((root,) if isinstance(root, OutputRef) else ())
             continue
         method = runtime.pop(call, None)
         if method is None:
@@ -451,9 +463,11 @@ def _bind_calls(
                 if output not in spec.in_place:
                     writes.append(output)
             elif not port.is_param:
-                source = board.resolve(instance.reads[port.name]).base
-                if isinstance(source, OutputRef):
-                    reads.append(source)
+                source = instance.reads[port.name]
+                for member in source if isinstance(source, tuple) else (source,):
+                    root = board.resolve(member).base
+                    if isinstance(root, OutputRef):
+                        reads.append(root)
         fired = tuple(events[w] for w in writes if w in events)
         access[key] = Access(tuple(reads), tuple(writes), fired)
     for ref, remaining in runtime.items():
@@ -515,7 +529,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
             if method.kind == "cleanup":
                 raise ValueError(f"native boards do not support cleanup methods on {nodes[i].name}")
             for port in method.ports:
-                if port.is_aggregate or (port.is_tensor and port.dims is None):
+                if port.kind == "aggregate_tensor" or (port.is_tensor and port.dims is None):
                     raise ValueError(f"unsupported native port {port.name!r}: {port.kind}")
                 if port.is_param:
                     continue
@@ -572,6 +586,12 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
         board.type_of(exported)
         if isinstance(exported.base, OutputRef):
             candidates.pop(exported.base, None)
+    for instance in spec.instances.values():
+        for source in instance.reads.values():
+            if isinstance(source, tuple):
+                for ref in source:
+                    if isinstance(ref.base, OutputRef):
+                        candidates.pop(ref.base, None)
     _check_construction(spec, board, types)
     _bind_calls(spec, board, events, methods, access)
     _check_schedule(spec, board)
