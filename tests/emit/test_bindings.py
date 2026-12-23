@@ -570,7 +570,7 @@ def test_duplicate_physical_method_is_not_a_second_instance() -> None:
         ))
 
 
-@pytest.mark.parametrize("kind", ["cleanup", "tensor", "aggregate_scalar"])
+@pytest.mark.parametrize("kind", ["cleanup", "tensor", "aggregate_tensor"])
 def test_neutral_registry_features_without_a_native_call_form_are_rejected(kind: str) -> None:
     method: dict[str, Any] = {"name": "end", "kind": "cleanup"}
     if kind != "cleanup":

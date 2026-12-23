@@ -841,12 +841,6 @@ class _GraphValidator:
             )
             input_shapes[pname] = tev_spec.shape
         for pname, links in ports.aggregate_inputs.items():
-            if not links:
-                raise GraphValidationError(
-                    f"aggregate port {pname!r} on {node.definition!r} must be non-empty",
-                    node_id=nid,
-                    port=pname,
-                )
             agg_types[pname] = [
                 self._check_scalar_link(
                     link,

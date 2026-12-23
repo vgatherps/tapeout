@@ -43,6 +43,7 @@ def _layout(render: Render, namespace: str) -> str:
         "    Board(const Board&) = delete;",
         "    Board& operator=(const Board&) = delete;",
         "};",
+        *render.list_tables(),
         f"}}  // namespace {namespace}",
         "",
     ])

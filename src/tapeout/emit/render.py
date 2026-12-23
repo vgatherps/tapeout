@@ -185,10 +185,15 @@ class Render:
             if node.has_state or node.has_immutable_outputs:
                 self.headers.update(hdrs)
 
-        # Unlike read ports, erased exports and assignments don't enforce the source type.
+        self.lists = {
+            (i, name): refs
+            for i, instance in spec.instances.items()
+            for name, refs in instance.reads.items() if isinstance(refs, tuple)
+        }
+        # Erased exports, assignments and list offsets don't enforce the source type.
         projections: dict[tuple[ValueType, tuple[str, ...]], ValueType] = {}
         sources = (call.source for call in spec.calls.values() if isinstance(call, Copy))
-        for ref in chain(spec.outputs.values(), sources):
+        for ref in chain(spec.outputs.values(), sources, *self.lists.values()):
             if ref.fields:
                 key = (bound.types[ref.base], ref.fields)
                 if key not in projections:
@@ -219,6 +224,7 @@ class Render:
         self._values: dict[Root, str] = {}
         self._temps: dict[OutputRef, str] = {}
         self.constants: list[str] = []
+        self._constant_nodes: set[int] = set()
         self.init_members: list[str] = []
         self._init_storage_members()
 
@@ -275,11 +281,14 @@ class Render:
             assert params is not None
             return f'tapeout::Param<{cpp_type(params.cpp_type)}, "{port.name}">'
         t = self.types[self.bound.port_types[i, port.name]]
+        if port.is_aggregate:
+            return f'tapeout::ListIn<{t}, "{port.name}", {len(self.lists[i, port.name])}>'
         if port.is_tensor:
             ref = (
                 Ref(OutputRef(i, port.name)) if port.access == "write"
                 else self.spec.instances[i].reads[port.name]
             )
+            assert isinstance(ref, Ref)
             shape = self.bound.shape_of(ref)
             assert shape is not None
             view = "Vector" if len(shape) == 1 else "Matrix"
@@ -389,9 +398,16 @@ class Render:
 
     def _init_constexpr_constants(self) -> None:
         """Emit in-place inline constexpr holders in board_layout.hpp for ConstOut nodes."""
+        listed = {
+            ref.base.node_id for refs in self.lists.values() for ref in refs
+            if isinstance(ref.base, OutputRef)
+        }
         for i, node in self.bound.nodes.items():
             if not node.has_immutable_outputs:
                 continue
+            self._constant_nodes.add(i)
+            if i in listed:
+                self.members.append(f"Const{i} c{i} = Const{i}::make();")
             init_m = node.methods[0]
             outs = [port for port in init_m.ports if port.access == "write"]
             args: list[str] = []
@@ -411,6 +427,7 @@ class Render:
                 f"    constexpr Const{i}() : {', '.join(inits)} {{",
                 f"        {call}",
                 "    }",
+                f"    static consteval Const{i} make() {{ return Const{i}{{}}; }}",
                 "};",
                 f"inline constexpr Const{i} c{i}{{}};  "
                 f"// ConstOut node {node.name} (outputs: {out_names})",
@@ -439,10 +456,38 @@ class Render:
                 # Construction skips event writers, but propagation can still read their outputs.
                 self.init_members.append(member)
             else:
-                self._values[root] = f"b->{name}" + (".values()" if buffer else "")
+                self._values[root] = name
                 (buffers if buffer else scalars).append(member)
         self.members.extend(sorted(scalars))
         self.members.extend(buffers)
+
+    def _list_offset(self, ref: Ref) -> str:
+        ref = self.bound.resolve(ref)
+        member = self._values[ref.base]
+        root = self.bound.types[ref.base]
+        path = ".".join(field_name(name, f"type {root!r}") for name in ref.fields)
+        if ref.index is None:
+            return f"offsetof(Board, {member}{'.' + path if path else ''})"
+        t = self.cpp[ref.base]
+        offset = f"offsetof(Board, {member}) + {ref.index} * sizeof({t})"
+        return offset + (f" + offsetof({t}, {path})" if path else "")
+
+    def list_tables(self) -> list[str]:
+        tables = []
+        for (i, name), refs in self.lists.items():
+            if refs:
+                offsets = ", ".join(map(self._list_offset, refs))
+                tables.append(
+                    f"inline constexpr std::uint32_t list{i}_{name}[] = {{\n    {offsets}}};"
+                )
+        if not tables:
+            return []
+        return [
+            "#pragma GCC diagnostic push",
+            '#pragma GCC diagnostic ignored "-Winvalid-offsetof"',
+            *tables,
+            "#pragma GCC diagnostic pop",
+        ]
 
     def _extent(self, root: OutputRef) -> str:
         buffer = self.bound.buffers.get(root)
@@ -517,8 +562,10 @@ class Render:
         return locals_
 
     def _root(self, root: Root, entry: int | None, write: bool) -> str:
-        if not isinstance(root, OutputRef) or root not in self._temps:
+        if isinstance(root, OutputRef) and root.node_id in self._constant_nodes:
             return self._values[root]
+        if not isinstance(root, OutputRef) or root not in self._temps:
+            return f"b->{self._values[root]}" + (".values()" if root in self.bound.buffers else "")
         name = self._temps[root]
         if entry is None:
             return f"init.{name}" + (".values()" if root in self.bound.buffers else "")
@@ -567,8 +614,12 @@ class Render:
                 value = self.value(Ref(root), entry, write=True)
                 if port.is_event:
                     value += f", {self.flag(root)}"
+            elif port.is_aggregate:
+                table = f"list{i}_{port.name}" if self.lists[i, port.name] else "{}"
+                value = f"b, {table}"
             else:
                 ref = instance.reads[port.name]
+                assert isinstance(ref, Ref)
                 value = self.value(ref, entry)
                 if port.is_tensor and ref.index is not None:
                     value = f"std::addressof({value})"

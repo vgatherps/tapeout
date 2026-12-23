@@ -106,12 +106,16 @@ def _build_instance(
 ) -> Instance:
     node = validated.snapshot.nodes[nid]
     assert isinstance(node, NodeCall)
-    if node.aggregate_inputs or node.aggregate_tensor_inputs:
+    if node.aggregate_tensor_inputs:
         raise ValueError(
-            f"node {nid} ({node.definition!r}) uses aggregate ports "
+            f"node {nid} ({node.definition!r}) uses tensor lists "
             f"not yet supported by native board emission"
         )
-    reads: dict[str, Ref] = {}
+    reads: dict[str, Ref | tuple[Ref, ...]] = {}
+    for port_name, members in node.aggregate_inputs:
+        reads[port_name] = tuple(
+            _resolve_ref(validated, link, views, port_name) for link in members
+        )
     for port_name, link in node.inputs:
         reads[port_name] = _resolve_ref(validated, link, views, port_name)
     for port_name, ev_link in node.events:

@@ -48,7 +48,8 @@ The single entry point `prepare_graph(graph, registry)` runs all four stages in 
   Before DCE, each input must match its producer's scalar or tensor kind and exact
   shape. The [family resolver](../registry/family.py) checks port types, rank and
   dimensions across all inputs, including every aggregate member. See the
-  [validation tests](../../../tests/prep/test_validator_and_dce.py).
+  [validation tests](../../../tests/prep/test_validator_and_dce.py). A scalar list
+  can be empty. Its length can bind the same template parameter as a tensor dimension.
 - **`dce.py`**: Visibility-root dead code elimination: drops nodes unreachable from
   `outputs`, `always_live` nodes, and `extra_roots` without modifying surviving nodes or
   altering node IDs, returning a `ValidatedGraph` with `snapshot.dead_params` populated.

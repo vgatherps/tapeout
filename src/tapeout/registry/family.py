@@ -407,8 +407,16 @@ def resolve_node_family(
         if pname in input_types:
             _unify_port_type(pname, port, input_types[pname], desc=f"port {pname!r}")
         if pname in aggregate_input_types:
-            for idx, member_vt in enumerate(aggregate_input_types[pname]):
-                _unify_port_type(pname, port, member_vt, desc=f"port {pname!r}[{idx}]")
+            members = aggregate_input_types[pname]
+            if isinstance(port.length, str):
+                _bind_param(port.length, len(members), source_desc=f"port {pname!r} length")
+            elif port.length is not None and len(members) != port.length:
+                raise ValueError(
+                    f"node {node_spec.name!r} port {pname!r} expects length {port.length}, "
+                    f"got {len(members)}"
+                )
+            for idx, member_vt in enumerate(members):
+                _unify_port_type(pname, port, member_vt, desc=f"port {pname}[{idx}]")
         if pname in input_shapes:
             _unify_port_shape(pname, port, input_shapes[pname], desc=f"port {pname!r}")
         if pname in aggregate_input_shapes:

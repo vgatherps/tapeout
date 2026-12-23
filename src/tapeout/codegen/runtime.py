@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Hashable, Mapping
+from collections.abc import Sequence as Sequence
 from types import MappingProxyType
 from typing import Any
 
@@ -43,10 +44,21 @@ from tapeout.types.tensor import Tensor
 from tapeout.types.tensor import event_tensor as event_tensor
 
 
+def list_members(name: str, members: object) -> tuple[Any, ...]:
+    """Evaluate a lazy sequence once, before validating and wiring its edges."""
+    if isinstance(members, Tensor):
+        hint = "; use list(x) for its elements" if members.ndim == 1 else ""
+        raise TypeError(f"port {name!r} expected a sequence, got Tensor{hint}")
+    if isinstance(members, (str, bytes)) or not isinstance(members, Sequence):
+        raise TypeError(f"port {name!r} expected a sequence, got {type(members).__name__}")
+    return tuple(members)
+
+
 def validate_and_resolve_graph(
     graph: Graph | None,
     *checked_ports: tuple[str, Any, type[Edge[Any]], bool],
     tensor_ports: tuple[tuple[str, Any, type[ScalarFactory[Scalar[Value]]], bool], ...] = (),
+    list_ports: tuple[tuple[str, tuple[Any, ...], type[Edge[Any]]], ...] = (),
 ) -> Graph:
     """Validate every node input edge (type, eventness, tensor element type, same-graph)."""
     if graph is not None and not isinstance(graph, Graph):
@@ -77,10 +89,20 @@ def validate_and_resolve_graph(
             value._require_event(f"event port {port_name!r}")
         edges.append(value)
 
-    if not edges:
+    inferred = ensure_same_graph(*edges) if edges else None
+    for name, members, expected_cls in list_ports:
+        for i, member in enumerate(members):
+            if not isinstance(member, expected_cls):
+                raise TypeError(
+                    f"port {name}[{i}] expected {expected_cls.__name__}, "
+                    f"got {type(member).__name__}"
+                )
+            if inferred is None:
+                inferred = member.graph
+            elif member.graph is not inferred:
+                raise ValueError(f"port {name}[{i}] belongs to a different Graph")
+    if inferred is None:
         return resolve_graph(graph)
-
-    inferred = ensure_same_graph(*edges)
     if graph is not None and graph is not inferred:
         raise ValueError("explicit `graph` does not match input edges' Graph")
     return inferred
@@ -372,6 +394,7 @@ def resolve_family_call(
     explicit_nttp: Mapping[str, Any],
     input_types: Mapping[str, ValueType],
     input_shapes: Mapping[str, tuple[int, ...] | None],
+    aggregate_input_types: Mapping[str, Sequence[ValueType]] = {},
 ) -> ResolvedFamilyCall:
     """Run the unified template family resolver from generated node factories."""
     return resolve_node_family(
@@ -380,4 +403,5 @@ def resolve_family_call(
         input_types,
         input_shapes,
         types_by_name,
+        aggregate_input_types=aggregate_input_types,
     )
