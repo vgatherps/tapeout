@@ -42,6 +42,7 @@ _CUSTOM_HEADER = """\
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 #include <tapeout/constant.hpp>
 #include <tapeout/node.hpp>
 
@@ -115,11 +116,22 @@ struct ConstantPoint {
 template <double X, std::int64_t Tag>
 struct ConstImmovable {
     static constexpr ConstImmovable init(tapeout::ConstOut<ImmovableVal, "out"> out) {
-        (*out).x = X;
+        (*out).x = std::is_constant_evaluated() ? X : 23.0;
         (*out).tag = Tag;
         return {};
     }
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, ConstImmovable, init)>;
+};
+
+struct ReadImmovable {
+    static void compute(tapeout::In<ImmovableVal, "single"> single,
+                        tapeout::ListIn<ImmovableVal, "items", 1> items,
+                        tapeout::Out<double, "plain"> plain,
+                        tapeout::Out<double, "listed"> listed) {
+        plain.set(single.valid_ref()->x);
+        listed.set(items.valid_ref(0)->x);
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ReadImmovable, compute)>;
 };
 
 template <double X, std::int64_t Tag, double Extra>
@@ -224,6 +236,7 @@ TAPEOUT_TEMPLATE(struct_test::ConstantPoint, "custom_structural.hpp",
                  tapeout::Nttp<double, "x">, tapeout::Nttp<double, "y">);
 TAPEOUT_TEMPLATE(struct_test::ConstImmovable, "custom_structural.hpp",
                  tapeout::Nttp<double, "x">, tapeout::Nttp<std::int64_t, "tag">);
+TAPEOUT_TYPE(struct_test::ReadImmovable, "custom_structural.hpp");
 TAPEOUT_TEMPLATE(struct_test::ConstImmovablePair, "custom_structural.hpp",
                  tapeout::Nttp<double, "x">, tapeout::Nttp<std::int64_t, "tag">,
                  tapeout::Nttp<double, "extra">);
@@ -361,6 +374,7 @@ static const tapeout::RegisterFamily<tapeout::ConstantF64> r_c64{};
 static const tapeout::RegisterFamily<tapeout::ConstantF32> r_c32{};
 static const tapeout::RegisterFamily<struct_test::ConstantPoint> r_pt{};
 static const tapeout::RegisterFamily<struct_test::ConstImmovable> r_immov{};
+static const tapeout::Register<struct_test::ReadImmovable> r_read_immov{};
 static const tapeout::RegisterFamily<struct_test::ConstImmovablePair> r_immov_pair{};
 static const tapeout::RegisterFamily<struct_test::ConstPair> r_pair{};
 static const tapeout::RegisterFamily<struct_test::ScaleConst> r_scale{};
@@ -394,6 +408,26 @@ def structural_fixture(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, 
     finally:
         sys.modules.pop("_struct_emit_mod", None)
     return root, registry, mod
+
+
+def test_list_and_plain_readers_agree_on_noncopyable_constant(
+    tmp_path: Path, structural_fixture: tuple[Path, Any, Any]
+) -> None:
+    _, registry, m = structural_fixture
+    (tmp_path / "custom_structural.hpp").write_text(_CUSTOM_HEADER)
+    with Graph() as g:
+        c = m.ConstImmovable(x=11.0, tag=1)
+        read = m.ReadImmovable(single=c, items=[c])
+        g.add_output("plain", read.plain)
+        g.add_output("listed", read.listed)
+    compile_cpp(tmp_path, """\
+#include <host.hpp>
+int main() {
+    Host h(lookup("board"));
+    assert(value(h.output("plain")) == 11);
+    assert(value(h.output("listed")) == 11);
+}
+""", board=compile_board(g, registry, shared=False))
 
 
 def test_end_to_end_templated_nttp_nodes_compile_and_run(

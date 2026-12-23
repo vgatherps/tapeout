@@ -220,6 +220,9 @@ def render_node_block(
         doc_block,
     ]
 
+    for p in lists:
+        fn_lines.append(f"    {p.name} = _to_rt.list_members({p.name!r}, {p.name})")
+
     checks: list[str] = []
     for p in scalars:
         checks.append(f"({p.name!r}, {p.name}, {type_py_names[p.type]}, False)")

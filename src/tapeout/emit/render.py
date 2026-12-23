@@ -424,7 +424,7 @@ class Render:
             call = f"(void){pointer}({', '.join(args)});"
             out_names = ", ".join(port.name for port in outs)
             self.constants.extend([
-                f"    constexpr Const{i}() : {', '.join(inits)} {{",
+                f"    consteval Const{i}() : {', '.join(inits)} {{",
                 f"        {call}",
                 "    }",
                 "};",

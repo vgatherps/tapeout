@@ -380,14 +380,6 @@ def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, 
                     source = instance.reads[port.name]
                     if isinstance(source, tuple) != port.is_aggregate:
                         raise ValueError(f"input {i}:{port.name} expects {port.kind}")
-                    if isinstance(source, tuple) and port.length is not None:
-                        length = port.length
-                        if isinstance(length, str):
-                            arg = board.resolved_nttp_args[i][length]
-                            assert isinstance(arg, StructuralScalar)
-                            length = int(arg.value)
-                        if len(source) != length:
-                            raise ValueError(f"input {i}:{port.name} expects length {length}")
                     expected = board.port_types[i, port.name]
                     refs = source if isinstance(source, tuple) else (source,)
                     for j, ref in enumerate(refs):

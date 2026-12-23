@@ -1,6 +1,8 @@
 """Scalar lists from registration through Python and the native board."""
 
+import json
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, get_type_hints
 
@@ -9,7 +11,7 @@ import pytest
 from tapeout import Graph, NodeCall
 from tapeout.codegen import generate_bundle
 from tapeout.compile import compile_board, export_params_json, lower_board
-from tapeout.emit import emit_board
+from tapeout.emit import Ref, emit_board
 from tapeout.ir.refs import EventRef, ExternalRef
 from tapeout.prep import GraphValidationError, load_graph_json
 from tapeout.registry import RegistrySpec, load_registry_schema
@@ -67,6 +69,8 @@ def test_list_of_external_element_field_and_duplicate(
         x = m.F64.external_tensor("x", (3,))
         book = m.Level.external("book")
         g.add_output("total", m.ListSum(values=[a, x[1], book.price, a]))
+        ladder = m.Level.external_tensor("ladder", (2,))
+        g.add_output("size", m.ListSum(values=[ladder[1].size]))
     compile_cpp(tmp_path, """\
 #include <host.hpp>
 #include <nodes/lists.cpp>
@@ -77,8 +81,11 @@ int main() {
     auto* v = static_cast<double*>(x.data);
     v[0] = 5; v[1] = 2; v[2] = 7;
     *static_cast<tapeout_test::Level*>(book.data) = {3, 10};
-    a.mark(); x.mark(); book.mark(); h.run();
+    auto ladder = h.input("ladder");
+    static_cast<tapeout_test::Level*>(ladder.data)[1] = {42, 8};
+    a.mark(); x.mark(); book.mark(); ladder.mark(); h.run();
     assert(value(h.output("total")) == 7);
+    assert(value(h.output("size")) == 8);
 }
 """, board=compile_board(g, registry, shared=False))
 
@@ -264,6 +271,34 @@ def test_wrong_member_type_and_graph_leave_graph_unchanged(m: Any) -> None:
         with pytest.raises(ValueError, match=r"values\[1\].*Graph"):
             m.ListSum([a, other])
         assert g.to_json() == before
+
+
+def test_lazy_sequence_creates_each_runtime_parameter_once(m: Any) -> None:
+    class LazyValues(Sequence[Any]):
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, index: int | slice) -> Any:
+            return m.RuntimeConstantF64((3.0, 7.0)[index])
+
+    with Graph() as g:
+        g.add_output("size", m.ListSize(LazyValues()))
+    assert [p["value"] for p in json.loads(export_params_json(g))] == [3.0, 7.0]
+
+
+@pytest.mark.parametrize("port", ["tick", "values"])
+def test_board_distinguishes_single_and_list_inputs(
+    m: Any, registry: RegistrySpec, port: str
+) -> None:
+    with Graph() as g:
+        a = m.F64.external("a")
+        g.add_output("delta", m.Changes(values=[a], tick=a))
+    spec = lower_board(g, registry)
+    (i, instance), = spec.instances.items()
+    ref = Ref(ExternalRef("a"))
+    reads = {**instance.reads, port: (ref,) if port == "tick" else ref}
+    with pytest.raises(ValueError, match=rf"input {i}:{port} expects"):
+        emit_board(registry, replace(spec, instances={i: replace(instance, reads=reads)}))
 
 
 def test_sequence_argument_and_empty_list_graph_inference(m: Any) -> None:

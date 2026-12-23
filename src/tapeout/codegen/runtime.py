@@ -44,11 +44,21 @@ from tapeout.types.tensor import Tensor
 from tapeout.types.tensor import event_tensor as event_tensor
 
 
+def list_members(name: str, members: object) -> tuple[Any, ...]:
+    """Evaluate a lazy sequence once, before validating and wiring its edges."""
+    if isinstance(members, Tensor):
+        hint = "; use list(x) for its elements" if members.ndim == 1 else ""
+        raise TypeError(f"port {name!r} expected a sequence, got Tensor{hint}")
+    if isinstance(members, (str, bytes)) or not isinstance(members, Sequence):
+        raise TypeError(f"port {name!r} expected a sequence, got {type(members).__name__}")
+    return tuple(members)
+
+
 def validate_and_resolve_graph(
     graph: Graph | None,
     *checked_ports: tuple[str, Any, type[Edge[Any]], bool],
     tensor_ports: tuple[tuple[str, Any, type[ScalarFactory[Scalar[Value]]], bool], ...] = (),
-    list_ports: tuple[tuple[str, Any, type[Edge[Any]]], ...] = (),
+    list_ports: tuple[tuple[str, tuple[Any, ...], type[Edge[Any]]], ...] = (),
 ) -> Graph:
     """Validate every node input edge (type, eventness, tensor element type, same-graph)."""
     if graph is not None and not isinstance(graph, Graph):
@@ -90,11 +100,6 @@ def validate_and_resolve_graph(
         graph = active_graph()
 
     for name, members, expected_cls in list_ports:
-        if isinstance(members, Tensor):
-            hint = "; use list(x) for its elements" if members.ndim == 1 else ""
-            raise TypeError(f"port {name!r} expected a sequence, got Tensor{hint}")
-        if isinstance(members, (str, bytes)) or not isinstance(members, Sequence):
-            raise TypeError(f"port {name!r} expected a sequence, got {type(members).__name__}")
         for i, member in enumerate(members):
             if not isinstance(member, expected_cls):
                 raise TypeError(
