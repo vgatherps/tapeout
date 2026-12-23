@@ -431,6 +431,59 @@ def test_supplied_headers_require_safe_relative_paths(section: str, header: obje
         load_registry_schema(payload)
 
 
+@pytest.mark.parametrize("length", [0, 3, None])
+def test_list_length_can_be_zero_positive_or_open(length: int | None) -> None:
+    port = PortSpec(name="xs", type="F64", access="read", kind="aggregate_scalar", length=length)
+    assert port.model_dump()["length"] == length
+
+
+@pytest.mark.parametrize(
+    ("length", "error"),
+    [
+        (-1, "length must be >= 0"),
+        ("", "length symbolic name is empty"),
+        (False, "valid integer"),
+        (1.5, "valid integer"),
+    ],
+)
+def test_invalid_list_length(length: Any, error: str) -> None:
+    with pytest.raises(ValueError, match=error):
+        PortSpec(name="xs", type="F64", access="read", kind="aggregate_tensor", length=length)
+
+
+@pytest.mark.parametrize("length", [None, 2, "n"])
+def test_single_port_has_no_list_length(length: int | str | None) -> None:
+    port = PortSpec(name="x", type="F64", access="read", kind="tensor", dims=(2,))
+    assert "length" not in port.model_dump()
+    with pytest.raises(ValueError, match="must not declare 'length'"):
+        PortSpec.model_validate({**port.model_dump(), "length": length})
+
+
+def test_list_length_alone_binds_an_inferred_parameter() -> None:
+    port = dict(name="xs", type="F64", access="read", kind="aggregate_tensor", dims=[2], length="n")
+    param = dict(name="n", cpp_type="std::size_t", type="u64", source="inferred")
+    node = _minimal_node(
+        nttp_params=[param], methods=[dict(kind="compute", name="compute", ports=[port])]
+    )
+    spec = load_registry_schema(_base_registry(nodes=[node])).nodes[0]
+    assert spec.methods[0].ports[0].length == spec.inferred_nttp_params()[0].name == "n"
+
+    param["source"] = "explicit"
+    with pytest.raises(RegistryError, match="must use source='inferred'"):
+        load_registry_schema(_base_registry(nodes=[node]))
+
+
+def test_list_length_requires_a_declared_integer_parameter() -> None:
+    port = dict(name="xs", type="F64", access="read", kind="aggregate_scalar", length="n")
+    node = _minimal_node(methods=[dict(kind="compute", name="compute", ports=[port])])
+    with pytest.raises(RegistryError, match="length references unknown nttp_param 'n'"):
+        load_registry_schema(_base_registry(nodes=[node]))
+
+    node["nttp_params"] = [dict(name="n", cpp_type="double", type="f64")]
+    with pytest.raises(RegistryError, match="length.*requires integer nttp_param"):
+        load_registry_schema(_base_registry(nodes=[node]))
+
+
 def test_event_tensor_cannot_be_ephemeral() -> None:
     with pytest.raises(ValueError, match="only non-event write ports"):
         PortSpec(name="bar", type="F64", kind="event_tensor", access="write",

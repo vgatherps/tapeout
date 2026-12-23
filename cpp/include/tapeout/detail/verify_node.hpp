@@ -45,6 +45,10 @@ consteval bool verify_tensor_size() {
 template <class Arg, class Declared>
 inline constexpr bool port_matches = std::is_same_v<Arg, Declared>;
 
+template <class T, FixedString Name, std::size_t N>
+    requires (N != std::dynamic_extent)
+inline constexpr bool port_matches<ListIn<T, Name, N>, ListIn<T, Name>> = true;
+
 template <template <class, FixedString> class Port, FixedString Name, class Arg, class Declared>
     requires FixedTensorArgument<Arg, Declared>
 inline constexpr bool port_matches<Port<Arg, Name>, Port<Declared, Name>> = verify_tensor_size<Arg, Declared>();

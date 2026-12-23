@@ -98,6 +98,28 @@ struct ComputedInput {
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ComputedInput, compute)>;
 };
 
+template <std::size_t N, std::size_t K>
+struct Lists {
+    static void compute(tapeout::ListIn<double, "prices">, tapeout::ListIn<double, "empty", 0>,
+                        tapeout::ListIn<double, "values", N>, tapeout::ListIn<tapeout::Vector<double>, "vectors">,
+                        tapeout::ListIn<tapeout::Matrix<double, 2>, "blocks", 4>,
+                        tapeout::ListIn<tapeout::Vector<double, K>, "rows", N>) {}
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Lists, compute)>;
+};
+
+template <std::size_t N>
+struct ComputedLength {
+    static void compute(tapeout::ListIn<double, "bins", N / 2 + 1>) {}
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ComputedLength, compute)>;
+};
+
+template <std::size_t N>
+struct ChangingList {
+    using Input = std::conditional_t<N == 2, tapeout::ListIn<double, "xs">, tapeout::In<double, "xs">>;
+    static void compute(Input) {}
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, ChangingList, compute)>;
+};
+
 template <std::size_t N>
 struct ChangingRank {
     using Input = std::conditional_t<N == 2, tapeout::Matrix<double, N, 2>, tapeout::Vector<double, N>>;
@@ -138,6 +160,10 @@ TAPEOUT_TYPE(registry_fixture::DynamicEventOutput, "registry_test.cpp");
 TAPEOUT_TEMPLATE(registry_fixture::MissingShapes, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(registry_fixture::ComputedOutput, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(registry_fixture::ComputedInput, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
+TAPEOUT_TEMPLATE(registry_fixture::Lists, "registry_test.cpp", tapeout::Nttp<std::size_t, "n", 0, 4>,
+                 tapeout::Nttp<std::size_t, "k">);
+TAPEOUT_TEMPLATE(registry_fixture::ComputedLength, "registry_test.cpp", tapeout::Nttp<std::size_t, "n", 2, 6>);
+TAPEOUT_TEMPLATE(registry_fixture::ChangingList, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TEMPLATE(registry_fixture::ChangingRank, "registry_test.cpp", tapeout::Nttp<std::size_t, "n">);
 TAPEOUT_TYPE(registry_fixture::TwoDynamicOutputs, "registry_test.cpp");
 TAPEOUT_TYPE(registry_fixture::Seed, "registry_test.cpp");
@@ -216,6 +242,45 @@ TEST_CASE("the first of two dynamic outputs is reported") {
     const auto result = tapeout::registry_json({&desc, 1});
     CHECK(result.error.find("left") != std::string::npos);
     CHECK(result.error.find("right") == std::string::npos);
+}
+
+TEST_CASE("the registry reports open, literal and inferred lengths for scalar and tensor lists") {
+    const auto desc = tapeout::describe_family<registry_fixture::Lists>();
+    const auto result = tapeout::registry_json({&desc, 1});
+    REQUIRE(result.error.empty());
+    const auto doc = nlohmann::json::parse(result.json);
+    const auto& node = doc.at("nodes").at(0);
+    const auto& ports = node.at("methods").at(0).at("ports");
+    for (int i : {0, 1, 2}) {
+        CHECK(ports.at(i).at("kind") == "aggregate_scalar");
+        CHECK_FALSE(ports.at(i).contains("dims"));
+        CHECK(ports.at(i + 3).at("kind") == "aggregate_tensor");
+    }
+    CHECK(ports.at(0).at("length").is_null());
+    CHECK(ports.at(1).at("length") == 0);
+    CHECK(ports.at(2).at("length") == "n");
+    CHECK(ports.at(3).at("length").is_null());
+    CHECK(ports.at(3).at("dims") == nlohmann::json::array({nullptr}));
+    CHECK(ports.at(4).at("length") == 4);
+    CHECK(ports.at(4).at("ndim") == 2);
+    CHECK(ports.at(4).at("dims") == nlohmann::json::array({2, nullptr}));
+    CHECK(ports.at(5).at("length") == "n");
+    CHECK(ports.at(5).at("dims") == nlohmann::json::array({"k"}));
+    CHECK(node.at("nttp_params").at(0).at("source") == "inferred");
+    CHECK(node.at("nttp_params").at(1).at("source") == "inferred");
+}
+
+TEST_CASE("a list length cannot require solving an expression for a template parameter") {
+    const auto desc = tapeout::describe_family<registry_fixture::ComputedLength>();
+    const auto result = tapeout::registry_json({&desc, 1});
+    CHECK(result.json.empty());
+    CHECK(result.error.find("port 'bins' length has an unrepresentable dependency") != std::string::npos);
+}
+
+TEST_CASE("a list cannot become a single input across specializations") {
+    const auto desc = tapeout::describe_family<registry_fixture::ChangingList>();
+    const auto result = tapeout::registry_json({&desc, 1});
+    CHECK(result.error.find("port 'xs' interface varies") != std::string::npos);
 }
 
 TEST_CASE("a tensor port must keep its rank across specializations") {

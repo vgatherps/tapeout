@@ -64,6 +64,8 @@ std::string_view port_kind_name(PortKind kind) {
     switch (kind) {
         case PortKind::scalar: return "scalar";
         case PortKind::tensor: return "tensor";
+        case PortKind::aggregate_scalar: return "aggregate_scalar";
+        case PortKind::aggregate_tensor: return "aggregate_tensor";
         case PortKind::event_payload: return "event_payload";
         case PortKind::event_tensor_payload: return "event_tensor_payload";
         case PortKind::event: return "event";
@@ -177,6 +179,12 @@ Json to_json(const PortTypeArgDesc& arg) {
         arg);
 }
 
+Json to_json(const PortDimDesc& dim) {
+    if (const auto* param = std::get_if<PortTypeArgParam>(&dim)) return Json(param->name);
+    const auto size = std::get<std::size_t>(dim);
+    return size == std::dynamic_extent ? Json(nullptr) : Json(size);
+}
+
 Json to_json(const PortDesc& port) {
     Json obj{
         {"name", port.name},
@@ -191,18 +199,12 @@ Json to_json(const PortDesc& port) {
         }
         obj["type_args"] = std::move(args);
     }
+    if (port.length) obj["length"] = to_json(*port.length);
     if (!port.dims.empty()) {
         obj["ndim"] = port.dims.size();
         if (!port.shape_fn.empty()) obj["shape_fn"] = port.shape_fn;
         Json dims = Json::array();
-        for (const auto& dim : port.dims) {
-            if (const auto* param = std::get_if<PortTypeArgParam>(&dim)) {
-                dims.push_back(param->name);
-            } else {
-                const auto size = std::get<std::size_t>(dim);
-                dims.push_back(size == std::dynamic_extent ? Json(nullptr) : Json(size));
-            }
-        }
+        for (const auto& dim : port.dims) dims.push_back(to_json(dim));
         obj["dims"] = std::move(dims);
     }
     if (port.ephemeral) {

@@ -8,8 +8,11 @@
 #include <cassert>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
+#include <new>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -112,15 +115,23 @@ private:
     T& value_;
 };
 
+template <std::size_t Rank>
+struct ListTensor {
+    std::uint32_t offset;
+    std::uint32_t dims[Rank];
+};
+
 template <class T>
 struct TensorTraits {
     using element = T;
+    using list_entry = std::uint32_t;
 };
 
 template <class T, std::size_t N>
 struct TensorTraits<Vector<T, N>> {
     using element = T;
     using read_view = Vector<const T, N>;
+    using list_entry = ListTensor<1>;
     static constexpr std::array extents{N};
     static constexpr bool matrix = false;
 };
@@ -129,6 +140,7 @@ template <class T, std::size_t R, std::size_t C>
 struct TensorTraits<Matrix<T, R, C>> {
     using element = T;
     using read_view = Matrix<const T, R, C>;
+    using list_entry = ListTensor<2>;
     static constexpr std::array extents{R, C};
     static constexpr bool matrix = true;
 };
@@ -324,6 +336,84 @@ public:
 
     template <detail::FixedTensorFor<T> U>
     constexpr In(const In<U, Name>& arg) noexcept : detail::ReadPort<T>(arg) {}
+};
+
+// The table holds byte offsets from the board and, for tensors, every member's full shape.
+// Like an In, the list and its members are borrowed only for the duration of the call.
+template <class T, detail::FixedString Name, std::size_t N = std::dynamic_extent>
+class ListIn {
+    using Member = In<T, Name>;
+    using Traits = detail::TensorTraits<T>;
+    using Element = typename Traits::element;
+    using Entry = typename Traits::list_entry;
+
+    const void* base_;
+    std::span<const Entry, N> table_;
+
+    template <class, detail::FixedString, std::size_t>
+    friend class ListIn;
+
+    const Entry& entry(std::size_t i) const noexcept {
+        assert(i < size());
+        return table_[i];
+    }
+
+    const Element* address(std::uint32_t offset) const noexcept {
+        auto* bytes = static_cast<const std::byte*>(base_) + offset;
+        return std::launder(reinterpret_cast<const Element*>(bytes));
+    }
+
+    struct Iterator {
+        const ListIn* list;
+        std::size_t i;
+
+        Member operator*() const noexcept { return (*list)[i]; }
+        Iterator& operator++() noexcept { ++i; return *this; }
+        bool operator==(const Iterator&) const = default;
+    };
+
+public:
+    static constexpr auto port_name = Member::port_name;
+
+    constexpr explicit ListIn(const void* base, const Entry* table) noexcept requires (N != std::dynamic_extent)
+        : base_(base), table_(table, N) {}
+    template <std::size_t M>
+        requires (N == std::dynamic_extent && M != std::dynamic_extent)
+    constexpr ListIn(const ListIn<T, Name, M>& arg) noexcept : base_(arg.base_), table_(arg.table_) {}
+    constexpr ListIn(const ListIn&) = default;
+    ListIn& operator=(const ListIn&) = delete;
+
+    constexpr std::size_t size() const noexcept { return table_.size(); }
+    constexpr bool empty() const noexcept { return table_.empty(); }
+
+    const T& operator[](std::size_t i) const noexcept requires (!detail::Tensor<T> && detail::always_loadable_v<T>) {
+        return *address(entry(i));
+    }
+    const T* valid_ref(std::size_t i) const noexcept requires (!detail::Tensor<T>) {
+        const T* value = address(entry(i));
+        return Value<T>::is_valid(*value) ? value : nullptr;
+    }
+    bool is_valid(std::size_t i) const noexcept requires (!detail::Tensor<T>) { return valid_ref(i) != nullptr; }
+    std::optional<T> valid_copy(std::size_t i) const requires (!detail::Tensor<T> && std::is_copy_constructible_v<T>) {
+        if (const T* value = valid_ref(i)) return std::optional<T>(std::in_place, *value);
+        return std::nullopt;
+    }
+
+    Member operator[](std::size_t i) const noexcept requires detail::Tensor<T> {
+        const auto& member = entry(i);
+        const auto* data = address(member.offset);
+        if constexpr (std::constructible_from<Member, const Element*>) {
+            return Member{data};
+        } else if constexpr (!Traits::matrix || Traits::extents[1] != std::dynamic_extent) {
+            return Member{data, member.dims[0]};
+        } else if constexpr (Traits::extents[0] != std::dynamic_extent) {
+            return Member{data, member.dims[1]};
+        } else {
+            return Member{data, member.dims[0], member.dims[1]};
+        }
+    }
+    Iterator begin() const noexcept requires detail::Tensor<T> { return {this, 0}; }
+    Iterator end() const noexcept requires detail::Tensor<T> { return {this, size()}; }
 };
 
 template <class T, detail::FixedString Name>

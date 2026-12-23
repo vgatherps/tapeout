@@ -17,7 +17,9 @@ from pydantic import (
     ConfigDict,
     Field,
     PlainSerializer,
+    SerializerFunctionWrapHandler,
     ValidationError,
+    model_serializer,
     model_validator,
 )
 
@@ -428,6 +430,7 @@ class PortSpec(BaseModel):
     type_args: _OptSeq[TypeArgSpec] = ()
     ndim: int | None = None
     dims: _Seq[int | str | None] | None = None
+    length: int | str | None = None
     shape_fn: _NonEmptyStr | None = None
     ephemeral: bool = False
     immutable: bool = False
@@ -447,6 +450,13 @@ class PortSpec(BaseModel):
     @property
     def is_aggregate(self) -> bool:
         return self.kind in _AGGREGATE_PORT_KINDS
+
+    @model_serializer(mode="wrap")
+    def _serialize_port(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        fields: dict[str, Any] = handler(self)
+        if not self.is_aggregate:
+            fields.pop("length", None)
+        return fields
 
     @model_validator(mode="after")
     def _check_port(self) -> PortSpec:
@@ -476,6 +486,13 @@ class PortSpec(BaseModel):
                 )
             if self.ephemeral:
                 raise ValueError(f"port {self.name!r} cannot be both ephemeral and immutable")
+
+        if not self.is_aggregate and "length" in self.model_fields_set:
+            raise ValueError(f"non-aggregate port {self.name!r} must not declare 'length'")
+        if self.length == "":
+            raise ValueError(f"port {self.name!r} length symbolic name is empty")
+        if isinstance(self.length, int) and self.length < 0:
+            raise ValueError(f"port {self.name!r} length must be >= 0, got {self.length!r}")
 
         if self.shape_fn is not None:
             if self.access != "write" or not self.is_tensor:
@@ -756,6 +773,22 @@ class NodeSpec(BaseModel):
             declared_nttp[np_spec.name] = np_spec
 
         bound_by_inputs: set[str] = set()
+
+        def bind_size(port: PortSpec, field: str, name: str) -> None:
+            ref_np = declared_nttp.get(name)
+            if ref_np is None:
+                raise ValueError(
+                    f"node {self.name!r} port {port.name!r} {field} references "
+                    f"unknown nttp_param {name!r}"
+                )
+            if ref_np.type not in ("u64", "i64"):
+                raise ValueError(
+                    f"node {self.name!r} port {port.name!r} {field} symbolic size {name!r} "
+                    f"requires integer nttp_param (u64/i64), got {ref_np.type!r}"
+                )
+            if port.access == "read":
+                bound_by_inputs.add(name)
+
         for p in ports_by_name.values():
             if p.is_param:
                 continue
@@ -768,23 +801,12 @@ class NodeSpec(BaseModel):
                         )
                     if p.access == "read":
                         bound_by_inputs.add(arg.value)
+            if isinstance(p.length, str):
+                bind_size(p, "length", p.length)
             if p.dims is not None:
                 for idx, dim in enumerate(p.dims):
                     if isinstance(dim, str):
-                        ref_np = declared_nttp.get(dim)
-                        if ref_np is None:
-                            raise ValueError(
-                                f"node {self.name!r} port {p.name!r} dims[{idx}] references "
-                                f"unknown nttp_param {dim!r}"
-                            )
-                        if ref_np.type not in ("u64", "i64"):
-                            raise ValueError(
-                                f"node {self.name!r} port {p.name!r} dims[{idx}] symbolic dim "
-                                f"{dim!r} requires integer nttp_param (u64/i64), got "
-                                f"{ref_np.type!r}"
-                            )
-                        if p.access == "read":
-                            bound_by_inputs.add(dim)
+                        bind_size(p, f"dims[{idx}]", dim)
 
         normalized_nttp: list[NttpParamSpec] = []
         for np_spec in self.nttp_params:

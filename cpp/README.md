@@ -32,6 +32,8 @@ Use [`Vector` or `Matrix`](include/tapeout/tensor.hpp) to index a flat buffer wi
 
 In a node, write `In<Vector<double, 4>, "x">` without `const`. `In` and `EventIn` make the elements read-only. Use `valid_ref(i)` or `valid_ref(r, c)` to get a pointer or null. Direct reads require an always-loadable element type. `Out` writes the original buffer and leaves untouched elements alone. `invalidate()` marks every element invalid. See the [port tests](tests/tensor_port_test.cpp).
 
+To read several inputs on one port, declare `ListIn<double, "prices"> prices`. Check `prices.is_valid(i)` before adding `prices[i]` to a sum. `ListIn<Vector<double>, "rows", N>` takes exactly `N` vectors. Each `rows[i]` is an `In<Vector<double>, "rows">` with its own size. You can loop over tensor lists with `for (auto row : rows)`. Both kinds can be empty. See the [list examples](tests/port_test.cpp).
+
 `EventOut<Vector<double, N>, "bar"> bar` writes the same way as `Out`. Call `bar.trigger()` when the vector is ready for downstream event handlers. Ordinary inputs can read the latest values even when `bar` hasn't fired. Cleanup clears the flag and keeps the values.
 
 For a [complete tensor node](../CONTRIBUTING.md#tensor-ports), see the contributor guide. If you use Eigen, include [tapeout/eigen.hpp](include/tapeout/eigen.hpp) to map a view or port without copying it. `tapeout::as_eigen(m.row(r))` preserves the row stride. See the [Eigen tests](tests/eigen_test.cpp).

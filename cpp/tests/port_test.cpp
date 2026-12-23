@@ -1,8 +1,11 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include <tapeout/detail/verify_node.hpp>
 #include <tapeout/port.hpp>
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -196,6 +199,114 @@ static_assert(!CanBorrowTemporary<tapeout::In<double, "input">>);
 static_assert(!CanBorrowTemporary<const tapeout::EventIn<float, "event">>);
 static_assert(!CanBorrowTemporary<tapeout::In<SmallPoint, "point">>);
 static_assert(!CanBorrowTemporary<tapeout::Param<Settings, "settings">>);
+
+template <class P>
+concept CanIndex = requires(const P& p) { p[0]; };
+template <class P>
+concept CanCopyMember = requires(const P& p) { p.valid_copy(0); };
+template <class P>
+concept CanIterate = requires(const P& p) { p.begin(); p.end(); };
+
+using Prices = tapeout::ListIn<double, "prices">;
+using ThreePrices = tapeout::ListIn<double, "prices", 3>;
+using Vectors = tapeout::ListIn<tapeout::Vector<double>, "xs">;
+using TwoVectors = tapeout::ListIn<tapeout::Vector<double>, "xs", 2>;
+
+static_assert(sizeof(ThreePrices) == 2 * sizeof(void*));
+static_assert(sizeof(TwoVectors) == 2 * sizeof(void*));
+static_assert(std::is_trivially_copyable_v<ThreePrices> && std::is_trivially_copyable_v<Prices>);
+static_assert(std::is_trivially_copyable_v<TwoVectors> && std::is_trivially_copyable_v<Vectors>);
+static_assert(!std::is_copy_assignable_v<ThreePrices> && !std::is_copy_assignable_v<Prices>);
+static_assert(!std::is_copy_assignable_v<TwoVectors> && !std::is_copy_assignable_v<Vectors>);
+static_assert(!CanIterate<Prices> && !CanIndex<tapeout::ListIn<MoveOnly, "xs">>);
+static_assert(!CanCopyMember<tapeout::ListIn<MoveOnly, "xs">> && !CanCopyMember<Vectors>);
+static_assert(std::is_same_v<decltype(std::declval<Prices>()[0]), const double&>);
+static_assert(std::is_same_v<decltype(std::declval<Vectors>()[0]), tapeout::In<tapeout::Vector<double>, "xs">>);
+static_assert(tapeout::detail::port_matches<ThreePrices, Prices>);
+static_assert(tapeout::detail::port_matches<TwoVectors, Vectors>);
+static_assert(!tapeout::detail::port_matches<ThreePrices, tapeout::ListIn<double, "prices", 4>>);
+static_assert(!tapeout::detail::port_matches<Prices, ThreePrices>);
+
+TEST_CASE("a scalar list sums valid members and skips NaN") {
+    struct Board { double first, missing, last; };
+    Board b{1, tapeout::Value<double>::invalid(), 5};
+    constexpr std::uint32_t offsets[]{offsetof(Board, first), offsetof(Board, missing), offsetof(Board, last)};
+    const Prices prices = ThreePrices{&b, offsets};
+    double total = 0;
+    for (std::size_t i = 0; i < prices.size(); ++i) {
+        if (prices.is_valid(i)) total += prices[i];
+    }
+    CHECK(total == 6);
+    CHECK(prices.valid_ref(2) == &b.last);
+    CHECK_FALSE(prices.valid_copy(1));
+    const auto copy = prices.valid_copy(0);
+    b.first = 9;
+    CHECK(copy == 1);
+    CHECK(prices[0] == 9);
+}
+
+TEST_CASE("fixed and open scalar lists accept one member or none") {
+    static constexpr double value = 7;
+    static constexpr std::uint32_t at[]{0};
+    constexpr tapeout::ListIn<double, "prices", 1> one{&value, at};
+    constexpr tapeout::ListIn<double, "prices", 0> none{&value, nullptr};
+    static_assert(one.size() == 1 && !one.empty() && none.empty() && none.size() == 0);
+    const Prices open = one;
+    const Prices empty = none;
+    CHECK(one[0] == 7);
+    REQUIRE(open.size() == 1);
+    CHECK(open[0] == 7);
+    CHECK(empty.empty());
+}
+
+TEST_CASE("a scalar list borrows non-copyable members through valid_ref") {
+    MoveOnly value{std::make_unique<int>(8)};
+    constexpr std::uint32_t at[]{0};
+    const tapeout::ListIn<MoveOnly, "xs", 1> xs{&value, at};
+    CHECK(xs.valid_ref(0) == &value);
+    value.value.reset();
+    CHECK(xs.valid_ref(0) == nullptr);
+}
+
+TEST_CASE("a vector list preserves each member's length and validity during iteration") {
+    struct Board { double a[2], b[3]; };
+    Board board{{1, 2}, {3, tapeout::Value<double>::invalid(), 5}};
+    constexpr tapeout::detail::ListTensor<1> at[]{{offsetof(Board, a), {2}}, {offsetof(Board, b), {3}}};
+    const Vectors xs = TwoVectors{&board, at};
+    REQUIRE(xs.size() == 2);
+    CHECK(xs[0].size() == 2);
+    CHECK(xs[1].size() == 3);
+    CHECK_FALSE(xs[1].is_valid(1));
+    double sum = 0;
+    for (auto x : xs) sum += x[x.size() - 1];
+    CHECK(sum == 7);
+    const tapeout::ListIn<tapeout::Vector<double, 2>, "xs", 1> first{&board, at};
+    CHECK(first[0][1] == 2);
+}
+
+TEST_CASE("fixed and open tensor lists can be empty") {
+    double board = 0;
+    const tapeout::ListIn<tapeout::Vector<double>, "xs", 0> none{&board, nullptr};
+    const Vectors open = none;
+    CHECK(none.empty());
+    CHECK(open.begin() == open.end());
+}
+
+TEST_CASE("a matrix list fixes two rows but keeps each column count") {
+    struct Board { double a[4], b[6]; };
+    Board board{{1, 2, 3, 4}, {5, 6, 7, 8, 9, 10}};
+    constexpr tapeout::detail::ListTensor<2> at[]{{offsetof(Board, a), {2, 2}}, {offsetof(Board, b), {2, 3}}};
+    using Rows = tapeout::Matrix<double, 2>;
+    const tapeout::ListIn<Rows, "m"> m = tapeout::ListIn<Rows, "m", 2>{&board, at};
+    CHECK(m[0].cols() == 2);
+    CHECK(m[1].cols() == 3);
+    CHECK(m[0](1, 1) == 4);
+    CHECK(m[1](1, 2) == 10);
+    const tapeout::ListIn<tapeout::Matrix<double>, "m", 2> dynamic{&board, at};
+    CHECK(dynamic[1](1, 2) == 10);
+    const tapeout::ListIn<tapeout::Matrix<double, std::dynamic_extent, 3>, "m", 1> cols{&board, at + 1};
+    CHECK(cols[0].rows() == 2);
+}
 
 TEST_CASE("temporary ports can copy a snapshot or borrow external storage") {
     double number = 3.0;
