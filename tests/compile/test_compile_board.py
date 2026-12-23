@@ -85,6 +85,38 @@ def check_transcript(
             assert reply == {"status": "ok", **expected}, cmd
 
 
+def test_mapped_factories_on_the_server(tmp_path: Path) -> None:
+    m = import_generated_basic_module(tmp_path, "_tapeout_mapped_basic")
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (2,))
+        offset = m.F64.external("offset")
+        tick = m.Unit.external("tick")
+        counts = m.Counter.map(trigger=tick, new_value=x, initial=0)
+        total = m.Add.map(a=x, b=counts)
+        pair = m.Interleaved.map(m.Add.map(a=total, b=offset))
+        g.add_output("negated", pair.negated)
+        g.add_output("doubled", pair.doubled)
+        matrix = m.F64.external_tensor("matrix", (2, 2))
+        shifted = m.Add.map(a=offset, b=matrix)
+        assert shifted.shape == (2, 2)
+        g.add_output("shifted", shifted)
+
+    board = compile_board(g, load_registry_schema(REGISTRY_PATH))
+    check_transcript(
+        build_server(tmp_path, board),
+        ({"cmd": "set_external", "name": "x", "value": [2, 5]}, {}),
+        ({"cmd": "set_external", "name": "offset", "value": 3}, {}),
+        ({"cmd": "set_external", "name": "matrix", "value": [1, 2, 4, 8]}, {}),
+        ({"cmd": "call"}, {}),
+        ({"cmd": "get_output", "name": "shifted"}, {"data": [4, 5, 7, 11]}),
+        ({"cmd": "get_output", "name": "negated"}, {"data": [-7, -13]}),
+        ({"cmd": "set_external", "name": "tick", "value": None}, {}),
+        ({"cmd": "call"}, {}),
+        ({"cmd": "get_output", "name": "doubled"}, {"data": [16, 28]}),
+        params=export_params_json(g),
+    )
+
+
 def test_end_to_end_generated_dsl_to_compiled_board_live_and_wire(tmp_path: Path) -> None:
     """Named groups, event flags and retained payloads with both forms of runtime parameters."""
     m = import_generated_basic_module(tmp_path, "_tapeout_e2e_basic")

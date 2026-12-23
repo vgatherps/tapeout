@@ -34,6 +34,27 @@ For a commutative operator, convert literals first, then call `a, b = tapeout.or
 
 [Codegen tests](../../../tests/test_codegen.py) cover the [C++ dump](../../../cpp/tests/golden/basic_registry.json), hand-written registries and generated factories. [Magic method tests](../../../tests/test_magic_spec.py) show how to add operators.
 
+## Mapping a scalar node
+
+Call `.map()` with at least one vector or matrix to run a scalar node once per element:
+
+```python
+with Graph() as g:
+    prices = F64.external_tensor("prices", (32,))
+    offset = F64.external("offset")
+    adjusted = Add.map(a=prices, b=offset)
+    pair = Interleaved.map(adjusted)
+    g.add_output("doubled", pair.doubled)
+```
+
+All tensor inputs must have exactly the same shape. Each output is a tensor of that shape. Scalar inputs, runtime parameters and template arguments are shared. In the example, every price gets the same offset.
+
+Each element has its own state. A tensor event fires once for the whole tensor and runs the handler for each element in order. A scalar event runs every handler instance with the same payload. The graph still contains just one node per `.map()` call. See the [board test](../../../tests/compile/test_compile_board.py).
+
+Because it is one node, an update to any input runs the method for every element. If only `x` changes in `gather([x, y])`, the element for `y` runs again too. A node that keeps history should update it in an event handler, not in `compute`.
+
+Only nodes with at least one input and one output can have `.map()`. Tensor or list ports, event outputs, `ConstOut` and cleanup methods rule it out.
+
 ## Tensor output shapes
 
 The generated module imports the functions named in [the node's `tapeout_shapes`](../../../cpp/README.md). For `Repeat` with input `x` of length `N`, `my_shapes.py` can define:

@@ -18,6 +18,7 @@ from tapeout.codegen.registry import (
     validate_python_bindings,
 )
 from tapeout.codegen.runtime import _transitive_type_contracts
+from tapeout.registry import map_error
 from tapeout.registry.contracts import _semantic_wire
 
 
@@ -95,6 +96,83 @@ def add_shape_imports(
         module, function = path.rsplit(".", 1)
         header.append(f"from {module} import {function} as {alias}")
     return aliases
+
+
+def _signature(args: list[str], config: dict[str, str]) -> list[str]:
+    lines = [f"    {arg}," for arg in args]
+    lines.extend(f"    {name}: {annotation}," for name, annotation in config.items())
+    lines.insert(1 if len(lines) == 1 else 0, "    *,")
+    return [*lines, "    graph: _to.Graph | None = None,"]
+
+
+def _map_block(
+    node: NodeSpec,
+    ports: ResolvedNodePorts,
+    names: dict[str, str],
+    checks: list[str],
+    config_args: dict[str, str],
+    use_family: bool,
+) -> str:
+    inputs = (*ports.scalar_inputs, *ports.event_inputs)
+    elements = {names[p.type] for p in (*inputs, *ports.outputs)}
+    shape = "D"
+    while shape in elements or shape in config_args.values():
+        shape += "_"
+    dim = f"{shape}: _to_b.tuple[_to_b.int, ...]"
+    lines: list[str] = []
+    if len(ports.outputs) > 1:
+        cls = f"_to_Mapped_{node.name}"
+        lines.append(f"class {cls}[{dim}](_to_rt.MappedOutputs[{shape}]):")
+        for out in ports.outputs:
+            elem = names[out.type]
+            lines.extend([
+                "",
+                "    @_to_b.property",
+                f"    def {out.name}(self) -> _to.Tensor[{elem}, {shape}]:",
+                f"        return self._cached_tensor({out.name!r}, {elem}, self._map_shape)",
+            ])
+        lines.extend(["", ""])
+        result = f"{cls}[{shape}]"
+        wrap = f"{cls}(_to_g, _to_nid, _to_shape)"
+    else:
+        out = ports.outputs[0]
+        elem = names[out.type]
+        result = f"_to.Tensor[{elem}, {shape}]"
+        wrap = f"_to_rt.output_tensor(_to_g, _to_nid, {out.name!r}, {elem}, _to_shape)"
+
+    args = []
+    for p in inputs:
+        elem = names[p.type]
+        scalar = _output_type(p, elem)
+        link = ", _to.Event" if p.is_event else ""
+        args.append(f"{p.name}: {scalar} | _to.Tensor[{elem}, {shape}{link}]")
+    outputs = (
+        _format_literal(tuple(p.name for p in ports.outputs), indent=8)
+        if use_family else f"_to_OUTPUT_TYPES_{node.name}"
+    )
+    lines.extend([
+        f"def _to_map_{node.name}[{dim}](",
+        *_signature(args, config_args),
+        f") -> {result}:",
+        "    _to_g, _to_nid, _to_shape = _to_rt.map_call(",
+        f"        graph, _to_NODE_CONTRACTS_{node.name}, _to_TYPE_SPECS,",
+        f"        {outputs},",
+        *(f"        {check}," for check in checks),
+    ])
+    if ports.explicit_nttp_params:
+        lines.append("        nttp=(")
+        for spec in ports.explicit_nttp_params:
+            expected = spec.python_struct_name if spec.is_struct else repr(spec.type)
+            lines.append(f"            ({spec.name!r}, {spec.name}, {expected}),")
+        lines.append("        ),")
+    if node.params is not None:
+        name = ports.param_port_name
+        expected = (
+            node.params.python_struct_name if node.params.is_struct else repr(node.params.type)
+        )
+        lines.append(f"        param=({name!r}, {name}, {expected}),")
+    lines.extend(["    )", f"    return {wrap}"])
+    return "\n".join(lines)
 
 
 def render_node_block(
@@ -184,18 +262,17 @@ def render_node_block(
         arg_params.append(f"{p.name}: {annotation}")
     for p in ports.event_inputs:
         arg_params.append(f"{p.name}: {type_py_names[p.type]}[_to.Event]")
-    for np_spec in ports.explicit_nttp_params:
-        if np_spec.is_struct:
-            arg_params.append(f"{np_spec.name}: {np_spec.python_struct_name}")
-        else:
-            arg_params.append(f"{np_spec.name}: {PARAM_PYTHON_TYPE[np_spec.type]}")
+    config_args = {
+        spec.name: spec.python_struct_name if spec.is_struct else PARAM_PYTHON_TYPE[spec.type]
+        for spec in ports.explicit_nttp_params
+    }
     if node.params is not None:
         if ports.param_port_name is None:
             raise ValueError(f"node '{node.name}' params missing resolved param_port_name")
-        if node.params.is_struct:
-            arg_params.append(f"{ports.param_port_name}: {node.params.python_struct_name}")
-        else:
-            arg_params.append(f"{ports.param_port_name}: {PARAM_PYTHON_TYPE[node.params.type]}")
+        config_args[ports.param_port_name] = (
+            node.params.python_struct_name
+            if node.params.is_struct else PARAM_PYTHON_TYPE[node.params.type]
+        )
 
     if len(ports.outputs) == 0:
         ret_type = "_to.NodeOutputs"
@@ -207,21 +284,9 @@ def render_node_block(
 
     exports.append(node.name)
     doc_block = _node_docstring_block(node, ports)
-    if len(arg_params) == 1:
-        sig_lines = [
-            f"    {arg_params[0]},",
-            "    *,",
-            "    graph: _to.Graph | None = None,",
-        ]
-    else:
-        sig_lines = [
-            "    *,",
-            *(f"    {sp}," for sp in arg_params),
-            "    graph: _to.Graph | None = None,",
-        ]
     fn_lines = [
         f"def {node.name}(",
-        *sig_lines,
+        *_signature(arg_params, config_args),
         f") -> {ret_type}:",
         doc_block,
     ]
@@ -236,6 +301,9 @@ def render_node_block(
         checks.append(f"({p.name!r}, {p.name}, {type_py_names[p.type]}, False)")
     for p in ports.event_inputs:
         checks.append(f"({p.name!r}, {p.name}, {type_py_names[p.type]}, True)")
+    if map_error(node) is None:
+        blocks.append(_map_block(node, ports, type_py_names, checks, config_args, use_family))
+        fn_lines.insert(0, f"@_to_rt.mappable(_to_map_{node.name})")
     tensor_checks: list[str] = [
         f"({p.name!r}, {p.name}, {type_py_names[p.type]}, {p.is_event})"
         for p in tensors
@@ -498,7 +566,8 @@ def generate_nodes_code(
     ]
 
     if any(
-        len(ports.outputs) > 1
+        map_error(node) is None
+        or len(ports.outputs) > 1
         or any(p.is_aggregate for p in (*ports.scalar_inputs, *ports.tensor_inputs))
         or any(p.is_tensor for p in ports.outputs)
         or any(p.is_event and p.ndim is None and p.dims is None for p in ports.tensor_inputs)
