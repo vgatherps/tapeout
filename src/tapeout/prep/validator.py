@@ -851,12 +851,6 @@ class _GraphValidator:
                 for idx, link in enumerate(links)
             ]
         for pname, tspecs in ports.aggregate_tensor_inputs.items():
-            if not tspecs:
-                raise GraphValidationError(
-                    f"aggregate_tensor port {pname!r} on {node.definition!r} must be non-empty",
-                    node_id=nid,
-                    port=pname,
-                )
             member_types: list[ValueType] = []
             member_shapes: list[tuple[int, ...]] = []
             for idx, tspec in enumerate(tspecs):

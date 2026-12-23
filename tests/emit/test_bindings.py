@@ -571,7 +571,7 @@ def test_duplicate_physical_method_is_not_a_second_instance() -> None:
 
 
 @pytest.mark.parametrize("kind", ["cleanup", "tensor", "aggregate_tensor"])
-def test_neutral_registry_features_without_a_native_call_form_are_rejected(kind: str) -> None:
+def test_native_calls_reject_cleanup_and_tensors_without_dimensions(kind: str) -> None:
     method: dict[str, Any] = {"name": "end", "kind": "cleanup"}
     if kind != "cleanup":
         port = {"name": "input", "access": "read", "type": "F64", "kind": kind}

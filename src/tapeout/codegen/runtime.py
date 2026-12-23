@@ -44,21 +44,30 @@ from tapeout.types.tensor import Tensor
 from tapeout.types.tensor import event_tensor as event_tensor
 
 
-def list_members(name: str, members: object) -> tuple[Any, ...]:
+def list_members(name: str, members: object, *, tensors: bool) -> tuple[Any, ...]:
     """Evaluate a lazy sequence once, before validating and wiring its edges."""
     if isinstance(members, Tensor):
-        hint = "; use list(x) for its elements" if members.ndim == 1 else ""
+        hint = "; use list(x) for its elements" if not tensors and members.ndim == 1 else ""
         raise TypeError(f"port {name!r} expected a sequence, got Tensor{hint}")
     if isinstance(members, (str, bytes)) or not isinstance(members, Sequence):
         raise TypeError(f"port {name!r} expected a sequence, got {type(members).__name__}")
     return tuple(members)
 
 
+def _check_tensor(name: str, value: Any, element: type[Any]) -> None:
+    if not isinstance(value, Tensor) or value.element_type is not element:
+        actual = (
+            f"Tensor[{value.element_type.type_name()}]"
+            if isinstance(value, Tensor) else type(value).__name__
+        )
+        raise TypeError(f"tensor port {name} expected Tensor[{element.__name__}], got {actual}")
+
+
 def validate_and_resolve_graph(
     graph: Graph | None,
     *checked_ports: tuple[str, Any, type[Edge[Any]], bool],
     tensor_ports: tuple[tuple[str, Any, type[ScalarFactory[Scalar[Value]]], bool], ...] = (),
-    list_ports: tuple[tuple[str, tuple[Any, ...], type[Edge[Any]]], ...] = (),
+    list_ports: tuple[tuple[str, Sequence[Any], type[Edge[Any]], bool], ...] = (),
 ) -> Graph:
     """Validate every node input edge (type, eventness, tensor element type, same-graph)."""
     if graph is not None and not isinstance(graph, Graph):
@@ -75,24 +84,17 @@ def validate_and_resolve_graph(
         edges.append(value)
 
     for port_name, value, expected_elem_cls, require_event in tensor_ports:
-        if not isinstance(value, Tensor):
-            raise TypeError(
-                f"tensor port {port_name!r} expected Tensor[{expected_elem_cls.__name__}], "
-                f"got {type(value).__name__}"
-            )
-        if value.element_type is not expected_elem_cls:
-            raise TypeError(
-                f"tensor port {port_name!r} expected Tensor[{expected_elem_cls.__name__}], "
-                f"got Tensor[{value.element_type.type_name()}]"
-            )
+        _check_tensor(repr(port_name), value, expected_elem_cls)
         if require_event:
             value._require_event(f"event port {port_name!r}")
         edges.append(value)
 
     inferred = ensure_same_graph(*edges) if edges else None
-    for name, members, expected_cls in list_ports:
+    for name, members, expected_cls, tensors in list_ports:
         for i, member in enumerate(members):
-            if not isinstance(member, expected_cls):
+            if tensors:
+                _check_tensor(f"{name}[{i}]", member, expected_cls)
+            elif not isinstance(member, expected_cls):
                 raise TypeError(
                     f"port {name}[{i}] expected {expected_cls.__name__}, "
                     f"got {type(member).__name__}"
@@ -395,6 +397,7 @@ def resolve_family_call(
     input_types: Mapping[str, ValueType],
     input_shapes: Mapping[str, tuple[int, ...] | None],
     aggregate_input_types: Mapping[str, Sequence[ValueType]] = {},
+    aggregate_input_shapes: Mapping[str, Sequence[tuple[int, ...]]] = {},
 ) -> ResolvedFamilyCall:
     """Run the unified template family resolver from generated node factories."""
     return resolve_node_family(
@@ -404,4 +407,5 @@ def resolve_family_call(
         input_shapes,
         types_by_name,
         aggregate_input_types=aggregate_input_types,
+        aggregate_input_shapes=aggregate_input_shapes,
     )

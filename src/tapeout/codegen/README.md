@@ -16,6 +16,8 @@ Generated factories take `Tensor1D[T]` for vectors and `Tensor2D[T]` for matrice
 
 For `ListIn<double, "values">`, pass a sequence of scalar edges such as `ListSum(values=[bid, ask, bid])`. To use every element of a vector `x`, pass `list(x)`. A template length in `ListIn<double, "values", N>` is inferred from the count, including zero. With no other edges, `ListSum(values=[])` needs `with Graph()` or `graph=g`. See the [list tests](../../../tests/emit/test_list_board.py).
 
+For `ListIn<Vector<double>, "tensors">`, pass a sequence of vectors, for example `ConcatTensors(tensors=[a, m[:, 1]])`. A `Matrix` list takes matrices instead. Open dimensions can differ between members. An empty list is valid, but cannot supply a missing template dimension or produce a zero-sized tensor. See the [tensor list tests](../../../tests/emit/test_tensor_lists.py).
+
 In a handwritten operator, use a registered `ConstOut` template node such as `ConstantF64(value, graph=graph)` or `ConstantF32(value, graph=graph)` from [`constant.hpp`](../../../cpp/include/tapeout/constant.hpp) (or any custom node declared with `TAPEOUT_TEMPLATE` and `tapeout::Nttp<T, Name>`) for fixed compile-time literals. The graph shares equal literals at the target precision and keeps `-0.0` separate from `0.0`. They have no runtime assignment.
 
 For a configurable constant, register `RuntimeConstantF64` or `RuntimeConstantF32` from [`constant.hpp`](../../../cpp/include/tapeout/constant.hpp). These are ordinary parameterized nodes. Two calls with the same default can [load different values](../prep/README.md#runtime-parameter-identity) on the same compiled board. Reuse the returned edge to share an assignment.
@@ -41,7 +43,14 @@ def repeated(inputs: dict[str, tuple[int, ...]], params: dict[str, int]) -> tupl
     return (2 * params["N"],)
 ```
 
-The factory passes `inputs` with a shape tuple for each tensor input, including events. `params` contains all explicit and inferred template arguments as Python numbers, booleans or dictionaries of fields. Runtime parameters aren't included.
+`inputs` contains a shape tuple for each tensor input, including events, and a tuple of member shapes for each list. It omits single scalar inputs. Three scalars give `((), (), ())`, two vectors might give `((2,), (3,))`, and an empty list gives `()`. Use `len(inputs["values"])` to count members. To [join vectors](../../../CONTRIBUTING.md#lists-of-inputs), add their lengths:
+
+```python
+def concat(inputs, params):
+    return (sum(n for (n,) in inputs["tensors"]),)
+```
+
+`params` contains all explicit and inferred template arguments as Python numbers, booleans or dictionaries of fields. Runtime parameters aren't included.
 
 Put `my_shapes.py` on `PYTHONPATH`. Don't name the module after the generated file: `my_nodes.shapes` can't be imported when `my_nodes.py` is a single file.
 

@@ -521,7 +521,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
             if method.kind == "cleanup":
                 raise ValueError(f"native boards do not support cleanup methods on {nodes[i].name}")
             for port in method.ports:
-                if port.kind == "aggregate_tensor" or (port.is_tensor and port.dims is None):
+                if port.is_tensor and port.dims is None:
                     raise ValueError(f"unsupported native port {port.name!r}: {port.kind}")
                 if port.is_param:
                     continue

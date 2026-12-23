@@ -38,6 +38,10 @@ Registered `ConstOut` nodes (such as `tapeout::ConstantF64` and `tapeout::Consta
 
 Use `ListIn<double, "values">` to read unrelated scalars without gathering them into a vector. For example, `ListSum(values=[a, x[1], book.price, a])` reads `a` twice. The [list tests](../../../tests/emit/test_list_board.py) also cover empty lists and event handlers.
 
+`ConcatTensors(tensors=[x, m[:, 1]])` reads a vector and a matrix column in place.
+Each member of a [tensor list](../../../tests/emit/test_tensor_lists.py) follows the
+same contiguity rules as a single input.
+
 Native nodes can read a whole external tensor, gather or node output without a copy.
 For example, `DotTensor(a=x, b=RollingTensor(x=x, window=100))` reads the current
 vector and its rolling sum. The vector length fixes the C++ node type. The window is
