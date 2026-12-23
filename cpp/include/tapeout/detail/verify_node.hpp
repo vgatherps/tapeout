@@ -35,9 +35,9 @@ struct methods_tuple<methods<Ms...>> {
     using type = std::tuple<Ms...>;
 };
 
-template <class Arg, class Declared>
+template <bool Matches>
 consteval bool verify_tensor_size() {
-    static_assert(tensor_size_matches<Arg, Declared>(),
+    static_assert(Matches,
                   "tapeout: tensor size in the graph differs from the size this port declares");
     return true;
 }
@@ -51,7 +51,29 @@ inline constexpr bool port_matches<ListIn<T, Name, N>, ListIn<T, Name>> = true;
 
 template <template <class, FixedString> class Port, FixedString Name, class Arg, class Declared>
     requires FixedTensorArgument<Arg, Declared>
-inline constexpr bool port_matches<Port<Arg, Name>, Port<Declared, Name>> = verify_tensor_size<Arg, Declared>();
+inline constexpr bool port_matches<Port<Arg, Name>, Port<Declared, Name>> =
+    verify_tensor_size<tensor_size_matches<Arg, Declared>()>();
+
+// Table is a pointer because Clang 18 can't match an array reference in the specialization below.
+template <class Port, auto Table>
+struct TensorListPort {};
+
+template <Tensor V, auto Table, std::size_t Count>
+consteval bool list_sizes_match() {
+    constexpr auto& sizes = TensorTraits<V>::extents;
+    for (std::size_t member = 0; member < Count; ++member) {
+        for (std::size_t i = 0; i < sizes.size(); ++i) {
+            if (sizes[i] != std::dynamic_extent && sizes[i] != Table[member].dims[i]) return false;
+        }
+    }
+    return true;
+}
+
+template <class Graph, std::size_t Count, auto Table, Tensor V, FixedString Name, std::size_t N>
+    requires std::is_same_v<typename TensorTraits<V>::list_entry, std::remove_cvref_t<decltype(Table[0])>>
+inline constexpr bool port_matches<TensorListPort<ListIn<Graph, Name, Count>, Table>, ListIn<V, Name, N>> =
+    verify_tensor_size<list_sizes_match<V, Table, Count>()>() &&
+    port_matches<ListIn<Graph, Name, Count>, ListIn<V, Name, N>>;
 
 template <class F>
 struct verify_sig {

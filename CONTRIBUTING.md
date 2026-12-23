@@ -208,6 +208,39 @@ The map shares the original storage and keeps fixed sizes in its type. Like `dat
 it requires an always-loadable input element type. See the [matrix product and row
 examples](cpp/tests/eigen_test.cpp). Other Tapeout headers don't need Eigen.
 
+### Lists of inputs
+
+Use `ListIn` to read several edges in order. For `ListSum(values=[bid, ask, bid])`,
+the node sees three prices, each with its own validity:
+
+```cpp
+static void compute(tapeout::ListIn<double, "values"> values, tapeout::Out<double, "out"> out) {
+    double total = 0;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (values.is_valid(i)) total += values[i];
+    }
+    out.set(total);
+}
+```
+
+`ConcatTensors(tensors=[x, m[:, 1]])` joins a vector and a matrix column. They can have
+different lengths. Each member must be contiguous, just like a single tensor input.
+
+```cpp
+static void compute(tapeout::ListIn<tapeout::Vector<double>, "tensors"> tensors,
+                    tapeout::Out<tapeout::Vector<double>, "out"> out) {
+    std::size_t next = 0;
+    for (auto tensor : tensors) {
+        for (double value : tensor.span()) out[next++] = value;
+    }
+}
+using tapeout_shapes = tapeout::shapes<tapeout::Shape<"out", "my_shapes.concat">>;
+```
+
+The [shape function](src/tapeout/codegen/README.md#tensor-output-shapes) adds up the lengths.
+For equal lengths, use `ListIn<Vector<double, K>, "tensors", N>`: Python infers `K` from
+each vector and `N` from the list. See [StackTensors](cpp/tests/nodes/lists.hpp).
+
 ### Templated node families and compile-time outputs
 
 Use `TAPEOUT_TEMPLATE` for a node or custom value with C++20 non-type template parameters.

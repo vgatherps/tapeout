@@ -161,21 +161,27 @@ def render_node_block(
         blocks.append("\n".join(cls_lines))
 
     scalars = [p for p in ports.scalar_inputs if not p.is_aggregate]
-    lists = [p for p in ports.scalar_inputs if p.is_aggregate]
+    tensors = [p for p in ports.tensor_inputs if not p.is_aggregate]
+    scalar_lists = [p for p in ports.scalar_inputs if p.is_aggregate]
+    tensor_lists = [p for p in ports.tensor_inputs if p.is_aggregate]
+    lists = scalar_lists + tensor_lists
     arg_params: list[str] = []
     for p in scalars:
         arg_params.append(f"{p.name}: {type_py_names[p.type]}")
-    for p in lists:
+    for p in scalar_lists:
         arg_params.append(f"{p.name}: _to_rt.Sequence[{type_py_names[p.type]}]")
     for p in ports.tensor_inputs:
         rank = p.ndim if p.dims is None else len(p.dims)
         elem = type_py_names[p.type]
         if rank is None:
             args = f"{elem}, _to_b.tuple[_to_b.int, ...], _to.Event" if p.is_event else elem
-            arg_params.append(f"{p.name}: _to.Tensor[{args}]")
+            annotation = f"_to.Tensor[{args}]"
         else:
             link = ", _to.Event" if p.is_event else ""
-            arg_params.append(f"{p.name}: _to.Tensor{rank}D[{elem}{link}]")
+            annotation = f"_to.Tensor{rank}D[{elem}{link}]"
+        if p.is_aggregate:
+            annotation = f"_to_rt.Sequence[{annotation}]"
+        arg_params.append(f"{p.name}: {annotation}")
     for p in ports.event_inputs:
         arg_params.append(f"{p.name}: {type_py_names[p.type]}[_to.Event]")
     for np_spec in ports.explicit_nttp_params:
@@ -221,7 +227,9 @@ def render_node_block(
     ]
 
     for p in lists:
-        fn_lines.append(f"    {p.name} = _to_rt.list_members({p.name!r}, {p.name})")
+        fn_lines.append(
+            f"    {p.name} = _to_rt.list_members({p.name!r}, {p.name}, tensors={p.is_tensor})"
+        )
 
     checks: list[str] = []
     for p in scalars:
@@ -230,7 +238,7 @@ def render_node_block(
         checks.append(f"({p.name!r}, {p.name}, {type_py_names[p.type]}, True)")
     tensor_checks: list[str] = [
         f"({p.name!r}, {p.name}, {type_py_names[p.type]}, {p.is_event})"
-        for p in ports.tensor_inputs
+        for p in tensors
     ]
     if checks or tensor_checks or lists:
         fn_lines.append("    _to_g = _to_rt.validate_and_resolve_graph(")
@@ -245,7 +253,9 @@ def render_node_block(
         if lists:
             fn_lines.append("        list_ports=(")
             for p in lists:
-                fn_lines.append(f"            ({p.name!r}, {p.name}, {type_py_names[p.type]}),")
+                fn_lines.append(
+                    f"            ({p.name!r}, {p.name}, {type_py_names[p.type]}, {p.is_tensor}),"
+                )
             fn_lines.append("        ),")
         fn_lines.append("    )")
     else:
@@ -277,9 +287,15 @@ def render_node_block(
         in_type_entries = [
             *(f"{p.name!r}: {p.name}.value_type" for p in scalars),
             *(f"{p.name!r}: {p.name}.value_type" for p in ports.event_inputs),
-            *(f"{p.name!r}: {p.name}.element_value_type" for p in ports.tensor_inputs),
+            *(f"{p.name!r}: {p.name}.element_value_type" for p in tensors),
         ]
-        in_shape_entries = [f"{p.name!r}: {p.name}.shape" for p in ports.tensor_inputs]
+        in_shape_entries = [f"{p.name!r}: {p.name}.shape" for p in tensors]
+        list_shape_entries = []
+        for p in tensor_lists:
+            fn_lines.append(
+                f"    _to_shapes_{p.name} = _to_b.tuple(_to_x.shape for _to_x in {p.name})"
+            )
+            list_shape_entries.append(f"{p.name!r}: _to_shapes_{p.name}")
 
         def _fmt_dict(entries: list[str]) -> list[str]:
             if not entries:
@@ -298,9 +314,16 @@ def render_node_block(
         )
         if lists:
             fn_lines.extend(_fmt_dict([
-                f"{p.name!r}: [_to_x.value_type for _to_x in {p.name}]" for p in lists
+                f"{p.name!r}: [_to_x.{'element_value_type' if p.is_tensor else 'value_type'} "
+                f"for _to_x in {p.name}]" for p in lists
             ]))
+        if tensor_lists:
+            fn_lines.extend(_fmt_dict(list_shape_entries))
         fn_lines.append("    )")
+        in_shape_entries.extend(list_shape_entries)
+        in_shape_entries.extend(
+            f"{p.name!r}: ((),) * _to_b.len({p.name})" for p in scalar_lists
+        )
 
     tensor_outputs = [p for p in ports.outputs if p.is_tensor]
     computed: list[str] = []
@@ -352,18 +375,23 @@ def render_node_block(
         for p in scalars:
             fn_lines.append(f"                ({p.name!r}, {p.name}._to_data),")
         fn_lines.append("            ),")
-    if lists:
-        fn_lines.append("            aggregate_inputs=(")
-        for p in lists:
+    for group, bucket, attr in (
+        (scalar_lists, "aggregate_inputs", "_to_data"),
+        (tensor_lists, "aggregate_tensor_inputs", "spec"),
+    ):
+        if not group:
+            continue
+        fn_lines.append(f"            {bucket}=(")
+        for p in group:
             fn_lines.append(
-                f"                ({p.name!r}, _to_b.tuple(_to_x._to_data for _to_x in {p.name})),"
+                f"                ({p.name!r}, _to_b.tuple(_to_x.{attr} for _to_x in {p.name})),"
             )
         fn_lines.append("            ),")
-    tensors = [p for p in ports.tensor_inputs if not p.is_event]
-    tensor_events = [p for p in ports.tensor_inputs if p.is_event]
-    if tensors:
+    plain_tensors = [p for p in tensors if not p.is_event]
+    tensor_events = [p for p in tensors if p.is_event]
+    if plain_tensors:
         fn_lines.append("            tensor_inputs=(")
-        for p in tensors:
+        for p in plain_tensors:
             fn_lines.append(f"                ({p.name!r}, {p.name}.spec),")
         fn_lines.append("            ),")
     if tensor_events:
@@ -471,7 +499,7 @@ def generate_nodes_code(
 
     if any(
         len(ports.outputs) > 1
-        or any(p.is_aggregate for p in ports.scalar_inputs)
+        or any(p.is_aggregate for p in (*ports.scalar_inputs, *ports.tensor_inputs))
         or any(p.is_tensor for p in ports.outputs)
         or any(p.is_event and p.ndim is None and p.dims is None for p in ports.tensor_inputs)
         or (node.params is not None and not node.params.is_struct)

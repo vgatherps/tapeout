@@ -384,8 +384,13 @@ def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, 
                     refs = source if isinstance(source, tuple) else (source,)
                     for j, ref in enumerate(refs):
                         name = f"{port.name}[{j}]" if port.is_aggregate else port.name
-                        if port.is_tensor and board.shape_of(ref) is None:
-                            raise ValueError(f"input {i}:{name} expects a tensor, got {ref}")
+                        if port.dims is not None:
+                            shape = board.shape_of(ref)
+                            if shape is None or len(shape) != len(port.dims):
+                                raise ValueError(
+                                    f"input {i}:{name} expects a tensor of rank {len(port.dims)}, "
+                                    f"got {ref} with shape {shape}"
+                                )
                         if board.type_of(ref, scalar=not port.is_tensor) != expected:
                             raise ValueError(
                                 f"input {i}:{name} expects {expected.format_display()}, got {ref}"
@@ -521,7 +526,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
             if method.kind == "cleanup":
                 raise ValueError(f"native boards do not support cleanup methods on {nodes[i].name}")
             for port in method.ports:
-                if port.kind == "aggregate_tensor" or (port.is_tensor and port.dims is None):
+                if port.is_tensor and port.dims is None:
                     raise ValueError(f"unsupported native port {port.name!r}: {port.kind}")
                 if port.is_param:
                     continue

@@ -190,6 +190,8 @@ class Render:
             for i, instance in spec.instances.items()
             for name, refs in instance.reads.items() if isinstance(refs, tuple)
         }
+        if any(refs and bound.shape_of(refs[0]) for refs in self.lists.values()):
+            self.headers.add("tapeout/port.hpp")
         # Erased exports, assignments and list offsets don't enforce the source type.
         projections: dict[tuple[ValueType, tuple[str, ...]], ValueType] = {}
         sources = (call.source for call in spec.calls.values() if isinstance(call, Copy))
@@ -275,14 +277,30 @@ class Render:
                             f'{expected_field_cpp}>(), "{fmsg}");'
                         )
 
-    def _port_wrapper_type(self, i: int, port: PortSpec) -> str:
+    def _port_wrapper_type(self, i: int, port: PortSpec, *, verify: bool = False) -> str:
         if port.is_param:
             params = self.bound.nodes[i].params
             assert params is not None
             return f'tapeout::Param<{cpp_type(params.cpp_type)}, "{port.name}">'
         t = self.types[self.bound.port_types[i, port.name]]
         if port.is_aggregate:
-            return f'tapeout::ListIn<{t}, "{port.name}", {len(self.lists[i, port.name])}>'
+            count = len(self.lists[i, port.name])
+            if port.is_tensor:
+                assert port.dims is not None
+                view = "Vector" if len(port.dims) == 1 else "Matrix"
+                args = [t]
+                for dim in port.dims:
+                    if isinstance(dim, str):
+                        size = self.bound.resolved_nttp_args[i][dim]
+                        assert isinstance(size, StructuralScalar)
+                        args.append(str(size.value))
+                    else:
+                        args.append("std::dynamic_extent" if dim is None else str(dim))
+                t = f"tapeout::{view}<{', '.join(args)}>"
+            wrapper = f'tapeout::ListIn<{t}, "{port.name}", {count}>'
+            if verify and port.is_tensor and count:
+                return f"tapeout::detail::TensorListPort<{wrapper}, list{i}_{port.name}>"
+            return wrapper
         if port.is_tensor:
             ref = (
                 Ref(OutputRef(i, port.name)) if port.access == "write"
@@ -342,7 +360,7 @@ class Render:
         for i, node in self.bound.nodes.items():
             inst_cpp = self._node_cpp_types[i]
             signatures = tuple(
-                ", ".join(self._port_wrapper_type(i, port) for port in method.ports)
+                ", ".join(self._port_wrapper_type(i, port, verify=True) for port in method.ports)
                 for method in node.methods
             )
             if (inst_cpp, signatures) in verified_insts:
@@ -461,25 +479,33 @@ class Render:
         self.members.extend(sorted(scalars))
         self.members.extend(buffers)
 
-    def _list_offset(self, ref: Ref) -> str:
+    def _list_entry(self, ref: Ref) -> str:
         ref = self.bound.resolve(ref)
         member = self._values[ref.base]
         root = self.bound.types[ref.base]
         path = ".".join(field_name(name, f"type {root!r}") for name in ref.fields)
         if ref.index is None:
-            return f"offsetof(Board, {member}{'.' + path if path else ''})"
-        t = self.cpp[ref.base]
-        offset = f"offsetof(Board, {member}) + {ref.index} * sizeof({t})"
-        return offset + (f" + offsetof({t}, {path})" if path else "")
+            offset = f"offsetof(Board, {member}{'.' + path if path else ''})"
+        else:
+            t = self.cpp[ref.base]
+            offset = f"offsetof(Board, {member}) + {ref.index} * sizeof({t})"
+            if path:
+                offset += f" + offsetof({t}, {path})"
+        shape = self.bound.shape_of(ref)
+        if shape is None:
+            return offset
+        return f"{{{offset}, {{{', '.join(map(str, shape))}}}}}"
 
     def list_tables(self) -> list[str]:
         tables = []
         for (i, name), refs in self.lists.items():
             if refs:
-                offsets = ", ".join(map(self._list_offset, refs))
-                tables.append(
-                    f"inline constexpr std::uint32_t list{i}_{name}[] = {{\n    {offsets}}};"
+                shape = self.bound.shape_of(refs[0])
+                entry = (
+                    f"tapeout::detail::ListTensor<{len(shape)}>" if shape else "std::uint32_t"
                 )
+                entries = ", ".join(map(self._list_entry, refs))
+                tables.append(f"inline constexpr {entry} list{i}_{name}[] = {{\n    {entries}}};")
         if not tables:
             return []
         return [

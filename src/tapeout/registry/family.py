@@ -200,7 +200,7 @@ def resolve_port_shape(
     out: list[int] = []
     for d in port.dims:
         if d is None:
-            return None
+            continue
         if isinstance(d, str):
             sv = resolved_nttp[d]
             if not isinstance(sv, StructuralScalar) or sv.kind not in ("u64", "i64"):
@@ -215,7 +215,7 @@ def resolve_port_shape(
             out.append(ival)
         else:
             out.append(d)
-    return tuple(out)
+    return tuple(out) if len(out) == len(port.dims) else None
 
 
 def check_output_shape(
