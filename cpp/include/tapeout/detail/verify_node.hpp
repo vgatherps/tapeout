@@ -54,24 +54,26 @@ template <template <class, FixedString> class Port, FixedString Name, class Arg,
 inline constexpr bool port_matches<Port<Arg, Name>, Port<Declared, Name>> =
     verify_tensor_size<tensor_size_matches<Arg, Declared>()>();
 
-template <class Port, auto& Table>
+// Table is a pointer because Clang 18 can't match an array reference in the specialization below.
+template <class Port, auto Table>
 struct TensorListPort {};
 
-template <Tensor V, auto& Table>
+template <Tensor V, auto Table, std::size_t Count>
 consteval bool list_sizes_match() {
     constexpr auto& sizes = TensorTraits<V>::extents;
-    for (const auto& entry : Table) {
+    for (std::size_t member = 0; member < Count; ++member) {
         for (std::size_t i = 0; i < sizes.size(); ++i) {
-            if (sizes[i] != std::dynamic_extent && sizes[i] != entry.dims[i]) return false;
+            if (sizes[i] != std::dynamic_extent && sizes[i] != Table[member].dims[i]) return false;
         }
     }
     return true;
 }
 
-template <class Arg, auto& Table, Tensor V, FixedString Name, std::size_t N>
+template <class Graph, std::size_t Count, auto Table, Tensor V, FixedString Name, std::size_t N>
     requires std::is_same_v<typename TensorTraits<V>::list_entry, std::remove_cvref_t<decltype(Table[0])>>
-inline constexpr bool port_matches<TensorListPort<Arg, Table>, ListIn<V, Name, N>> =
-    verify_tensor_size<list_sizes_match<V, Table>()>() && port_matches<Arg, ListIn<V, Name, N>>;
+inline constexpr bool port_matches<TensorListPort<ListIn<Graph, Name, Count>, Table>, ListIn<V, Name, N>> =
+    verify_tensor_size<list_sizes_match<V, Table, Count>()>() &&
+    port_matches<ListIn<Graph, Name, Count>, ListIn<V, Name, N>>;
 
 template <class F>
 struct verify_sig {
