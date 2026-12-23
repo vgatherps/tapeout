@@ -324,6 +324,8 @@ class NodeCall:
                     f"NodeCall nttp_arg {k!r} on {self.definition!r} must be a StructuralValue "
                     f"(StructuralScalar or StructuralStruct), got {type(v).__name__}"
                 )
+        if self.map_shape is not None:
+            _validate_positive_shape(self.map_shape, context=f"{self.definition} map_shape")
         if self.output_shapes:
             shapes = _canonical_output_shapes(self.definition, self.output_shapes)
             object.__setattr__(self, "output_shapes", shapes)
@@ -349,7 +351,7 @@ class NodeCall:
             self.output_shapes,
             self.nttp_args,
             canonical_structural_value(self.params) if self.params is not None else None,
-            canonical_structural_value(self.map_shape) if self.map_shape is not None else None,
+            self.map_shape,
         )
 
     def __eq__(self, other: object) -> bool:

@@ -1,11 +1,18 @@
 """Reject unsupported scalar definitions and malformed mapped calls before DCE."""
 
+import json
 from dataclasses import replace
 
 import pytest
 
 from tapeout.ir import EventRef, EventTensorSpec, ExternalRef, Graph, NodeCall, TensorSpec
-from tapeout.prep import GraphValidationError, load_registry, prepare_graph
+from tapeout.prep import (
+    GraphLoadError,
+    GraphValidationError,
+    load_graph_json,
+    load_registry,
+    prepare_graph,
+)
 from tapeout.registry import NodeSpec, PortSpec, map_error
 from tests.prep.builders import BASIC_REGISTRY_PATH, method, node_def, port, scalar_params
 
@@ -58,16 +65,20 @@ def test_map_requires_tensor_input() -> None:
         prepare_graph(g, load_registry(BASIC_REGISTRY_PATH))
 
 
-@pytest.mark.parametrize("shape", [(), (0,), (-1, 2), (1, 2, 3), (True,)])
-def test_invalid_map_shape(shape: tuple[int, ...]) -> None:
+@pytest.mark.parametrize(("shape", "error"), [
+    ((), ValueError), ((0,), ValueError), ((-1, 2), ValueError),
+    ((1, 2, 3), ValueError), ((True,), TypeError),
+])
+def test_invalid_map_shape(shape: tuple[int, ...], error: type[Exception]) -> None:
+    with pytest.raises(error, match="Interleaved map_shape"):
+        NodeCall("Interleaved", map_shape=shape)
+
     g = Graph()
-    g.declare_tensor_external("x", "F64", (1,))
-    x = TensorSpec(ExternalRef("x"), (1,))
-    call = NodeCall("Interleaved", map_shape=x.shape, tensor_inputs=(("input", x),))
-    g.add_node(call)
-    g.add_node(replace(call, map_shape=shape))
-    with pytest.raises(GraphValidationError, match="node 1: .*Interleaved.*map_shape"):
-        prepare_graph(g, load_registry(BASIC_REGISTRY_PATH))
+    g.add_node(NodeCall("Interleaved", map_shape=(1,)))
+    wire = json.loads(g.to_json())
+    wire["nodes"][0]["map_shape"] = shape
+    with pytest.raises(GraphLoadError, match="map_shape"):
+        load_graph_json(json.dumps(wire))
 
 
 def test_different_map_shape_is_not_deduplicated_or_broadcast() -> None:

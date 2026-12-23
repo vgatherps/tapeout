@@ -46,7 +46,11 @@ To run a scalar node on every element of a vector or matrix, set `NodeCall.map_s
 to the input shape. Put at least one input in `tensor_inputs` or `tensor_events`.
 All tensor inputs must have that exact shape. Elements share scalar inputs, scalar
 events and parameters. Each output is one tensor of the same shape. The compiler
-schedules each method once, regardless of the element count.
+schedules each method once, regardless of the element count. When any input to
+`compute` changes, it runs for every element. For example, updating only `x` in
+`gather([x, y])` also runs `compute` for `y`. With separate scalar nodes, only the
+node reading `x` would run. Update history in an event handler so it advances
+only when a new sample arrives.
 See the [mapped board tests](../../../tests/emit/test_mapped_board.py).
 
 Native nodes can read a whole external tensor, gather or node output without a copy.

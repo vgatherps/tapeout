@@ -1,11 +1,14 @@
 """Mapped scalar calls, from graph IR through a native board."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from tapeout.compile import compile_board, export_params_json, lower_board
+from tapeout.emit import Ref
+from tapeout.emit.bindings import check_board
 from tapeout.ir import (
     DimIndex,
     DimRange,
@@ -41,6 +44,7 @@ def registry(tmp_path_factory: pytest.TempPathFactory) -> RegistrySpec:
 
 tapeout::Register<tapeout_test::Add> add{};
 tapeout::Register<tapeout_test::Counter> counter{};
+tapeout::Register<tapeout_test::CountComputes> computes{};
 tapeout::Register<tapeout_test::InitBias> bias{};
 tapeout::Register<tapeout_test::Interleaved> interleaved{};
 tapeout::RegisterFamily<tapeout_test::SampleSum> samples{};
@@ -289,6 +293,38 @@ def test_mapped_json_round_trip_emits_the_same_board(
         build_server(tmp_path, files),
         ({"cmd": "get_output", "name": "computed"}, {"data": [4, 6, 10, 14]}),
         params=export_params_json(g),
+    )
+
+
+def test_mapped_binding_rejects_shorter_slice(registry: RegistrySpec) -> None:
+    g = Graph()
+    v = tensor(g, "v", 3)
+    y = add(g, v, v)
+    g.add_output_ref("out", y.ref, type_name="F64", shape=y.shape)
+    board = lower_board(g, registry)
+    instance = board.instances[0]
+    reads = {**instance.reads, "a": Ref(ExternalRef("v"), 0, shape=(2,))}
+    bad = replace(board, instances={0: replace(instance, reads=reads)})
+    with pytest.raises(ValueError, match=r"input 0:a expects shape \(3,\), got \(2,\)"):
+        check_board(registry, bad)
+
+
+def test_one_gather_update_runs_compute_for_every_element(
+    tmp_path: Path, registry: RegistrySpec,
+) -> None:
+    g = Graph()
+    g.declare_scalar_external("x", "F64")
+    g.declare_scalar_external("y", "F64")
+    gather = g.add_node(TensorGather((ExternalRef("x"), ExternalRef("y")), (2,), "F64"))
+    pair = TensorSpec(OutputRef(gather, "value"), (2,))
+    counts = g.add_node(NodeCall("CountComputes", map_shape=(2,), tensor_inputs=(("x", pair),)))
+    g.add_output_ref("calls", OutputRef(counts, "count"), type_name="F64", shape=(2,))
+    read = {"cmd": "get_output", "name": "calls"}
+    check_transcript(
+        build_server(tmp_path, compile_board(g, registry)),
+        (read, {"data": [1, 1]}),
+        ({"cmd": "set_external", "name": "x", "value": 9}, {}), ({"cmd": "call"}, {}),
+        (read, {"data": [2, 2]}),
     )
 
 

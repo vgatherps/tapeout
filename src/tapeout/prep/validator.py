@@ -20,7 +20,6 @@ from tapeout.ir.nodes import (
     TensorSlice,
     TensorSpec,
     TensorTranspose,
-    _validate_positive_shape,
 )
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link, OutputRef
 from tapeout.prep._ir_walk import (
@@ -901,10 +900,6 @@ class _GraphValidator:
         if node.map_shape is not None:
             if reason := map_error(node_def.spec):
                 raise GraphValidationError(f"cannot map {node.definition!r}: {reason}", node_id=nid)
-            try:
-                _validate_positive_shape(node.map_shape, context=f"{node.definition} map_shape")
-            except (TypeError, ValueError) as exc:
-                raise GraphValidationError(str(exc), node_id=nid) from exc
             tensor_ports = ports.tensor_inputs.keys() | ports.tensor_events.keys()
             if not tensor_ports:
                 raise GraphValidationError(

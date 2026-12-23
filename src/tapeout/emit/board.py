@@ -18,9 +18,12 @@ def _layout(render: Render, namespace: str) -> str:
     states = []
     for i, node in render.bound.nodes.items():
         if node.has_state:
-            size = render.bound.map_sizes.get(i)
-            extent = f"[{size}]" if size else ""
-            states.append(f"    union {{ {render.node_cpp_type(i)} state{i}{extent}; }};")
+            t = render.node_cpp_type(i)
+            if size := render.bound.map_sizes.get(i):
+                # Like FixedBuffer, the byte array starts the enclosing array's lifetime.
+                states.append(f"    alignas({t}) std::byte state{i}[sizeof({t}[{size}])];")
+            else:
+                states.append(f"    union {{ {t} state{i}; }};")
     return "\n".join([
         "#pragma once",
         "#include <algorithm>",
@@ -73,10 +76,13 @@ def _init(render: Render, namespace: str) -> str:
         start = count
         count += render.bound.map_sizes.get(i, 1)
         if i in render.bound.map_sizes:
-            # The last array may be only partly constructed when init throws.
+            # Launder only if the first element is alive. The last array may be partial.
             destructors.append(
-                f"    for (std::size_t end = std::min<std::size_t>(constructed, {count}); "
-                f"end > {start}; ) std::destroy_at(std::addressof(state{i}[--end - {start}]));"
+                f"    if (constructed > {start}) {{\n"
+                f"        {render.mapped_state(i, f'state{i}')}\n"
+                f"        auto end = std::min<std::size_t>(constructed, {count}) - {start};\n"
+                "        while (end) std::destroy_at(map_state + --end);\n"
+                "    }"
             )
         else:
             destructors.append(

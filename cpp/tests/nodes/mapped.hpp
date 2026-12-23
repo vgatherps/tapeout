@@ -29,6 +29,15 @@ struct InitBias {
                                              TAPEOUT_METHOD(compute, InitBias, compute)>;
 };
 
+struct CountComputes {
+    int calls = 0;
+
+    void compute(tapeout::In<double, "x">, tapeout::Out<double, "count"> count) {
+        count.set(++calls);
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, CountComputes, compute)>;
+};
+
 template <std::size_t Scale>
 struct SampleSum {
     double total;
@@ -44,4 +53,5 @@ struct SampleSum {
 }  // namespace tapeout_test
 
 TAPEOUT_TYPE(tapeout_test::InitBias, "nodes/mapped.hpp");
+TAPEOUT_TYPE(tapeout_test::CountComputes, "nodes/mapped.hpp");
 TAPEOUT_TEMPLATE(tapeout_test::SampleSum, "nodes/mapped.hpp", tapeout::Nttp<std::size_t, "scale">);
