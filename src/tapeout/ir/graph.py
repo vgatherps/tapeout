@@ -45,6 +45,18 @@ def active_graph() -> Graph | None:
     return _active_graph
 
 
+@contextmanager
+def _scratch_graph() -> Iterator[Graph]:
+    """Temporarily isolate a scalar operator from the caller's ambient graph."""
+    global _active_graph
+    previous, _active_graph = _active_graph, None
+    try:
+        with Graph() as scratch:
+            yield scratch
+    finally:
+        _active_graph = previous
+
+
 def resolve_graph(graph: Graph | None = None) -> Graph:
     """Return ``graph`` (validated against any active ambient graph) or the active graph."""
     match (graph, _active_graph):
