@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Hashable, Mapping
+from collections.abc import Callable, Hashable, Mapping
 from collections.abc import Sequence as Sequence
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Protocol, cast
 
 import numpy as np
 from pydantic import BaseModel
 
 from tapeout.ir.graph import Graph, resolve_graph
 from tapeout.ir.nodes import EventTensorSpec as EventTensorSpec
+from tapeout.ir.nodes import NodeCall
 from tapeout.ir.nodes import TensorSpec as TensorSpec
 from tapeout.ir.refs import OutputRef
 from tapeout.registry import (
@@ -37,11 +38,95 @@ from tapeout.registry import (
 )
 from tapeout.registry.contracts import _first_difference, _semantic_wire
 from tapeout.registry.family import check_output_shape
-from tapeout.types.edge import Edge, ensure_same_graph
+from tapeout.types.edge import Edge, NodeOutputs, ensure_same_graph
 from tapeout.types.links import Value
 from tapeout.types.scalar import Scalar, ScalarFactory
 from tapeout.types.tensor import Tensor
 from tapeout.types.tensor import event_tensor as event_tensor
+
+
+class Mappable[**P, R, M](Protocol):
+    """A scalar factory with a separately typed generic map function."""
+
+    __name__: str
+    __qualname__: str
+    map: M
+
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R: ...
+
+
+class mappable[M]:
+    """Bind the generic map function before inferring the scalar call signature."""
+
+    def __init__(self, mapped: M) -> None:
+        self.mapped = mapped
+
+    def __call__[**P, R](self, factory: Callable[P, R]) -> Mappable[P, R, M]:
+        result = cast(Mappable[P, R, M], factory)
+        result.map = self.mapped
+        cast(Any, self.mapped).__qualname__ = f"{result.__qualname__}.map"
+        return result
+
+
+class MappedOutputs[D: tuple[int, ...]](NodeOutputs):
+    def __init__(self, graph: Graph, node_id: int, shape: D) -> None:
+        super().__init__(graph, node_id)
+        self._map_shape = shape
+
+
+def map_call[D: tuple[int, ...]](
+    graph: Graph | None,
+    contracts: tuple[NodeSpec, tuple[TypeSpec, ...]],
+    types: Mapping[str, TypeSpec],
+    outputs: MappingProxyType[str, ValueType] | tuple[str, ...],
+    *ports: tuple[str, Scalar[Any] | Tensor[Any, D, Any], type[Any], bool],
+    nttp: tuple[tuple[str, Any, str | type[Any]], ...] = (),
+    param: tuple[str, Any, str | type[Any]] | None = None,
+) -> tuple[Graph, int, D]:
+    """Validate against the scalar definition, then wire one call at the common shape."""
+    node, type_contracts = contracts
+    scalars = [p for p in ports if not isinstance(p[1], Tensor)]
+    tensors = tuple((n, v, cls, ev) for n, v, cls, ev in ports if isinstance(v, Tensor))
+    g = validate_and_resolve_graph(graph, *scalars, tensor_ports=tensors)
+    if not tensors:
+        raise TypeError(f"{node.name}.map requires at least one tensor input")
+    first, tensor, _, _ = tensors[0]
+    shape = cast(D, tensor.shape)
+    for name, value, _, _ in tensors:
+        if value.shape != shape:
+            raise ValueError(
+                f"{node.name}.map: port {first!r} has shape {shape}, "
+                f"but port {name!r} has shape {value.shape}"
+            )
+
+    nttp_args: tuple[tuple[str, StructuralValue], ...] = ()
+    if isinstance(outputs, tuple):
+        args = {
+            name: validate_nttp_param(name, arg, expected, node)
+            for name, arg, expected in nttp
+        }
+        nttp_args = tuple(args.items())
+        input_types = {
+            name: value.element_value_type if isinstance(value, Tensor) else value.value_type
+            for name, value, _, _ in ports
+        }
+        family = resolve_family_call(node, types, args, input_types, {})
+        outputs = resolved_output_types(family, outputs)
+    params = validate_param(*param) if param is not None else None
+    g._record_contracts(type_contracts, node)
+    call = NodeCall(
+        definition=node.name,
+        map_shape=shape,
+        inputs=tuple((n, v._to_data) for n, v, _, event in scalars if not event),
+        events=tuple((n, v._to_event_ref()) for n, v, _, event in scalars if event),
+        tensor_inputs=tuple((n, v.spec) for n, v, _, event in tensors if not event),
+        tensor_events=tuple(
+            (n, EventTensorSpec(v._to_event_ref(), shape)) for n, v, _, event in tensors if event
+        ),
+        nttp_args=nttp_args,
+        params=params,
+    )
+    return g, g._add_generated_call(call, outputs), shape
 
 
 def list_members(name: str, members: object, *, tensors: bool) -> tuple[Any, ...]:
