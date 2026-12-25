@@ -200,17 +200,21 @@ class LazyBag(_TensorData[E]):
             self.element_type, new_shape, self._sources, self.graph, self.element_value_type
         )
 
+    def _gather(self) -> TensorGather:
+        sources = self._sources
+        endpoints = sources.endpoints
+        if sources.stride != 1:
+            endpoints = sources.select(range(len(endpoints)))
+        return TensorGather(endpoints, self.shape, self.element_value_type)
+
     def materialize(self) -> TensorSpec:
         if self._spec is None:
             order = self._sources
-            endpoints = order.endpoints
-            if order.stride != 1:
-                endpoints = order.select(range(len(endpoints)))
-            node = TensorGather(endpoints, self.shape, self.element_value_type)
+            node = self._gather()
             node_id = self.graph.add_node(node)
             # Share a new gather's tuple across reshapes. Don't retain a discarded duplicate.
             if order.stride != 1 and self.graph.nodes[node_id] is node:
-                order.endpoints = endpoints
+                order.endpoints = node.sources
                 order.stride = 1
             self._spec = TensorSpec(ref=OutputRef(node_id=node_id, port="value"), shape=self.shape)
             self._tags._bind_to(self.graph.node_state(node_id).tag_set)

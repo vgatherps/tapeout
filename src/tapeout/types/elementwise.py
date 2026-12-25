@@ -7,10 +7,13 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar, cast
 
+import numpy as np
+
 from tapeout.ir.graph import Graph, _scratch_graph
-from tapeout.ir.nodes import FieldAccess, NodeCall, TensorSpec
+from tapeout.ir.nodes import FieldAccess, NodeCall, TensorGather, TensorSpec
 from tapeout.ir.refs import Endpoint, ExternalRef, OutputRef
 from tapeout.registry import map_error
+from tapeout.registry.contracts import _transitive_type_contracts
 from tapeout.types.edge import ensure_same_graph
 from tapeout.types.links import Value
 from tapeout.types.scalar import Scalar, ScalarFactory, _endpoint_key
@@ -190,9 +193,30 @@ class Elementwise(Generic[E, S]):
         return _apply(">=", operator.ge, self, rhs)
 
 
+def _payload(edge: Scalar[Any] | Tensor[Any, Any]) -> Endpoint | TensorGather:
+    """Return the operand's ref, or the gather it would add, without changing the graph."""
+    from tapeout.types.lazy_bag import LazyBag
+
+    if isinstance(edge, Scalar) or not edge.is_lazy:
+        return edge._to_data
+    assert isinstance(edge._data, LazyBag)
+    gather = edge._data._gather()
+    existing = edge.graph._dedup.get(gather)
+    return gather if existing is None else OutputRef(existing, "value")
+
+
+def _payload_key(payload: Endpoint | TensorGather) -> tuple[int, tuple[Any, ...]]:
+    # A new gather gets a higher node id than anything already in the graph.
+    if isinstance(payload, TensorGather):
+        return 1, tuple(map(_endpoint_key, payload.sources))
+    return 0, _endpoint_key(payload)
+
+
 def _apply(symbol: str, op: Callable[..., object], *args: object) -> Tensor[Any, Any]:
     from tapeout.types.tensor import Tensor
 
+    # NumPy hands its scalars to scalar operators as Python numbers.
+    args = tuple(x.item() if isinstance(x, np.generic) else x for x in args)
     if not all(isinstance(x, (Tensor, Scalar, bool, int, float, str)) for x in args):
         return cast("Tensor[Any, Any]", NotImplemented)
     edges = {i: x for i, x in enumerate(args) if isinstance(x, (Tensor, Scalar))}
@@ -202,14 +226,16 @@ def _apply(symbol: str, op: Callable[..., object], *args: object) -> Tensor[Any,
         if isinstance(x, Tensor) and x.shape != shape:
             raise ValueError(f"operator {symbol}: shapes {shape} and {x.shape} must match")
 
-    # Name the stand-ins so tapeout.order() treats them like the real payloads.
-    by_payload = sorted(edges, key=lambda i: _endpoint_key(edges[i]._to_data))
+    # Name the stand-ins so refs compare and tapeout.order() sorts like the real payloads.
+    payloads = {i: _payload(x) for i, x in edges.items()}
+    refs: dict[Endpoint | TensorGather, ExternalRef] = {}
     inputs: dict[ExternalRef, Scalar[Any] | Tensor[Any, Any]] = {}
     with _scratch_graph() as scratch:
         scratch._namespace_stack = list(graph._namespace_stack)
         values = list(args)
-        for i in by_payload:
-            edge, ref = edges[i], ExternalRef(f"_to_operand_{len(inputs)}")
+        for i in sorted(edges, key=lambda i: _payload_key(payloads[i])):
+            edge = edges[i]
+            ref = refs.setdefault(payloads[i], ExternalRef(f"_to_operand_{len(refs)}"))
             inputs[ref] = edge
             if isinstance(edge, Tensor):
                 cls, vt = edge.element_type, edge.element_value_type
@@ -273,11 +299,20 @@ def _replay(
     if result._to_data not in tensors:
         raise fail("its result doesn't depend on a tensor")
 
+    contracts = {
+        n.definition: scratch._node_contracts[n.definition]
+        for _, n in nodes if isinstance(n, NodeCall)
+    }
+    types = {
+        t.name: t
+        for contract in contracts.values() for method in contract.methods
+        for port in method.ports if not port.is_param
+        for t in _transitive_type_contracts(port.type, scratch._type_contracts)
+    }
+    graph._record_contracts(tuple(types.values()), *contracts.values())
+
+    # Nothing can fail from here on, so lazy operands can add their gathers.
     refs: dict[Endpoint, Endpoint] = {r: x._to_data for r, x in inputs.items()}
-    types = tuple(scratch._type_contracts.values())
-    for _, node in nodes:
-        if isinstance(node, NodeCall):
-            graph._record_contracts(types, scratch._node_contracts[node.definition])
     for i, node in nodes:
         if isinstance(node, FieldAccess):
             new = graph.add_node(replace(node, source=refs[node.source]))

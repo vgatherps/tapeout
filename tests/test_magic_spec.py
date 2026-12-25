@@ -185,6 +185,22 @@ def _rich_registry_dict() -> dict[str, Any]:
                 ],
             },
             {
+                "name": "Less",
+                "cpp_type": "ops::Less",
+                "has_state": False,
+                "methods": [
+                    {
+                        "kind": "compute",
+                        "name": "compute",
+                        "ports": [
+                            _port("a", "read", "scalar", "F64"),
+                            _port("b", "read", "scalar", "F64"),
+                            _port("output", "write", "scalar", "FancyBool"),
+                        ],
+                    }
+                ],
+            },
+            {
                 "name": "EventLogger",
                 "cpp_type": "ops::EventLogger",
                 "has_state": True,
@@ -358,6 +374,7 @@ from {pkg_import} import (
     ConstantF64,
     EventLogger,
     FancyBool,
+    Less,
     Neg,
     Price,
     PriceDiff,
@@ -392,6 +409,14 @@ def sub_f64(lhs: F64 | float | int, rhs: F64 | float | int) -> F64:
 
 def neg_f64(x: F64) -> F64:
     return Neg(x)
+
+
+def less_f64(lhs: F64, rhs: F64) -> FancyBool:
+    return Less(a=lhs, b=rhs)
+
+
+def greater_f64(lhs: F64, rhs: F64) -> FancyBool:
+    return Less(a=rhs, b=lhs)
 
 
 def log_f64(x: F64[Event]) -> F64:
@@ -464,6 +489,8 @@ SPEC = MagicSpec(
                 reflected="__rsub__",
             ),
             unary_op("__neg__", "{ops_mod}:neg_f64"),
+            binary_op("__lt__", "{ops_mod}:less_f64", rhs="F64", returns="FancyBool"),
+            binary_op("__gt__", "{ops_mod}:greater_f64", rhs="F64", returns="FancyBool"),
             unary_op("log", "{ops_mod}:log_f64", self_event=True),
             OpMethod(
                 name="clamp",
@@ -594,6 +621,10 @@ def tensor_types() -> None:
         assert_type(prices - prices, Tensor[Spread, tuple[int]])
         assert_type(scalar + vector, Tensor[F64, tuple[int]])
         assert_type(2.0 - matrix, Tensor[F64, tuple[int, int]])
+        assert_type(vector < vector, Tensor[FancyBool, tuple[int]])
+        assert_type(vector < scalar, Tensor[FancyBool, tuple[int]])
+        assert_type(scalar < vector, Tensor[FancyBool, tuple[int]])
+        vector < matrix  # type: ignore[operator]
         vector + prices  # type: ignore[operator]
         vector + matrix  # type: ignore[operator]
         -prices  # type: ignore[misc]
