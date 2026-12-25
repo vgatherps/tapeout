@@ -24,6 +24,7 @@ from tapeout.ir.tags import Tags
 from tapeout.ir.tensor_view import tensor_view
 from tapeout.registry.structural import ValueType
 from tapeout.types.edge import Edge, _resolve_value_type, ensure_same_graph
+from tapeout.types.elementwise import Elementwise
 from tapeout.types.lazy_bag import LazyBag, _ScalarInput, _Sources, _TensorData
 from tapeout.types.links import PLAIN, Event, External, Value
 from tapeout.types.scalar import Scalar, ScalarFactory
@@ -84,8 +85,10 @@ class ViewAccessor(Generic[Elem, Shape]):
         return self._tensor._slice(index, require_contiguous=True)
 
 
-class Tensor(Edge[L], Generic[Elem, Shape, L]):
+class Tensor(Edge[L], Elementwise[Elem, Shape], Generic[Elem, Shape, L]):
     """A 1D or 2D handle with its own binding and tags over shared tensor data."""
+
+    __array_ufunc__ = None
 
     @overload
     def __init__(
