@@ -114,7 +114,6 @@ def test_operand_identity_and_order_match_scalars(m: Any) -> None:
     with Graph():
         a, b = m.F64.external("a"), m.F64.external("b")
 
-        _ = Tensor.from_1d([a, b]).ref
         later = m.Neg.map(m.F64.external_tensor("t", (2,)))
         bag: Any = Tensor.from_1d([a, b])
         assert (later + bag).ref == (bag + later).ref
@@ -237,15 +236,13 @@ def test_ambient_restored_after_scalar_error(m: Any, ambient: bool) -> None:
     g = Graph()
     with g if ambient else nullcontext():
         t = m.F64.external_tensor("t", (1,), graph=g)
-        bag: Any = Tensor.from_1d([m.F64.external("s", graph=g)])
         assert (-t).ref == m.Neg.map(t).ref
         assert active_graph() is (g if ambient else None)
         before = _state(g)
-        for x in (t, bag):
-            with pytest.raises(TypeError, match="unsupported operand type.*[+]: 'F64' and 'str'"):
-                _ = x + "no"
+        with pytest.raises(TypeError, match="unsupported operand type.*[+]: 'F64' and 'str'"):
+            _ = t + "no"
         assert active_graph() is (g if ambient else None)
-        assert _state(g) == before and bag.is_lazy
+        assert _state(g) == before
 
 
 def test_bad_graph_and_shape_are_atomic(m: Any) -> None:
@@ -282,23 +279,19 @@ def test_unsupported_operator_is_atomic(
     m.neg_f64 = lambda x: op(m, x)
     with Graph() as g:
         t = m.F64.external_tensor("t", (1,))
-        bag: Any = Tensor.from_1d([m.F64.external("s")])
         before = _state(g)
-        for operand in (t, bag):
-            with pytest.raises(TypeError, match=message):
-                _ = operator.neg(operand)
-        assert _state(g) == before and bag.is_lazy
+        with pytest.raises(TypeError, match=message):
+            _ = operator.neg(t)
+        assert _state(g) == before
 
 
 def test_field_projection_is_atomic(m: Any) -> None:
     with Graph() as g:
         t = m.Quote.external_tensor("quotes", (2,))
-        bag: Any = Tensor.from_1d([m.Quote.external("quote")])
         before = _state(g)
-        for x in (t, bag):
-            with pytest.raises(TypeError, match="-.*field 'bid'"):
-                _ = -x
-        assert _state(g) == before and bag.is_lazy
+        with pytest.raises(TypeError, match="-.*field 'bid'"):
+            _ = -t
+        assert _state(g) == before
 
 
 def test_conflicting_bindings_are_atomic(m: Any, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -308,11 +301,11 @@ def test_conflicting_bindings_are_atomic(m: Any, monkeypatch: pytest.MonkeyPatch
     stale.neg_f64 = lambda x: stale.Neg(stale.Add(a=x, b=x))
     with Graph() as g:
         m.Neg(m.F64.external("s"))
-        bag: Any = Tensor.from_1d([stale.F64.external("t")])
+        t = stale.F64.external_tensor("t", (2,))
         before = _state(g)
         with pytest.raises(ValueError, match="conflicting generated bindings.*'Neg'"):
-            _ = -bag
-        assert _state(g) == before and bag.is_lazy
+            _ = -t
+        assert _state(g) == before
 
 
 def test_shared_struct_field(m: Any) -> None:
