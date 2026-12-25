@@ -516,6 +516,7 @@ def test_map_builds_one_call_for_a_thousand_elements(tmp_path: Path) -> None:
     assert y.shape == (1000,)
     (call,) = g.nodes.values()
     assert isinstance(call, NodeCall) and call.map_shape == (1000,)
+    assert "Add" in g.contracts.nodes
 
 
 def test_map_requires_a_tensor_and_equal_shapes(tmp_path: Path) -> None:
@@ -526,6 +527,8 @@ def test_map_requires_a_tensor_and_equal_shapes(tmp_path: Path) -> None:
         matrix = m.F64.external_tensor("m", (2, 3))
         with pytest.raises(TypeError, match="at least one tensor"):
             m.Add.map(a=scalar, b=scalar)
+        with pytest.raises(TypeError, match=r"^Add\.map\(\) missing .*'b'"):
+            m.Add.map(a=v)
         with pytest.raises(ValueError, match=r"'a'.*\(6,\).*'b'.*\(2, 3\)"):
             m.Add.map(a=v, b=matrix)
 
@@ -595,7 +598,11 @@ def test_generated_external_event_roles(tmp_path: Path, split: bool) -> None:
         "ndim": 2, "dims": [2, 3],
     }
     row = {**block, "name": "row", "ndim": 1, "dims": [3]}
-    for name, outputs in (("Pack", [block]), ("Pair", [row, block])):
+    scalars = [
+        {"name": name, "access": "write", "kind": "scalar", "type": "F64"}
+        for name in ("D", "other")
+    ]
+    for name, outputs in (("Pack", [block]), ("Pair", [row, block]), ("Split", scalars)):
         ports = [{"name": "x", "access": "read", "kind": "scalar", "type": "F64"}, *outputs]
         registry["nodes"].append({
             "name": name, "cpp_type": name, "methods": [{**_COMPUTE, "ports": ports}],
@@ -609,6 +616,7 @@ def test_generated_external_event_roles(tmp_path: Path, split: bool) -> None:
 from bindings import Add, EventLogger, F64, Interleaved, Pack, Pair, ThresholdAlert, Vec
 from tapeout import Event, EventRef, External, ExternalRef, Graph, Tensor, Tensor1D, Tensor2D, Value
 
+factory_name: str = Add.__name__
 g = Graph()
 x = F64.external("x", graph=g)
 clock = F64.external("clock", graph=g)

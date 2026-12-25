@@ -114,9 +114,10 @@ def _map_block(
     use_family: bool,
 ) -> str:
     inputs = (*ports.scalar_inputs, *ports.event_inputs)
-    elements = {names[p.type] for p in (*inputs, *ports.outputs)}
+    taken = {names[p.type] for p in (*inputs, *ports.outputs)}
+    taken.update((p.name for p in ports.outputs), config_args.values())
     shape = "D"
-    while shape in elements or shape in config_args.values():
+    while shape in taken:
         shape += "_"
     dim = f"{shape}: _to_b.tuple[_to_b.int, ...]"
     lines: list[str] = []

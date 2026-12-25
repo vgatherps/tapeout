@@ -48,6 +48,8 @@ from tapeout.types.tensor import event_tensor as event_tensor
 class Mappable[**P, R, M](Protocol):
     """A scalar factory with a separately typed generic map function."""
 
+    __name__: str
+    __qualname__: str
     map: M
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R: ...
@@ -62,6 +64,7 @@ class mappable[M]:
     def __call__[**P, R](self, factory: Callable[P, R]) -> Mappable[P, R, M]:
         result = cast(Mappable[P, R, M], factory)
         result.map = self.mapped
+        cast(Any, self.mapped).__qualname__ = f"{result.__qualname__}.map"
         return result
 
 
