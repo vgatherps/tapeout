@@ -88,6 +88,23 @@ def extract_type_contract(spec: TypeSpec) -> ValueFamilyContract:
     return stripped
 
 
+def _transitive_type_contracts(
+    root: str, extracted: Mapping[str, TypeSpec]
+) -> tuple[TypeSpec, ...]:
+    # Compare parents before children so a changed field identifies the new dependency.
+    seen: dict[str, TypeSpec] = {}
+    pending = [root]
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen[name] = spec = extracted[name]
+        for field in reversed(spec.fields):
+            if field.type not in seen:
+                pending.append(field.type)
+    return tuple(seen.values())
+
+
 def extract_node_contract(spec: NodeSpec) -> NodeFamilyContract:
     """Extract the semantic contract from a registered ``NodeSpec`` (ignoring docs/headers)."""
     stripped = _strip_schema_metadata(spec)

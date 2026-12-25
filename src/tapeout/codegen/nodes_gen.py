@@ -17,9 +17,8 @@ from tapeout.codegen.registry import (
     resolve_node_ports,
     validate_python_bindings,
 )
-from tapeout.codegen.runtime import _transitive_type_contracts
 from tapeout.registry import map_error
-from tapeout.registry.contracts import _semantic_wire
+from tapeout.registry.contracts import _semantic_wire, _transitive_type_contracts
 
 
 def _format_literal(obj: Any, *, indent: int = 0) -> str:

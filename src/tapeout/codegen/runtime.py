@@ -36,7 +36,11 @@ from tapeout.registry import (
     extract_type_contract,
     resolve_node_family,
 )
-from tapeout.registry.contracts import _first_difference, _semantic_wire
+from tapeout.registry.contracts import (
+    _first_difference,
+    _semantic_wire,
+    _transitive_type_contracts,
+)
 from tapeout.registry.family import check_output_shape
 from tapeout.types.edge import Edge, NodeOutputs, ensure_same_graph
 from tapeout.types.links import Value
@@ -412,23 +416,6 @@ def bind_split_types(
                 )
             types[spec.name] = spec
     return types
-
-
-def _transitive_type_contracts(
-    root: str, extracted: Mapping[str, TypeSpec]
-) -> tuple[TypeSpec, ...]:
-    # Compare parents before children so a changed field identifies the new dependency.
-    seen: dict[str, TypeSpec] = {}
-    pending = [root]
-    while pending:
-        name = pending.pop()
-        if name in seen:
-            continue
-        seen[name] = spec = extracted[name]
-        for field in reversed(spec.fields):
-            if field.type not in seen:
-                pending.append(field.type)
-    return tuple(seen.values())
 
 
 def precompute_type_contracts(

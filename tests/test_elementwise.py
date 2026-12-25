@@ -36,16 +36,15 @@ _NEG = unary_op("__neg__", "element_ops:neg_f64")
 @pytest.fixture
 def m(monkeypatch: pytest.MonkeyPatch) -> Any:
     registry = _rich_registry_dict()
-    for name, result in (("Less", "FancyBool"), ("Mul", "F64")):
-        ports = [
-            _port("a", "read", "scalar", "F64"),
-            _port("b", "read", "scalar", "F64"),
-            _port("out", "write", "scalar", result),
-        ]
-        registry["nodes"].append({
-            "name": name, "cpp_type": name, "has_state": False,
-            "methods": [{"kind": "compute", "name": "compute", "ports": ports}],
-        })
+    ports = [
+        _port("a", "read", "scalar", "F64"),
+        _port("b", "read", "scalar", "F64"),
+        _port("out", "write", "scalar", "F64"),
+    ]
+    registry["nodes"].append({
+        "name": "Mul", "cpp_type": "Mul", "has_state": False,
+        "methods": [{"kind": "compute", "name": "compute", "ports": ports}],
+    })
     flagged = [
         _port("x", "read", "scalar", "F64"),
         _port("out", "write", "scalar", "F64"),
@@ -92,6 +91,7 @@ def test_tensor_operators_match_map(m: Any, shape: tuple[int, ...]) -> None:
         assert (t - s).ref == m.Sub.map(a=t, b=s).ref
         assert (-t).ref == m.Neg.map(t).ref
         assert (+t).spec == t.spec and not (+t).is_event
+        assert (s < t).ref == m.Less.map(a=s, b=t).ref
         quiet = (t < s) & flag
         assert quiet.element_type is m.FancyBool and quiet.shape == shape
         assert quiet.ref == m.BoolAnd.map(a=flag, b=m.Less.map(a=t, b=s)).ref
@@ -110,12 +110,31 @@ def test_shared_calls_and_literal(m: Any) -> None:
         ]
 
 
+def test_operand_identity_and_order_match_scalars(m: Any) -> None:
+    with Graph():
+        a, b = m.F64.external("a"), m.F64.external("b")
+
+        _ = Tensor.from_1d([a, b]).ref
+        later = m.Neg.map(m.F64.external_tensor("t", (2,)))
+        bag: Any = Tensor.from_1d([a, b])
+        assert (later + bag).ref == (bag + later).ref
+        swapped = Tensor.from_1d([b, a])
+        assert (Tensor.from_1d([b, b]) + swapped).ref == (swapped + Tensor.from_1d([b, b])).ref
+
+        m.add_f64 = lambda x, y: m.Neg(x) if x.ref == y.ref else m.Sub(a=x, b=y)
+        assert (a + a).ref == m.Neg(a).ref
+        assert (later + later.split()).ref == m.Neg.map(later).ref
+        fresh = [Tensor.from_1d([a, a]) for _ in range(2)]
+        assert (fresh[0] + fresh[1]).ref == m.Neg.map(fresh[0]).ref
+        assert (later + a).ref == m.Sub.map(a=later, b=a).ref
+
+
 def test_replay_only_live_nodes_and_tags(m: Any) -> None:
     calls = []
 
     def twice(x: Any) -> Any:
         calls.append(x)
-        m.Sub(a=x, b=x)
+        m.PriceDiff(a=m.Price.external("unused"), b=m.Quote.external("dead").bid)
         with x.graph.namespace("shift"):
             shifted = (x + 1.0).tag("inside")
         return m.Neg(shifted).tag("result")
@@ -127,6 +146,7 @@ def test_replay_only_live_nodes_and_tags(m: Any) -> None:
         assert len(calls) == 1
         assert active_graph() is graph
         assert set(graph.contracts.nodes) == {"ConstantF64", "Add", "Neg"}
+        assert set(graph.contracts.types) == {"F64"}
         assert graph.node_count == 3
         assert all(graph.node_state(i).tag_set.all_tags() >= {"prices"} for i in graph.nodes)
         assert graph.node_state(1).tag_set.all_tags() == {"prices", "prices/shift", "inside"}
@@ -217,13 +237,15 @@ def test_ambient_restored_after_scalar_error(m: Any, ambient: bool) -> None:
     g = Graph()
     with g if ambient else nullcontext():
         t = m.F64.external_tensor("t", (1,), graph=g)
+        bag: Any = Tensor.from_1d([m.F64.external("s", graph=g)])
         assert (-t).ref == m.Neg.map(t).ref
         assert active_graph() is (g if ambient else None)
         before = _state(g)
-        with pytest.raises(TypeError, match="unsupported operand type.*[+]: 'F64' and 'str'"):
-            _ = t + "no"
+        for x in (t, bag):
+            with pytest.raises(TypeError, match="unsupported operand type.*[+]: 'F64' and 'str'"):
+                _ = x + "no"
         assert active_graph() is (g if ambient else None)
-        assert _state(g) == before
+        assert _state(g) == before and bag.is_lazy
 
 
 def test_bad_graph_and_shape_are_atomic(m: Any) -> None:
@@ -260,19 +282,37 @@ def test_unsupported_operator_is_atomic(
     m.neg_f64 = lambda x: op(m, x)
     with Graph() as g:
         t = m.F64.external_tensor("t", (1,))
+        bag: Any = Tensor.from_1d([m.F64.external("s")])
         before = _state(g)
-        with pytest.raises(TypeError, match=message):
-            _ = operator.neg(t)
-        assert _state(g) == before
+        for operand in (t, bag):
+            with pytest.raises(TypeError, match=message):
+                _ = operator.neg(operand)
+        assert _state(g) == before and bag.is_lazy
 
 
 def test_field_projection_is_atomic(m: Any) -> None:
     with Graph() as g:
         t = m.Quote.external_tensor("quotes", (2,))
+        bag: Any = Tensor.from_1d([m.Quote.external("quote")])
         before = _state(g)
-        with pytest.raises(TypeError, match="-.*field 'bid'"):
-            _ = -t
-        assert _state(g) == before
+        for x in (t, bag):
+            with pytest.raises(TypeError, match="-.*field 'bid'"):
+                _ = -x
+        assert _state(g) == before and bag.is_lazy
+
+
+def test_conflicting_bindings_are_atomic(m: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = _rich_registry_dict()
+    next(n for n in registry["nodes"] if n["name"] == "Neg")["has_state"] = True
+    stale = _bindings(registry, MagicSpec(types={"F64": (_NEG,)}), monkeypatch)
+    stale.neg_f64 = lambda x: stale.Neg(stale.Add(a=x, b=x))
+    with Graph() as g:
+        m.Neg(m.F64.external("s"))
+        bag: Any = Tensor.from_1d([stale.F64.external("t")])
+        before = _state(g)
+        with pytest.raises(ValueError, match="conflicting generated bindings.*'Neg'"):
+            _ = -bag
+        assert _state(g) == before and bag.is_lazy
 
 
 def test_shared_struct_field(m: Any) -> None:
@@ -290,8 +330,11 @@ def test_foreign_reflection_and_numpy(m: Any) -> None:
     with Graph() as g:
         t = m.F64.external_tensor("t", (3,))
         assert t + Foreign() is t
-        assert (np.float64(2) * t).ref == m.Mul.map(a=t, b=m.ConstantF64(2)).ref
+        for two in (np.float64(2), np.float32(2)):
+            assert (two * t).ref == (t * two).ref == m.Mul.map(a=t, b=m.ConstantF64(2)).ref
         before = _state(g)
+        with pytest.raises(TypeError, match="'F64' and 'int'"):
+            _ = t * np.int64(2)
         with pytest.raises(TypeError):
             _ = np.ones(3) + t
         assert _state(g) == before
