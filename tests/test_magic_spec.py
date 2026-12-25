@@ -580,7 +580,23 @@ def test_magic_spec_end_to_end_merge_guards_mypy_and_ruff(tmp_path: Path) -> Non
 from typing import assert_type
 
 from magic_pkg import F32, F64, FancyBool, Price, Quote, Spread, Unit
-from tapeout import Event, Graph, Value
+from tapeout import Event, Graph, Tensor, Value
+
+
+def tensor_types() -> None:
+    with Graph():
+        vector = F64.external_tensor("v", (2,))
+        matrix = F64.external_tensor("m", (2, 2))
+        prices = Price.external_tensor("prices", (2,))
+        scalar = F64.external("offset")
+        assert_type(vector + vector, Tensor[F64, tuple[int]])
+        assert_type(-matrix, Tensor[F64, tuple[int, int]])
+        assert_type(prices - prices, Tensor[Spread, tuple[int]])
+        assert_type(scalar + vector, Tensor[F64, tuple[int]])
+        assert_type(2.0 - matrix, Tensor[F64, tuple[int, int]])
+        vector + prices  # type: ignore[operator]
+        vector + matrix  # type: ignore[operator]
+        -prices  # type: ignore[misc]
 
 
 def build() -> Graph:
