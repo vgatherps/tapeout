@@ -264,7 +264,7 @@ def test_zero_window_rejected_at_board_creation(rolling_board: tuple[Server, str
     params = json.loads(defaults)
     params[1]["value"] = 0
     with pytest.raises(subprocess.CalledProcessError) as failure:
-        run([], params=json.dumps(params))
+        run.exchange([], params=json.dumps(params))
     assert failure.value.returncode == 1
     assert "RollingTensor window must be positive" in failure.value.stderr
 

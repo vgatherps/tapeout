@@ -274,7 +274,21 @@ writes and for missed writes outside exception unwinding. Release ports are triv
 
 ## Testing a generated board
 
-Build `cmake --build build --target tapeout_server`. Run `build/tapeout_server /path/to/board.so [params.json]` with a trusted [shared board](src/tapeout/emit/README.md#compile-and-link). The optional file holds the raw parameter array. The server loads one board, replies to each line of JSON on stdout and exits on EOF. Send node diagnostics to stderr.
+Python tests drive a graph with `run_board` from [`tests/emit/server.py`](tests/emit/server.py). It builds the board, starts it with the graph's parameters and keeps it running for the whole block:
+
+```python
+with run_board(tmp_path, g, registry) as board:
+    board.set(x=[2, 5], offset=3)
+    board.call()
+    assert board.get("shifted") == [5, 8]
+    board.set(tick=None)
+    board.call(cleanup=False)
+    assert board.event("alert") == (8, True)
+```
+
+A command the board rejects raises `BoardError` and leaves the board running. If the board exits early, the test fails with its exit code and stderr. To start one build several times, call `build_server` once and `server.start(params)` for each board. The [server tests](tests/emit/test_server.py) show both.
+
+To drive a board without Python, build `cmake --build build --target tapeout_server`. Run `build/tapeout_server /path/to/board.so [params.json]` with a trusted [shared board](src/tapeout/emit/README.md#compile-and-link). The optional file holds the raw parameter array. The server loads one board, replies to each line of JSON on stdout and exits on EOF. Send node diagnostics to stderr.
 
 ```jsonl
 {"cmd":"set_external","name":"px","value":101.5}

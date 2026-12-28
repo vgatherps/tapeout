@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -12,7 +13,7 @@ from tapeout.ir.refs import ExternalRef, OutputRef
 from tapeout.registry import ValueType, build_value_type, load_registry_schema
 from tapeout.sort import ExecutionGraph
 from tests.emit import REGISTRY_PATH, dump_registry, plan
-from tests.emit.server import Server, build_server
+from tests.emit.server import Board, BoardError, Server, build_server
 from tests.emit.test_structural_constants_emit import _CUSTOM_HEADER
 
 
@@ -40,7 +41,7 @@ def builtin_server(tmp_path_factory: pytest.TempPathFactory) -> tuple[Server, Pa
 def test_builtin_server(builtin_server: tuple[Server, Path]) -> None:
     run, tmp_path = builtin_server
     with pytest.raises(subprocess.CalledProcessError) as failure:
-        run([], params="{}")
+        run.exchange([], params="{}")
     assert "expected parameter array" in failure.value.stderr
 
     build = tmp_path / "build"
@@ -58,7 +59,7 @@ def test_builtin_server(builtin_server: tuple[Server, Path]) -> None:
         )
     assert failed_write.returncode == 1 and "failed to write reply" in failed_write.stderr
 
-    written, called, *rejected, pulse = run([
+    written, called, *rejected, pulse = run.exchange([
         {"cmd": "set_external", "name": "x", "value": 3},
         {"cmd": "call_main_only"},
         {"cmd": "call", "name": "px_only"},
@@ -78,11 +79,11 @@ def test_builtin_server(builtin_server: tuple[Server, Path]) -> None:
         for value in values:
             commands.append({"cmd": "set_external", "name": name, "value": value})
             commands.append({"cmd": "get_output", "name": name})
-        replies = run(commands)
+        replies = run.exchange(commands)
         assert replies[::2] == [{"status": "ok"}] * len(values)
         assert replies[1::2] == [{"status": "ok", "data": value} for value in values]
 
-    first, *errors, x, y = run([
+    first, *errors, x, y = run.exchange([
         {"cmd": "set_external", "name": "x", "value": 7},
         "{",
         {"cmd": "unknown"},
@@ -104,9 +105,40 @@ def test_builtin_server(builtin_server: tuple[Server, Path]) -> None:
     assert y == {"status": "ok", "data": None}
 
 
+def test_live_board_keeps_state_between_commands(builtin_server: tuple[Server, Path]) -> None:
+    server, _ = builtin_server
+    with server.start() as board, server.start() as other:
+        board.set(x=3, buf=[1, 2, 3])
+        board.call(cleanup=False)
+        assert board.event("x_pulse") == (3, True)
+        with pytest.raises(BoardError, match="number"):
+            board.set(x="bad")
+        assert board.event("x_pulse") == (3, True)
+        board.cleanup()
+        assert board.event("x_pulse") == (3, False)
+        assert board.get("x") == 3 and other.get("x") is None
+
+        board.set(y=5)
+        board.call("all", cleanup=False)
+        assert board.event("y_pulse") == (5, True)
+        board.call("all")
+        assert board.event("y_pulse") == (5, False)
+
+
+@pytest.mark.parametrize("use", [lambda board: None, lambda board: board.call()])
+def test_live_board_reports_why_it_exited(
+    builtin_server: tuple[Server, Path], use: Callable[[Board], None]
+) -> None:
+    server, _ = builtin_server
+    with pytest.raises(subprocess.CalledProcessError) as failure, server.start("{}") as board:
+        use(board)
+    assert failure.value.returncode == 1
+    assert "expected parameter array" in failure.value.stderr
+
+
 def _assert_exact_integer_write(run: Server, name: str, good: str, bad: str) -> None:
     event = {"cmd": "get_event", "name": f"{name}_pulse"}
-    stored, before, cleared, rejected, after = run([
+    stored, before, cleared, rejected, after = run.exchange([
         f'{{"cmd":"set_external","name":"{name}","value":{good}}}',
         event,
         {"cmd": "call"},
@@ -291,7 +323,7 @@ int main(int argc, char** argv) {
 
 
 def test_nonassignable_output(aggregate_server: Server) -> None:
-    constant, rejected, unchanged = aggregate_server([
+    constant, rejected, unchanged = aggregate_server.exchange([
         {"cmd": "get_output", "name": "constant"},
         {"cmd": "set_external", "name": "quote", "value": {"id": 42, "price": 3}},
         {"cmd": "get_output", "name": "quote"},
@@ -304,7 +336,7 @@ def test_nonassignable_output(aggregate_server: Server) -> None:
 def test_concrete_vector_types(aggregate_server: Server) -> None:
     three = {"data": [1.5, "inf", "-inf"]}
     five = {"data": [2, None, 4, 5, 6]}
-    first, second, v3, v5, short, long, invalid, unchanged = aggregate_server([
+    first, second, v3, v5, short, long, invalid, unchanged = aggregate_server.exchange([
         {"cmd": "set_external", "name": "v3", "value": three},
         {"cmd": "set_external", "name": "v5", "value": five},
         {"cmd": "get_output", "name": "v3"},
@@ -332,7 +364,7 @@ def test_borrowed_fields_are_read_only(aggregate_server: Server) -> None:
     readings = [{"label": "inf", "reading": -2.5}]
     source = {"name": "sensor"}
     for name, output, data in (("readings", "borrowed", readings), ("source", "origin", source)):
-        rejected, unchanged, borrowed = aggregate_server([
+        rejected, unchanged, borrowed = aggregate_server.exchange([
             {"cmd": "set_external", "name": name, "value": data},
             {"cmd": "get_output", "name": name},
             {"cmd": "get_output", "name": output},
@@ -348,7 +380,7 @@ def test_owned_strings_and_nested_invalid_values(aggregate_server: Server) -> No
         "offset": -128, "rank": 255, "low": -(2**63), "high": 2**64 - 1,
         "enabled": True, "count": None, "history": [None, {"value": 5}],
     }
-    stored, initial, later, read = aggregate_server([
+    stored, initial, later, read = aggregate_server.exchange([
         {"cmd": "set_external", "name": "record", "value": record},
         {"cmd": "get_output", "name": "initial"},
         {"cmd": "set_external", "name": "v3", "value": {"data": [2, 3, 4]}},
@@ -377,7 +409,7 @@ def test_rejected_scalar_preserves_record(
         "label": "original", "offset": 127, "rank": 0, "low": 2**63 - 1, "high": 0,
         "enabled": False, "count": {"value": 7}, "history": [None, None],
     }
-    stored, rejected, read = aggregate_server([
+    stored, rejected, read = aggregate_server.exchange([
         {"cmd": "set_external", "name": "record", "value": record},
         {"cmd": "set_external", "name": "record",
          "value": {**record, "label": "changed", field: bad}},
