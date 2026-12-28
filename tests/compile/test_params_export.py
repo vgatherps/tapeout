@@ -208,18 +208,13 @@ def test_exported_pre_and_post_dce_params_compile_and_run(tmp_path: Path) -> Non
     # Compile and execute with BOTH pre-DCE export_params_json(g) and post-DCE snapshot JSON.
     pre_dce_json = export_params_json(g)
     post_dce_json = export_params_json(post_snap)
-    run = build_server(tmp_path, emit_board(reg_schema, spec))
-    count = {"cmd": "get_output", "name": "count"}
-    ok = {"status": "ok"}
+    server = build_server(tmp_path, emit_board(reg_schema, spec))
     for config in (pre_dce_json, post_dce_json):
-        assert run.exchange([
-            count,
-            {"cmd": "set_external", "name": "tick", "value": None},
-            {"cmd": "call"},
-            count,
-            {"cmd": "set_external", "name": "reset", "value": 42},
-            {"cmd": "call"},
-            count,
-        ], config) == [
-            {**ok, "data": 10.5}, ok, ok, {**ok, "data": 11.5}, ok, ok, {**ok, "data": 42},
-        ]
+        with server.start(config) as board:
+            assert board.get("count") == 10.5
+            board.set(tick=None)
+            board.call()
+            assert board.get("count") == 11.5
+            board.set(reset=42)
+            board.call()
+            assert board.get("count") == 42

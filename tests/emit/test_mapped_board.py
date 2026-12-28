@@ -26,9 +26,8 @@ from tapeout.ir import (
 )
 from tapeout.prep import load_graph_json
 from tapeout.registry import RegistrySpec, StructuralScalar, load_registry_schema
-from tests.compile.test_compile_board import check_transcript
 from tests.emit import compile_cpp, dump_registry
-from tests.emit.server import Server, build_server
+from tests.emit.server import Server, build_server, run_board
 from tests.emit.test_ephemeral_tensor import run
 
 
@@ -76,13 +75,10 @@ def test_shared_scalar_preserves_per_element_validity(
     g.declare_scalar_external("offset", "F64")
     y = add(g, tensor(g, "x", 3), ExternalRef("offset"))
     g.add_output_ref("y", y.ref, type_name="F64", shape=y.shape)
-    check_transcript(
-        build_server(tmp_path, compile_board(g, registry)),
-        ({"cmd": "set_external", "name": "offset", "value": 2}, {}),
-        ({"cmd": "set_external", "name": "x", "value": [1, None, 6]}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "y"}, {"data": [3, None, 8]}),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        board.set(offset=2, x=[1, None, 6])
+        board.call()
+        assert board.get("y") == [3, None, 8]
 
 
 @pytest.fixture(scope="module")
@@ -102,28 +98,24 @@ def counters(tmp_path_factory: pytest.TempPathFactory, registry: RegistrySpec) -
 
 
 def test_tensor_reset_and_shared_pulse_keep_independent_counts(counters: Server) -> None:
-    read = {"cmd": "get_output", "name": "count"}
-    check_transcript(
-        counters,
-        ({"cmd": "set_external", "name": "x", "value": [2, 3, 7]}, {}),
-        ({"cmd": "set_external", "name": "reset", "value": None}, {}),
-        ({"cmd": "call"}, {}), (read, {"data": [2, 3, 7]}),
-        ({"cmd": "set_external", "name": "x", "value": [9, 9, 9]}, {}),
-        ({"cmd": "call"}, {}), (read, {"data": [2, 3, 7]}),
-        ({"cmd": "set_external", "name": "tick", "value": None}, {}),
-        ({"cmd": "call"}, {}), (read, {"data": [3, 4, 8]}),
-        params='[{"node_id":0,"value":0}]',
-    )
+    with counters.start('[{"node_id":0,"value":0}]') as board:
+        board.set(x=[2, 3, 7], reset=None)
+        board.call()
+        assert board.get("count") == [2, 3, 7]
+        board.set(x=[9, 9, 9])
+        board.call()
+        assert board.get("count") == [2, 3, 7]
+        board.set(tick=None)
+        board.call()
+        assert board.get("count") == [3, 4, 8]
 
 
 def test_parameter_override_initializes_every_counter(counters: Server) -> None:
-    check_transcript(
-        counters,
-        ({"cmd": "get_output", "name": "count"}, {"data": [11, 11, 11]}),
-        ({"cmd": "set_external", "name": "tick", "value": None}, {}), ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "count"}, {"data": [12, 12, 12]}),
-        params='[{"node_id":0,"value":11}]',
-    )
+    with counters.start('[{"node_id":0,"value":11}]') as board:
+        assert board.get("count") == [11, 11, 11]
+        board.set(tick=None)
+        board.call()
+        assert board.get("count") == [12, 12, 12]
 
 
 def test_scalar_event_samples_tensor_with_shared_scale(
@@ -138,17 +130,16 @@ def test_scalar_event_samples_tensor_with_shared_scale(
         events=(("tick", EventRef(tick, tick)),), tensor_inputs=(("x", x),),
     ))
     g.add_output_ref("sum", OutputRef(samples, "total"), type_name="F64", shape=x.shape)
-    read = {"cmd": "get_output", "name": "sum"}
-    check_transcript(
-        build_server(tmp_path, compile_board(g, registry)),
-        ({"cmd": "set_external", "name": "x", "value": [1, 4]}, {}),
-        ({"cmd": "set_external", "name": "tick", "value": 2}, {}),
-        ({"cmd": "call"}, {}), (read, {"data": [5, 14]}),
-        ({"cmd": "set_external", "name": "x", "value": [5, 1]}, {}),
-        ({"cmd": "call"}, {}), (read, {"data": [5, 14]}),
-        ({"cmd": "set_external", "name": "tick", "value": 1}, {}),
-        ({"cmd": "call"}, {}), (read, {"data": [21, 18]}),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        board.set(x=[1, 4], tick=2)
+        board.call()
+        assert board.get("sum") == [5, 14]
+        board.set(x=[5, 1])
+        board.call()
+        assert board.get("sum") == [5, 14]
+        board.set(tick=1)
+        board.call()
+        assert board.get("sum") == [21, 18]
 
 
 def bias_graph() -> Graph:
@@ -173,12 +164,9 @@ def test_each_init_reads_writes_and_keeps_its_own_element(
     tmp_path: Path, registry: RegistrySpec,
 ) -> None:
     g = bias_graph()
-    check_transcript(
-        build_server(tmp_path, compile_board(g, registry)),
-        ({"cmd": "get_output", "name": "initial"}, {"data": [3, 4, 6, 8]}),
-        ({"cmd": "get_output", "name": "computed"}, {"data": [4, 6, 10, 14]}),
-        params=export_params_json(g),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        assert board.get("initial") == [3, 4, 6, 8]
+        assert board.get("computed") == [4, 6, 10, 14]
 
 
 def test_immovable_states_destroy_only_completed_elements_in_reverse(
@@ -221,12 +209,11 @@ def test_two_outputs_feed_export_and_ordinary_tensor_node(
     rev = g.add_node(NodeCall("ReverseThree", tensor_inputs=(("x", doubled),)))
     g.add_output_ref("negative", OutputRef(pair, "negated"), type_name="F64", shape=x.shape)
     g.add_output_ref("reverse", OutputRef(rev, "out"), type_name="F64", shape=x.shape)
-    check_transcript(
-        build_server(tmp_path, compile_board(g, registry)),
-        ({"cmd": "set_external", "name": "x", "value": [1, 4, 7]}, {}), ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "negative"}, {"data": [-1, -4, -7]}),
-        ({"cmd": "get_output", "name": "reverse"}, {"data": [14, 8, 2]}),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        board.set(x=[1, 4, 7])
+        board.call()
+        assert board.get("negative") == [-1, -4, -7]
+        assert board.get("reverse") == [14, 8, 2]
 
 
 def test_matrix_and_column_follow_column_major_positions(
@@ -239,14 +226,11 @@ def test_matrix_and_column_follow_column_major_positions(
     column = add(g, TensorSpec(OutputRef(middle, "value"), (2,)), tensor(g, "z", 2))
     g.add_output_ref("matrix", matrix.ref, type_name="F64", shape=matrix.shape)
     g.add_output_ref("column", column.ref, type_name="F64", shape=column.shape)
-    check_transcript(
-        build_server(tmp_path, compile_board(g, registry)),
-        ({"cmd": "set_external", "name": "x", "value": [1, 2, 3, 4, 5, 6]}, {}),
-        ({"cmd": "set_external", "name": "y", "value": [9, 6, 3, 0, 8, 7]}, {}),
-        ({"cmd": "set_external", "name": "z", "value": [10, 20]}, {}), ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "matrix"}, {"data": [10, 8, 6, 4, 13, 13]}),
-        ({"cmd": "get_output", "name": "column"}, {"data": [13, 24]}),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        board.set(x=[1, 2, 3, 4, 5, 6], y=[9, 6, 3, 0, 8, 7], z=[10, 20])
+        board.call()
+        assert board.get("matrix") == [10, 8, 6, 4, 13, 13]
+        assert board.get("column") == [13, 24]
 
 
 @pytest.mark.parametrize("n", [64, 65])
@@ -277,12 +261,11 @@ def test_indexed_result_feeds_scalar_and_gather(tmp_path: Path, registry: Regist
     gathered = g.add_node(TensorGather((last, first, last), (3,), "F64"))
     g.add_output_ref("sum", OutputRef(total, "output"), type_name="F64")
     g.add_output_ref("gather", OutputRef(gathered, "value"), type_name="F64", shape=(3,))
-    check_transcript(
-        build_server(tmp_path, compile_board(g, registry)),
-        ({"cmd": "set_external", "name": "x", "value": [5, 2, 4]}, {}), ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "sum"}, {"data": 18}),
-        ({"cmd": "get_output", "name": "gather"}, {"data": [8, 10, 8]}),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        board.set(x=[5, 2, 4])
+        board.call()
+        assert board.get("sum") == 18
+        assert board.get("gather") == [8, 10, 8]
 
 
 def test_mapped_json_round_trip_emits_the_same_board(
@@ -293,11 +276,9 @@ def test_mapped_json_round_trip_emits_the_same_board(
     assert [n["map_shape"] for n in json.loads(wire)["nodes"] if "map_shape" in n] == [[4]]
     files = compile_board(load_graph_json(wire), registry)
     assert files == compile_board(g, registry)
-    check_transcript(
-        build_server(tmp_path, files),
-        ({"cmd": "get_output", "name": "computed"}, {"data": [4, 6, 10, 14]}),
-        params=export_params_json(g),
-    )
+    server = build_server(tmp_path, files)
+    with server.start(export_params_json(g)) as board:
+        assert board.get("computed") == [4, 6, 10, 14]
 
 
 def test_mapped_binding_rejects_shorter_slice(registry: RegistrySpec) -> None:
@@ -323,13 +304,11 @@ def test_one_gather_update_runs_compute_for_every_element(
     pair = TensorSpec(OutputRef(gather, "value"), (2,))
     counts = g.add_node(NodeCall("CountComputes", map_shape=(2,), tensor_inputs=(("x", pair),)))
     g.add_output_ref("calls", OutputRef(counts, "count"), type_name="F64", shape=(2,))
-    read = {"cmd": "get_output", "name": "calls"}
-    check_transcript(
-        build_server(tmp_path, compile_board(g, registry)),
-        (read, {"data": [1, 1]}),
-        ({"cmd": "set_external", "name": "x", "value": 9}, {}), ({"cmd": "call"}, {}),
-        (read, {"data": [2, 2]}),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        assert board.get("calls") == [1, 1]
+        board.set(x=9)
+        board.call()
+        assert board.get("calls") == [2, 2]
 
 
 def test_noncontiguous_row_rejected_like_any_tensor_port(registry: RegistrySpec) -> None:

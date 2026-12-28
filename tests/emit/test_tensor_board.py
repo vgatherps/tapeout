@@ -2,10 +2,9 @@
 
 import json
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from enum import IntEnum
-from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +18,6 @@ from tapeout.ir.nodes import TensorGather
 from tapeout.ir.refs import ExternalRef
 from tapeout.registry import RegistrySpec, StructuralScalar, load_registry_schema
 from tapeout.types import Tensor
-from tests.compile.test_compile_board import check_transcript
 from tests.emit import (
     _CPP,
     _compile_init_expect_failure,
@@ -27,7 +25,7 @@ from tests.emit import (
     compile_cpp,
     dump_registry,
 )
-from tests.emit.server import Server, build_server
+from tests.emit.server import Board, Server, build_server, run_board
 from tests.test_codegen import _import_module_from_path
 
 
@@ -74,9 +72,9 @@ def m(registry_path: Path) -> Any:
 
 
 @pytest.fixture(scope="module")
-def bar_board(
+def bar_server(
     tmp_path_factory: pytest.TempPathFactory, registry: RegistrySpec, m: Any
-) -> Callable[..., None]:
+) -> tuple[Server, str]:
     with Graph() as g:
         bar = m.BarBuilder(trade=m.F64.external_tensor("trade", (2,)))
         g.add_output("bar", bar)
@@ -84,62 +82,61 @@ def bar_board(
         g.add_output("values", bar[:])
         g.add_output("sum", m.RollingTensor(x=bar, window=2))
         g.add_output("dot", m.DotTensor(a=bar, b=bar))
-    run = build_server(tmp_path_factory.mktemp("bars"), compile_board(g, registry))
-    return partial(check_transcript, run, params=export_params_json(g))
+    server = build_server(tmp_path_factory.mktemp("bars"), compile_board(g, registry))
+    return server, export_params_json(g)
 
 
-def test_tensor_handler_runs_once_only_when_triggered(bar_board: Callable[..., None]) -> None:
-    total = {"cmd": "get_output", "name": "sum"}
-    bar_board(
-        ({"cmd": "set_external", "name": "trade", "value": [0, 7]}, {}),
-        ({"cmd": "call"}, {}), (total, {"data": [None, None]}),
-        ({"cmd": "set_external", "name": "trade", "value": [2, 3]}, {}),
-        ({"cmd": "call"}, {}), (total, {"data": [2, 3]}),
-        ({"cmd": "set_external", "name": "trade", "value": [0, 9]}, {}),
-        ({"cmd": "call"}, {}), (total, {"data": [2, 3]}),
-    )
+@pytest.fixture
+def bar_board(bar_server: tuple[Server, str]) -> Iterator[Board]:
+    server, params = bar_server
+    with server.start(params) as board:
+        yield board
 
 
-def test_tensor_event_cleanup_keeps_values(bar_board: Callable[..., None]) -> None:
-    bar = {"cmd": "get_event", "name": "bar"}
-    bar_board(
-        ({"cmd": "set_external", "name": "trade", "value": [2, 3]}, {}),
-        ({"cmd": "call_main_only"}, {}), (bar, {"data": [2, 3], "fired": True}),
-        ({"cmd": "call_cleanup"}, {}), (bar, {"data": [2, 3], "fired": False}),
-    )
+def test_tensor_handler_runs_once_only_when_triggered(bar_board: Board) -> None:
+    bar_board.set(trade=[0, 7])
+    bar_board.call()
+    assert bar_board.get("sum") == [None, None]
+    bar_board.set(trade=[2, 3])
+    bar_board.call()
+    assert bar_board.get("sum") == [2, 3]
+    bar_board.set(trade=[0, 9])
+    bar_board.call()
+    assert bar_board.get("sum") == [2, 3]
 
 
-def test_exported_tensor_event_buffer_reports_writes_and_fires(
-    bar_board: Callable[..., None],
-) -> None:
-    bar = {"cmd": "get_event", "name": "bar"}
-    bar_board(
-        ({"cmd": "set_external", "name": "trade", "value": [0, 7]}, {}),
-        ({"cmd": "call_main_only"}, {}), (bar, {"data": [0, 7], "fired": False}),
-        ({"cmd": "set_external", "name": "trade", "value": [2, 3]}, {}),
-        ({"cmd": "call_main_only"}, {}), (bar, {"data": [2, 3], "fired": True}),
-    )
+def test_tensor_event_cleanup_keeps_values(bar_board: Board) -> None:
+    bar_board.set(trade=[2, 3])
+    bar_board.call(cleanup=False)
+    assert bar_board.event("bar") == ([2, 3], True)
+    bar_board.cleanup()
+    assert bar_board.event("bar") == ([2, 3], False)
 
 
-def test_plain_tensor_input_reads_untriggered_write(bar_board: Callable[..., None]) -> None:
-    bar_board(
-        ({"cmd": "set_external", "name": "trade", "value": [0, 7]}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "dot"}, {"data": 49}),
-    )
+def test_exported_tensor_event_buffer_reports_writes_and_fires(bar_board: Board) -> None:
+    bar_board.set(trade=[0, 7])
+    bar_board.call(cleanup=False)
+    assert bar_board.event("bar") == ([0, 7], False)
+    bar_board.set(trade=[2, 3])
+    bar_board.call(cleanup=False)
+    assert bar_board.event("bar") == ([2, 3], True)
 
 
-def test_tensor_event_element_and_slice_export_plain_values(bar_board: Callable[..., None]) -> None:
-    first = {"cmd": "get_output", "name": "first"}
-    values = {"cmd": "get_output", "name": "values"}
-    bar_board(
-        ({"cmd": "set_external", "name": "trade", "value": [2, 3]}, {}),
-        ({"cmd": "call_main_only"}, {}),
-        (first, {"data": 2}), (values, {"data": [2, 3]}),
-        ({"cmd": "set_external", "name": "trade", "value": [0, 7]}, {}),
-        ({"cmd": "call_main_only"}, {}),
-        (first, {"data": 0}), (values, {"data": [0, 7]}),
-    )
+def test_plain_tensor_input_reads_untriggered_write(bar_board: Board) -> None:
+    bar_board.set(trade=[0, 7])
+    bar_board.call()
+    assert bar_board.get("dot") == 49
+
+
+def test_tensor_event_element_and_slice_export_plain_values(bar_board: Board) -> None:
+    bar_board.set(trade=[2, 3])
+    bar_board.call(cleanup=False)
+    assert bar_board.get("first") == 2
+    assert bar_board.get("values") == [2, 3]
+    bar_board.set(trade=[0, 7])
+    bar_board.call(cleanup=False)
+    assert bar_board.get("first") == 0
+    assert bar_board.get("values") == [0, 7]
 
 
 def test_two_writers_fire_once_with_the_latest_column(
@@ -152,23 +149,19 @@ def test_two_writers_fire_once_with_the_latest_column(
         g.add_output("book", book)
         g.add_output("sum", m.RollingTensor(x=book[:, 1].trigger_like(book), window=2))
 
-    run = build_server(tmp_path, compile_board(g, registry))
-    current = {"cmd": "get_event", "name": "book"}
-    total = {"cmd": "get_output", "name": "sum"}
-    check_transcript(
-        run,
-        ({"cmd": "set_external", "name": "bid", "value": [9, 2]}, {}),
-        ({"cmd": "set_external", "name": "ask", "value": [11, 4]}, {}),
-        ({"cmd": "call_main_only"}, {}),
-        (current, {"data": [9, 2, 11, 4], "fired": True}), (total, {"data": [11, 4]}),
-        ({"cmd": "set_external", "name": "bid", "value": [10, 3]}, {}),
-        ({"cmd": "call_main_only"}, {}),
-        (current, {"data": [10, 3, 11, 4], "fired": True}), (total, {"data": [22, 8]}),
-        ({"cmd": "set_external", "name": "ask", "value": [12, 5]}, {}),
-        ({"cmd": "call_main_only"}, {}),
-        (current, {"data": [10, 3, 12, 5], "fired": True}), (total, {"data": [23, 9]}),
-        params=export_params_json(g),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        board.set(bid=[9, 2], ask=[11, 4])
+        board.call(cleanup=False)
+        assert board.event("book") == ([9, 2, 11, 4], True)
+        assert board.get("sum") == [11, 4]
+        board.set(bid=[10, 3])
+        board.call(cleanup=False)
+        assert board.event("book") == ([10, 3, 11, 4], True)
+        assert board.get("sum") == [22, 8]
+        board.set(ask=[12, 5])
+        board.call(cleanup=False)
+        assert board.event("book") == ([10, 3, 12, 5], True)
+        assert board.get("sum") == [23, 9]
 
 
 def test_tensor_event_cannot_be_placed_in_a_gather(registry: RegistrySpec, m: Any) -> None:
@@ -190,14 +183,11 @@ def test_scalar_and_matrix_event_outputs(tmp_path: Path, registry: RegistrySpec,
         g.add_output("mid", quote.mid)
         g.add_output("book", quote.book)
 
-    run = build_server(tmp_path, compile_board(g, registry))
-    check_transcript(
-        run,
-        ({"cmd": "set_external", "name": "price", "value": 10}, {}),
-        ({"cmd": "call_main_only"}, {}),
-        ({"cmd": "get_output", "name": "mid"}, {"data": 10}),
-        ({"cmd": "get_event", "name": "book"}, {"data": [9, 11], "fired": True}),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        board.set(price=10)
+        board.call(cleanup=False)
+        assert board.get("mid") == 10
+        assert board.event("book") == ([9, 11], True)
 
 
 def test_rolling_dot_only_advances_on_x(tmp_path: Path, registry: RegistrySpec, m: Any) -> None:
@@ -207,19 +197,17 @@ def test_rolling_dot_only_advances_on_x(tmp_path: Path, registry: RegistrySpec, 
         g.add_output("z", m.DotTensor(a=x, b=y))
         g.add_output("other", m.F64.external("other"))
 
-    run = build_server(tmp_path, compile_board(g, registry))
-    z = {"cmd": "get_output", "name": "z"}
-    check_transcript(
-        run,
-        (z, {"data": None}),
-        ({"cmd": "set_external", "name": "x", "value": [1] * 32}, {}),
-        ({"cmd": "call"}, {}), (z, {"data": 32}),
-        ({"cmd": "set_external", "name": "other", "value": 7}, {}),
-        ({"cmd": "call"}, {}), (z, {"data": 32}),
-        ({"cmd": "set_external", "name": "x", "value": [2] * 32}, {}),
-        ({"cmd": "call"}, {}), (z, {"data": 192}),
-        params=export_params_json(g),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        assert board.get("z") is None
+        board.set(x=[1] * 32)
+        board.call()
+        assert board.get("z") == 32
+        board.set(other=7)
+        board.call()
+        assert board.get("z") == 32
+        board.set(x=[2] * 32)
+        board.call()
+        assert board.get("z") == 192
 
 
 @pytest.fixture(scope="module")
@@ -234,37 +222,34 @@ def rolling_board(
     spec = lower_board(g, registry)
     a, b = spec.instances.values()
     assert a.nttp_args == b.nttp_args == {"n": StructuralScalar("u64", 2)}
-    run = build_server(tmp_path_factory.mktemp("rolling"), emit_board(registry, spec))
-    return run, export_params_json(g)
+    server = build_server(tmp_path_factory.mktemp("rolling"), emit_board(registry, spec))
+    return server, export_params_json(g)
 
 
 def test_two_windows_share_a_type_and_can_change_at_creation(
     rolling_board: tuple[Server, str],
 ) -> None:
-    run, defaults = rolling_board
+    server, defaults = rolling_board
     params = json.loads(defaults)
     params[0]["value"] = 3
     for config, expected in [(defaults, [4, 5]), (json.dumps(params), [7, 10])]:
-        check_transcript(
-            run,
-            ({"cmd": "set_external", "name": "x", "value": [1, 2]}, {}),
-            ({"cmd": "call"}, {}),
-            ({"cmd": "set_external", "name": "x", "value": [2, 3]}, {}),
-            ({"cmd": "call"}, {}),
-            ({"cmd": "set_external", "name": "x", "value": [4, 5]}, {}),
-            ({"cmd": "call"}, {}),
-            ({"cmd": "get_output", "name": "a"}, {"data": expected}),
-            ({"cmd": "get_output", "name": "b"}, {"data": [6, 8]}),
-            params=config,
-        )
+        with server.start(config) as board:
+            board.set(x=[1, 2])
+            board.call()
+            board.set(x=[2, 3])
+            board.call()
+            board.set(x=[4, 5])
+            board.call()
+            assert board.get("a") == expected
+            assert board.get("b") == [6, 8]
 
 
 def test_zero_window_rejected_at_board_creation(rolling_board: tuple[Server, str]) -> None:
-    run, defaults = rolling_board
+    server, defaults = rolling_board
     params = json.loads(defaults)
     params[1]["value"] = 0
-    with pytest.raises(subprocess.CalledProcessError) as failure:
-        run.exchange([], params=json.dumps(params))
+    with pytest.raises(subprocess.CalledProcessError) as failure, server.start(json.dumps(params)):
+        pass
     assert failure.value.returncode == 1
     assert "RollingTensor window must be positive" in failure.value.stderr
 
@@ -277,15 +262,13 @@ def test_float_vector_samples_on_double_tick(
         tick = m.F64.external("tick")
         g.add_output("swapped", m.SwapPair(x=x.trigger_like(tick)))
 
-    run = build_server(tmp_path, compile_board(g, registry))
-    swapped = {"cmd": "get_output", "name": "swapped"}
-    check_transcript(
-        run,
-        ({"cmd": "set_external", "name": "x", "value": [1.5, -2.25]}, {}),
-        ({"cmd": "call"}, {}), (swapped, {"data": [None, None]}),
-        ({"cmd": "set_external", "name": "tick", "value": 1}, {}),
-        ({"cmd": "call"}, {}), (swapped, {"data": [-2.25, 1.5]}),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        board.set(x=[1.5, -2.25])
+        board.call()
+        assert board.get("swapped") == [None, None]
+        board.set(tick=1)
+        board.call()
+        assert board.get("swapped") == [-2.25, 1.5]
 
 
 def test_window_samples_current_data_once_per_tick(
@@ -296,20 +279,22 @@ def test_window_samples_current_data_once_per_tick(
         tick = m.F64.external("tick")
         g.add_output("sum", m.RollingTensor(x=x.trigger_like(tick), window=2))
 
-    run = build_server(tmp_path, compile_board(g, registry))
-    total = {"cmd": "get_output", "name": "sum"}
-    pulse = {"cmd": "set_external", "name": "tick", "value": 1}
-    check_transcript(
-        run,
-        ({"cmd": "set_external", "name": "x", "value": [2, 3]}, {}),
-        ({"cmd": "call"}, {}), (total, {"data": [None, None]}),
-        (pulse, {}), ({"cmd": "call"}, {}), (total, {"data": [2, 3]}),
-        ({"cmd": "set_external", "name": "x", "value": [4, 5]}, {}),
-        ({"cmd": "call"}, {}), (total, {"data": [2, 3]}),
-        (pulse, {}), ({"cmd": "call"}, {}), (total, {"data": [6, 8]}),
-        (pulse, {}), ({"cmd": "call"}, {}), (total, {"data": [8, 10]}),
-        params=export_params_json(g),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        board.set(x=[2, 3])
+        board.call()
+        assert board.get("sum") == [None, None]
+        board.set(tick=1)
+        board.call()
+        assert board.get("sum") == [2, 3]
+        board.set(x=[4, 5])
+        board.call()
+        assert board.get("sum") == [2, 3]
+        board.set(tick=1)
+        board.call()
+        assert board.get("sum") == [6, 8]
+        board.set(tick=1)
+        board.call()
+        assert board.get("sum") == [8, 10]
 
 
 def test_unexported_tensor_survives_between_updates(
@@ -321,16 +306,12 @@ def test_unexported_tensor_survives_between_updates(
         held = m.RollingTensor(x=x.trigger_like(tick), window=1)
         g.add_output("dot", m.DotTensor(a=x, b=held))
 
-    run = build_server(tmp_path, compile_board(g, registry))
-    check_transcript(
-        run,
-        ({"cmd": "set_external", "name": "x", "value": [2, 3]}, {}),
-        ({"cmd": "set_external", "name": "tick", "value": 1}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "set_external", "name": "x", "value": [5, 7]}, {}),
-        ({"cmd": "call"}, {}), ({"cmd": "get_output", "name": "dot"}, {"data": 31}),
-        params=export_params_json(g),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        board.set(x=[2, 3], tick=1)
+        board.call()
+        board.set(x=[5, 7])
+        board.call()
+        assert board.get("dot") == 31
 
 
 def test_one_out_of_line_sum_at_two_lengths(tmp_path: Path, registry: RegistrySpec, m: Any) -> None:
@@ -339,16 +320,11 @@ def test_one_out_of_line_sum_at_two_lengths(tmp_path: Path, registry: RegistrySp
         g.add_output("five", m.Sum(x))
         g.add_output("seven", m.Sum(Tensor.from_1d([x[0], x[1], x[2], x[3], x[4], x[1], x[4]])))
 
-    run = build_server(
-        tmp_path, compile_board(g, registry), node_source=_CPP / "tests/nodes/sum.cpp"
-    )
-    check_transcript(
-        run,
-        ({"cmd": "set_external", "name": "x", "value": [1, 2, 3, 4, 5]}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "five"}, {"data": 15}),
-        ({"cmd": "get_output", "name": "seven"}, {"data": 22}),
-    )
+    with run_board(tmp_path, g, registry, node_source=_CPP / "tests/nodes/sum.cpp") as board:
+        board.set(x=[1, 2, 3, 4, 5])
+        board.call()
+        assert board.get("five") == 15
+        assert board.get("seven") == 22
 
 
 _SIZE_ERROR = "tapeout: tensor size in the graph differs from the size this port declares"
@@ -431,13 +407,10 @@ def test_dynamic_matrix_receives_rows_then_columns(
         data = m.F64.external_tensor("data", (2, 3))
         g.add_output("difference", m.CornerDifference(data))
 
-    run = build_server(tmp_path, compile_board(g, registry))
-    check_transcript(
-        run,
-        ({"cmd": "set_external", "name": "data", "value": [1, 2, 3, 4, 5, 6]}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "difference"}, {"data": 5 - 2}),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        board.set(data=[1, 2, 3, 4, 5, 6])
+        board.call()
+        assert board.get("difference") == 5 - 2
 
 
 def test_output_buffer_is_column_major_and_separate_from_inputs(
@@ -450,15 +423,11 @@ def test_output_buffer_is_column_major_and_separate_from_inputs(
         data = m.F64.external_tensor("data", (2, 3))
         g.add_output("rows", m.RowSums(a=data, b=square))
 
-    run = build_server(tmp_path, compile_board(g, registry))
-    check_transcript(
-        run,
-        ({"cmd": "set_external", "name": "a", "value": [1, 2, 3, 4]}, {}),
-        ({"cmd": "set_external", "name": "data", "value": [1, 2, 3, 4, 5, 6]}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "square"}, {"data": [7, 10, 15, 22]}),
-        ({"cmd": "get_output", "name": "rows"}, {"data": [31, 44]}),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        board.set(a=[1, 2, 3, 4], data=[1, 2, 3, 4, 5, 6])
+        board.call()
+        assert board.get("square") == [7, 10, 15, 22]
+        assert board.get("rows") == [31, 44]
 
 
 def test_matmul_elements_columns_and_reshape(
@@ -477,24 +446,18 @@ def test_matmul_elements_columns_and_reshape(
         g.add_output("one", c[1:2, 2])
         g.add_output("block", c[:, 1:3].reshape(6)[1:5])
 
-    run = build_server(
-        tmp_path, compile_board(g, registry), node_source=_CPP / "tests/nodes/sum.cpp"
-    )
     values = [1, 2, 3, 10, 20, 30, 100, 200, 300, 1000, 2000, 3000]
-    check_transcript(
-        run,
-        ({"cmd": "set_external", "name": "a", "value": [1, 2, 3]}, {}),
-        ({"cmd": "set_external", "name": "b", "value": [1, 10, 100, 1000]}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "element"}, {"data": 200}),
-        ({"cmd": "get_output", "name": "column_sum"}, {"data": 60}),
-        ({"cmd": "get_output", "name": "total"}, {"data": 6666}),
-        ({"cmd": "get_output", "name": "corners"}, {"data": [1, 3000]}),
-        ({"cmd": "get_output", "name": "c"}, {"data": values}),
-        ({"cmd": "get_output", "name": "col"}, {"data": [10, 20, 30]}),
-        ({"cmd": "get_output", "name": "one"}, {"data": [200]}),
-        ({"cmd": "get_output", "name": "block"}, {"data": [20, 30, 100, 200]}),
-    )
+    with run_board(tmp_path, g, registry, node_source=_CPP / "tests/nodes/sum.cpp") as board:
+        board.set(a=[1, 2, 3], b=[1, 10, 100, 1000])
+        board.call()
+        assert board.get("element") == 200
+        assert board.get("column_sum") == 60
+        assert board.get("total") == 6666
+        assert board.get("corners") == [1, 3000]
+        assert board.get("c") == values
+        assert board.get("col") == [10, 20, 30]
+        assert board.get("one") == [200]
+        assert board.get("block") == [20, 30, 100, 200]
 
 
 def test_gather_from_output_refreshes_in_both_groups(
@@ -508,18 +471,16 @@ def test_gather_from_output_refreshes_in_both_groups(
         g.add_trigger_group("right", [b])
         g.add_output("pair", Tensor.from_1d([c.T[2, 1], c[2, 3]]))
 
-    run = build_server(tmp_path, compile_board(g, registry))
-    pair = {"cmd": "get_output", "name": "pair"}
-    check_transcript(
-        run,
-        ({"cmd": "set_external", "name": "a", "value": [1, 2, 3]}, {}),
-        ({"cmd": "set_external", "name": "b", "value": [1, 10, 100, 1000]}, {}),
-        ({"cmd": "call"}, {}), (pair, {"data": [200, 3000]}),
-        ({"cmd": "set_external", "name": "a", "value": [4, 5, 6]}, {}),
-        ({"cmd": "call_group", "name": "left"}, {}), (pair, {"data": [500, 6000]}),
-        ({"cmd": "set_external", "name": "b", "value": [2, 20, 200, 2000]}, {}),
-        ({"cmd": "call_group", "name": "right"}, {}), (pair, {"data": [1000, 12000]}),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        board.set(a=[1, 2, 3], b=[1, 10, 100, 1000])
+        board.call()
+        assert board.get("pair") == [200, 3000]
+        board.set(a=[4, 5, 6])
+        board.call("left")
+        assert board.get("pair") == [500, 6000]
+        board.set(b=[2, 20, 200, 2000])
+        board.call("right")
+        assert board.get("pair") == [1000, 12000]
 
 
 @pytest.mark.parametrize("export", [False, True], ids=["input", "export"])
@@ -600,15 +561,12 @@ def test_scalar_through_transpose_and_irregular_reshape(
         g.add_output("flat", x.T.reshape(12)[5])
         g.add_output("run", x[:2, 1:3].reshape(4)[2:])
 
-    run = build_server(tmp_path, compile_board(g, registry))
-    check_transcript(
-        run,
-        ({"cmd": "set_external", "name": "x", "value": list(range(1, 13))}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "transposed"}, {"data": 2}),
-        ({"cmd": "get_output", "name": "flat"}, {"data": 5}),
-        ({"cmd": "get_output", "name": "run"}, {"data": [7, 8]}),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        board.set(x=list(range(1, 13)))
+        board.call()
+        assert board.get("transposed") == 2
+        assert board.get("flat") == 5
+        assert board.get("run") == [7, 8]
 
 
 def test_double_transpose_and_one_row_are_contiguous(
@@ -657,17 +615,14 @@ def test_event_samples_column_and_scalar_node_reads_element(
         g.add_output("sample", y)
         g.add_output("sum", m.Add(a=y[3], b=y[0]))
 
-    run = build_server(tmp_path, compile_board(g, registry))
-    check_transcript(
-        run,
-        ({"cmd": "set_external", "name": "x", "value": list(range(1, 13))}, {}),
-        ({"cmd": "call"}, {}), ({"cmd": "get_output", "name": "sum"}, {"data": None}),
-        ({"cmd": "set_external", "name": "tick", "value": 1}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "sample"}, {"data": [4, 5, 6, 7, 8, 9]}),
-        ({"cmd": "get_output", "name": "sum"}, {"data": 11}),
-        params=export_params_json(g),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        board.set(x=list(range(1, 13)))
+        board.call()
+        assert board.get("sum") is None
+        board.set(tick=1)
+        board.call()
+        assert board.get("sample") == [4, 5, 6, 7, 8, 9]
+        assert board.get("sum") == 11
 
 
 def test_reject_row_as_tensor_event_data(registry: RegistrySpec, m: Any) -> None:
@@ -687,10 +642,9 @@ def test_init_reads_element_only_after_its_producer(
         y = m.Snapshot(Tensor.from_1d(values))
         g.add_output("last", m.ScalarSnapshot(y[3]))
     spec = lower_board(g, registry)
-    run = build_server(tmp_path, emit_board(registry, spec))
-    check_transcript(
-        run, ({"cmd": "get_output", "name": "last"}, {"data": 3}), params=export_params_json(g)
-    )
+    server = build_server(tmp_path, emit_board(registry, spec))
+    with server.start(export_params_json(g)) as board:
+        assert board.get("last") == 3
 
     *early, producer, reader = spec.instances
     instances = {i: spec.instances[i] for i in (*early, reader, producer)}
@@ -709,21 +663,17 @@ def test_gather_slice_ignores_updates_to_other_slots(
         g.add_output("alert", alert.alert)
         g.add_output("both", dense)
 
-    run = build_server(
-        tmp_path, compile_board(g, registry), node_source=_CPP / "tests/nodes/sum.cpp"
-    )
-    read = {"cmd": "get_event", "name": "alert"}
-    check_transcript(
-        run,
-        ({"cmd": "set_external", "name": "x", "value": 3}, {}),
-        ({"cmd": "call_main_only"}, {}), (read, {"data": 3, "fired": True}),
-        ({"cmd": "set_external", "name": "y", "value": 7}, {}),
-        ({"cmd": "call_main_only"}, {}), (read, {"data": 3, "fired": False}),
-        ({"cmd": "get_output", "name": "both"}, {"data": [3, 7]}),
-        ({"cmd": "set_external", "name": "x", "value": 5}, {}),
-        ({"cmd": "call_main_only"}, {}), (read, {"data": 5, "fired": True}),
-        params=export_params_json(g),
-    )
+    with run_board(tmp_path, g, registry, node_source=_CPP / "tests/nodes/sum.cpp") as board:
+        board.set(x=3)
+        board.call(cleanup=False)
+        assert board.event("alert") == (3, True)
+        board.set(y=7)
+        board.call(cleanup=False)
+        assert board.event("alert") == (3, False)
+        assert board.get("both") == [3, 7]
+        board.set(x=5)
+        board.call(cleanup=False)
+        assert board.event("alert") == (5, True)
 
 
 def test_init_checks_only_selected_gather_slots(
@@ -738,13 +688,10 @@ def test_init_checks_only_selected_gather_slots(
         g.add_output("tail", dense[3:5])
 
     spec = lower_board(g, registry)
-    run = build_server(tmp_path, emit_board(registry, spec))
-    check_transcript(
-        run,
-        ({"cmd": "get_output", "name": "copy"}, {"data": [0, 1, 2, 3]}),
-        ({"cmd": "get_output", "name": "tail"}, {"data": [2, 3]}),
-        params=export_params_json(g),
-    )
+    server = build_server(tmp_path, emit_board(registry, spec))
+    with server.start(export_params_json(g)) as board:
+        assert board.get("copy") == [0, 1, 2, 3]
+        assert board.get("tail") == [2, 3]
 
 
 def test_views_of_a_shared_gather(tmp_path: Path, registry: RegistrySpec, m: Any) -> None:
@@ -763,18 +710,13 @@ def test_views_of_a_shared_gather(tmp_path: Path, registry: RegistrySpec, m: Any
             g.add_output(f"{name}_sum", m.Sum(x=view.reshape(len(values))))
         # The row and the transpose each need their own.
         assert sum(isinstance(node, TensorGather) for node in g.nodes.values()) == 3
-    run = build_server(
-        tmp_path, compile_board(g, registry), node_source=_CPP / "tests/nodes/sum.cpp"
-    )
-    check_transcript(
-        run,
-        *(({"cmd": "set_external", "name": f"x{i}", "value": i}, {}) for i in range(6)),
-        ({"cmd": "call_main_only"}, {}),
-        *(({"cmd": "get_output", "name": k}, {"data": v}) for k, (_, v) in views.items()),
-        *(({"cmd": "get_output", "name": f"{k}_sum"}, {"data": sum(v)})
-          for k, (_, v) in views.items()),
-        params=export_params_json(g),
-    )
+    with run_board(tmp_path, g, registry, node_source=_CPP / "tests/nodes/sum.cpp") as board:
+        board.set(**{f"x{i}": i for i in range(6)})
+        board.call(cleanup=False)
+        for name, (_, values) in views.items():
+            assert board.get(name) == values
+        for name, (_, values) in views.items():
+            assert board.get(f"{name}_sum") == sum(values)
 
 
 def test_export_slice_must_fit_its_storage(registry: RegistrySpec, m: Any) -> None:
@@ -814,11 +756,8 @@ def test_init_reads_gather_and_node_output(tmp_path: Path, registry: RegistrySpe
         first = m.Snapshot(Tensor.from_1d([a, b, a, b]))
         g.add_output("copy", m.Snapshot(first))
 
-    run = build_server(tmp_path, compile_board(g, registry))
-    check_transcript(
-        run, ({"cmd": "get_output", "name": "copy"}, {"data": [2, 3, 2, 3]}),
-        params=export_params_json(g),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        assert board.get("copy") == [2, 3, 2, 3]
 
 
 def test_init_rejects_late_gather_producer(registry: RegistrySpec, m: Any) -> None:

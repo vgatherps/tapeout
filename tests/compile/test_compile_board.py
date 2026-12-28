@@ -30,7 +30,7 @@ from tapeout.prep import DecodedParamStruct, GraphSnapshot, load_graph_json
 from tapeout.registry import RegistrySpec, StructuralScalar, load_registry_schema
 from tapeout.types import Tensor
 from tests.emit import REGISTRY_PATH
-from tests.emit.server import Server, build_server, run_board
+from tests.emit.server import BoardError, build_server, run_board
 from tests.prep.builders import import_generated_basic_module, make_registry, method, node_def, port
 
 
@@ -70,19 +70,6 @@ def _registry_with_constant_f64() -> RegistrySpec:
         }
     ).nodes[0]
     return base_registry.model_copy(update={"nodes": (*base_registry.nodes, const_node)})
-
-
-def check_transcript(
-    run: Server,
-    *steps: tuple[dict[str, Any], dict[str, Any]],
-    params: str | None = None,
-) -> None:
-    replies = run.exchange([cmd for cmd, _ in steps], params)
-    for (cmd, expected), reply in zip(steps, replies, strict=True):
-        if expected == {"status": "error"}:
-            assert reply["status"] == "error" and reply["message"], (cmd, reply)
-        else:
-            assert reply == {"status": "ok", **expected}, cmd
 
 
 def test_mapped_factories_on_the_server(tmp_path: Path) -> None:
@@ -161,43 +148,37 @@ def test_end_to_end_generated_dsl_to_compiled_board_live_and_wire(tmp_path: Path
         ]
     )
 
-    run = build_server(tmp_path, bundle)
-    count = {"cmd": "get_output", "name": "count"}
-    total_out = {"cmd": "get_output", "name": "total"}
-    alert_out = {"cmd": "get_event", "name": "alert_val"}
-    logged_out = {"cmd": "get_output", "name": "logged"}
-    fired = {"data": 11, "fired": True}
-    cleared = {"data": 11, "fired": False}
+    server = build_server(tmp_path, bundle)
     for params in (params_json, named_params):
-        check_transcript(
-            run,
-            (count, {"data": 8}),
-            (total_out, {"data": None}),
-            (alert_out, {"data": None, "fired": False}),
-            ({"cmd": "set_external", "name": "tick", "value": None}, {}),
-            ({"cmd": "call_group", "name": "ticks_only"}, {}),
-            (count, {"data": 9}),
-            (alert_out, {"data": None, "fired": False}),
-            ({"cmd": "set_external", "name": "px", "value": 2.0}, {}),
-            ({"cmd": "call_group_main_only", "name": "px_only"}, {}),
-            (total_out, {"data": 11}),
-            ({"cmd": "get_event", "name": "total"}, {"status": "error"}),
-            ({"cmd": "get_output", "name": "alert_val"}, {"status": "error"}),
-            (alert_out, fired),
-            (logged_out, {"data": 11}),
+        with server.start(params) as board:
+            assert board.get("count") == 8
+            assert board.get("total") is None
+            assert board.event("alert_val") == (None, False)
+            board.set(tick=None)
+            board.call("ticks_only")
+            assert board.get("count") == 9
+            assert board.event("alert_val") == (None, False)
+            board.set(px=2.0)
+            board.call("px_only", cleanup=False)
+            assert board.get("total") == 11
+            with pytest.raises(BoardError):
+                board.event("total")
+            with pytest.raises(BoardError):
+                board.get("alert_val")
+            assert board.event("alert_val") == (11, True)
+            assert board.get("logged") == 11
             # A rejected write must not clean up the previous call.
-            ({"cmd": "set_external", "name": "px", "value": "bad"}, {"status": "error"}),
-            (alert_out, fired),
-            ({"cmd": "call_cleanup"}, {}),
-            (alert_out, cleared),
-            ({"cmd": "set_external", "name": "reset", "value": 1.0}, {}),
-            ({"cmd": "call_main_only"}, {}),
-            (count, {"data": 1}),
-            (total_out, {"data": 3}),
-            (alert_out, cleared),
-            (logged_out, {"data": 11}),
-            params=params,
-        )
+            with pytest.raises(BoardError):
+                board.set(px="bad")
+            assert board.event("alert_val") == (11, True)
+            board.cleanup()
+            assert board.event("alert_val") == (11, False)
+            board.set(reset=1.0)
+            board.call(cleanup=False)
+            assert board.get("count") == 1
+            assert board.get("total") == 3
+            assert board.event("alert_val") == (11, False)
+            assert board.get("logged") == 11
 
 
 def test_overlapping_groups_propagate_repeated_and_nested_copies(tmp_path: Path) -> None:
@@ -222,26 +203,18 @@ def test_overlapping_groups_propagate_repeated_and_nested_copies(tmp_path: Path)
         g.add_output("nested", nested)
         g.add_output("samples", samples.trigger_like(x))
 
-    run = build_server(tmp_path, compile_board(g, registry))
-    inner_out = {"cmd": "get_output", "name": "inner"}
-    nested_out = {"cmd": "get_output", "name": "nested"}
-    samples_out = {"cmd": "get_event", "name": "samples"}
-    check_transcript(
-        run,
-        ({"cmd": "set_external", "name": "x", "value": 3}, {}),
-        ({"cmd": "set_external", "name": "a", "value": None}, {}),
-        ({"cmd": "set_external", "name": "b", "value": None}, {}),
-        ({"cmd": "call_group_main_only", "name": "xa"}, {}),
-        (inner_out, {"data": [3, 3]}),
-        (nested_out, {"data": [3, 3, 3]}),
-        (samples_out, {"data": [3, 3, 0], "fired": True}),
+    with run_board(tmp_path, g, registry) as board:
+        board.set(x=3, a=None, b=None)
+        board.call("xa", cleanup=False)
+        assert board.get("inner") == [3, 3]
+        assert board.get("nested") == [3, 3, 3]
+        assert board.event("samples") == ([3, 3, 0], True)
         # b is still pending. Its handler must read the new copy, not the one from xa.
-        ({"cmd": "set_external", "name": "x", "value": 8}, {}),
-        ({"cmd": "call_group_main_only", "name": "xb"}, {}),
-        (inner_out, {"data": [8, 8]}),
-        (nested_out, {"data": [8, 8, 8]}),
-        (samples_out, {"data": [3, 8, 8], "fired": True}),
-    )
+        board.set(x=8)
+        board.call("xb", cleanup=False)
+        assert board.get("inner") == [8, 8]
+        assert board.get("nested") == [8, 8, 8]
+        assert board.event("samples") == ([3, 8, 8], True)
 
 
 def test_external_plain_and_sampled_exports(tmp_path: Path) -> None:
@@ -275,38 +248,31 @@ def test_external_plain_and_sampled_exports(tmp_path: Path) -> None:
 
     bundle = compile_board(g, registry)
     assert bundle == compile_board(load_graph_json(g.to_json()), registry)
-    run = build_server(tmp_path, bundle)
+    server = build_server(tmp_path, bundle)
     data = [1, 2, 3, 4, 5, 6]
-    original = {"cmd": "get_event", "name": "original"}
-    sampled_out = {"cmd": "get_event", "name": "sampled"}
-    last = {"cmd": "get_output", "name": "last"}
-    fired = {"data": data, "fired": True}
-    idle = {"data": data, "fired": False}
-    check_transcript(
-        run,
-        ({"cmd": "set_external", "name": "matrix", "value": data}, {}),
-        ({"cmd": "call_main_only"}, {}),
-        (original, fired),
-        ({"cmd": "get_output", "name": "plain"}, {"data": data}),
-        ({"cmd": "get_event", "name": "plain"}, {"status": "error"}),
-        (sampled_out, idle),
-        ({"cmd": "set_external", "name": "x", "value": 7}, {}),
-        ({"cmd": "set_external", "name": "a", "value": None}, {}),
-        ({"cmd": "call_main_only"}, {}),
-        (original, idle),
-        (sampled_out, idle),
-        (last, {"data": 0}),
-        ({"cmd": "set_external", "name": "x", "value": 9}, {}),
-        ({"cmd": "call"}, {}),
-        (last, {"data": 0}),
-        ({"cmd": "set_external", "name": "b", "value": None}, {}),
-        ({"cmd": "call_main_only"}, {}),
-        (original, idle),
-        (sampled_out, fired),
-        (last, {"data": 9}),
-        ({"cmd": "call_cleanup"}, {}),
-        (sampled_out, idle),
-    )
+    with server.start() as board:
+        board.set(matrix=data)
+        board.call(cleanup=False)
+        assert board.event("original") == (data, True)
+        assert board.get("plain") == data
+        with pytest.raises(BoardError):
+            board.event("plain")
+        assert board.event("sampled") == (data, False)
+        board.set(x=7, a=None)
+        board.call(cleanup=False)
+        assert board.event("original") == (data, False)
+        assert board.event("sampled") == (data, False)
+        assert board.get("last") == 0
+        board.set(x=9)
+        board.call()
+        assert board.get("last") == 0
+        board.set(b=None)
+        board.call(cleanup=False)
+        assert board.event("original") == (data, False)
+        assert board.event("sampled") == (data, True)
+        assert board.get("last") == 9
+        board.cleanup()
+        assert board.event("sampled") == (data, False)
 
 
 def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) -> None:
@@ -365,29 +331,28 @@ def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) 
     assert spec == lower_board(load_graph_json(g.to_json()), registry)
 
     bundle = compile_board(g, registry, name="gather_board")
-    run = build_server(tmp_path, bundle, main=Path(__file__).with_name("book_server.cpp"))
+    server = build_server(tmp_path, bundle, main=Path(__file__).with_name("book_server.cpp"))
     book = {"bid": {"price": 100.25, "size": 5}, "ask": {"price": "inf", "size": 7}}
     books = [None, book]
-    snapshot = {"cmd": "get_output", "name": "snapshot"}
-    vec = {"cmd": "get_output", "name": "vec"}
-    check_transcript(
-        run,
-        ({"cmd": "get_output", "name": "fixed"}, {"data": 2.5}),
-        (vec, {"data": [None, None, None, 2.5, None]}),
-        ({"cmd": "set_external", "name": "books", "value": books}, {}),
-        ({"cmd": "set_external", "name": "bias", "value": 0.75}, {}),
-        ({"cmd": "call"}, {}),
-        (vec, {"data": [101, 0.75, 100.25, 2.5, 101]}),
-        ({"cmd": "get_output", "name": "bid_px"}, {"data": 100.25}),
-        (snapshot, {"data": books}),
-        ({"cmd": "set_external", "name": "bias", "value": 1.75}, {}),
-        ({"cmd": "call"}, {}),
-        (vec, {"data": [102, 1.75, 100.25, 2.5, 102]}),
-        ({"cmd": "get_event", "name": "snapshot"}, {"status": "error"}),
-        ({"cmd": "set_external", "name": "books", "value": [book]}, {"status": "error"}),
-        ({"cmd": "set_external", "name": "books", "value": [book, {}]}, {"status": "error"}),
-        (snapshot, {"data": books}),  # No partial write if the second BBO fails to decode.
-    )
+    with server.start() as board:
+        assert board.get("fixed") == 2.5
+        assert board.get("vec") == [None, None, None, 2.5, None]
+        board.set(books=books, bias=0.75)
+        board.call()
+        assert board.get("vec") == [101, 0.75, 100.25, 2.5, 101]
+        assert board.get("bid_px") == 100.25
+        assert board.get("snapshot") == books
+        board.set(bias=1.75)
+        board.call()
+        assert board.get("vec") == [102, 1.75, 100.25, 2.5, 102]
+        with pytest.raises(BoardError):
+            board.event("snapshot")
+        with pytest.raises(BoardError):
+            board.set(books=[book])
+        with pytest.raises(BoardError):
+            board.set(books=[book, {}])
+        # No partial write if the second BBO fails to decode.
+        assert board.get("snapshot") == books
 
 
 def test_public_board_paths_reject_invalid_physical_bindings() -> None:
@@ -464,23 +429,19 @@ def test_native_indexed_views_keep_physical_slots_and_projected_fields(tmp_path:
     assert Copy(Ref(BufferRef(6), 3), Ref(BufferRef(0), 1)) in spec.calls.values()
 
     bundle = compile_board(snap, registry)
-    run = build_server(tmp_path, bundle, main=Path(__file__).with_name("book_server.cpp"))
+    server = build_server(tmp_path, bundle, main=Path(__file__).with_name("book_server.cpp"))
     book = {"bid": {"price": 41.25, "size": 5}, "ask": {"price": 42, "size": 7}}
     data = [None, None, None, None, book, None]
-    pair = {"cmd": "get_output", "name": "pair"}
-    positive = {"cmd": "get_event", "name": "positive"}
-    check_transcript(
-        run,
-        ({"cmd": "set_external", "name": "books", "value": data}, {}),
-        ({"cmd": "call_main_only"}, {}),
-        ({"cmd": "get_output", "name": "selected"}, {"data": 41.25}),
-        (pair, {"data": [41.25, 41.25]}),
-        (positive, {"data": None, "fired": True}),
-        ({"cmd": "set_external", "name": "other", "value": 99}, {}),
-        ({"cmd": "call_group_main_only", "name": "other_only"}, {}),
-        (positive, {"data": None, "fired": False}),
-        (pair, {"data": [41.25, 41.25]}),
-    )
+    with server.start() as board:
+        board.set(books=data)
+        board.call(cleanup=False)
+        assert board.get("selected") == 41.25
+        assert board.get("pair") == [41.25, 41.25]
+        assert board.event("positive") == (None, True)
+        board.set(other=99)
+        board.call("other_only", cleanup=False)
+        assert board.event("positive") == (None, False)
+        assert board.get("pair") == [41.25, 41.25]
 
 
 def test_end_to_end_out_of_order_wire_snapshot_and_shared_dso(tmp_path: Path) -> None:
@@ -534,35 +495,29 @@ def test_end_to_end_out_of_order_wire_snapshot_and_shared_dso(tmp_path: Path) ->
     bundle = compile_board(snap, registry, name="dso_board", shared=True)
     params_json = export_params_json(snap)
 
-    run = build_server(tmp_path, bundle)
-    positive = {"cmd": "get_event", "name": "positive"}
-    clocked_out = {"cmd": "get_event", "name": "clocked"}
-    copied = {"cmd": "get_output", "name": "copied"}
-    check_transcript(
-        run,
-        ({"cmd": "set_external", "name": "x", "value": 4.5}, {}),
-        ({"cmd": "call_main_only"}, {}),
-        ({"cmd": "get_output", "name": "y"}, {"data": 10}),
-        ({"cmd": "get_output", "name": "nested"}, {"data": [4.5]}),
-        (positive, {"data": None, "fired": True}),
-        (clocked_out, {"data": None, "fired": False}),
-        (copied, {"data": [0]}),
-        ({"cmd": "set_external", "name": "other", "value": 7.0}, {}),
-        ({"cmd": "call_group_main_only", "name": "other_only"}, {}),
-        (positive, {"data": None, "fired": False}),
-        ({"cmd": "set_external", "name": "clk", "value": None}, {}),
-        ({"cmd": "call_main_only"}, {}),
-        (clocked_out, {"data": None, "fired": True}),
-        (copied, {"data": [4.5]}),
-        ({"cmd": "call_cleanup"}, {}),
-        ({"cmd": "set_external", "name": "x", "value": -2.0}, {}),
-        ({"cmd": "call_main_only"}, {}),
-        (clocked_out, {"data": None, "fired": False}),
-        (copied, {"data": [4.5]}),
-        ({"cmd": "call_cleanup"}, {}),
-        ({"cmd": "set_external", "name": "clk", "value": None}, {}),
-        ({"cmd": "call_main_only"}, {}),
-        (clocked_out, {"data": None, "fired": False}),
-        (copied, {"data": [-2]}),
-        params=params_json,
-    )
+    server = build_server(tmp_path, bundle)
+    with server.start(params_json) as board:
+        board.set(x=4.5)
+        board.call(cleanup=False)
+        assert board.get("y") == 10
+        assert board.get("nested") == [4.5]
+        assert board.event("positive") == (None, True)
+        assert board.event("clocked") == (None, False)
+        assert board.get("copied") == [0]
+        board.set(other=7.0)
+        board.call("other_only", cleanup=False)
+        assert board.event("positive") == (None, False)
+        board.set(clk=None)
+        board.call(cleanup=False)
+        assert board.event("clocked") == (None, True)
+        assert board.get("copied") == [4.5]
+        board.cleanup()
+        board.set(x=-2.0)
+        board.call(cleanup=False)
+        assert board.event("clocked") == (None, False)
+        assert board.get("copied") == [4.5]
+        board.cleanup()
+        board.set(clk=None)
+        board.call(cleanup=False)
+        assert board.event("clocked") == (None, False)
+        assert board.get("copied") == [-2]
