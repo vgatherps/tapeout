@@ -746,6 +746,34 @@ def test_init_checks_only_selected_gather_slots(
     )
 
 
+def test_views_of_a_shared_gather(tmp_path: Path, registry: RegistrySpec, m: Any) -> None:
+    with Graph() as g:
+        x = [m.F64.external(f"x{i}") for i in range(6)]
+        mat = Tensor.from_2d([[x[0], x[3]], [x[1], x[4]], [x[2], x[5]]])
+        views = {
+            "column": (mat[:, 1], [3, 4, 5]),
+            "middle": (mat.reshape(6)[1:5], [1, 2, 3, 4]),
+            "wide": (mat.reshape(2, 3), [0, 1, 2, 3, 4, 5]),
+            "row": (mat[1, :], [1, 4]),
+            "flipped": (mat.T, [0, 3, 1, 4, 2, 5]),
+        }
+        for name, (view, values) in views.items():
+            g.add_output(name, view)
+            g.add_output(f"{name}_sum", m.Sum(x=view.reshape(len(values))))
+    run = build_server(
+        tmp_path, compile_board(g, registry), node_source=_CPP / "tests/nodes/sum.cpp"
+    )
+    check_transcript(
+        run,
+        *(({"cmd": "set_external", "name": f"x{i}", "value": i}, {}) for i in range(6)),
+        ({"cmd": "call_main_only"}, {}),
+        *(({"cmd": "get_output", "name": k}, {"data": v}) for k, (_, v) in views.items()),
+        *(({"cmd": "get_output", "name": f"{k}_sum"}, {"data": sum(v)})
+          for k, (_, v) in views.items()),
+        params=export_params_json(g),
+    )
+
+
 def test_export_slice_must_fit_its_storage(registry: RegistrySpec, m: Any) -> None:
     with Graph() as g:
         x = m.F64.external_tensor("x", (3, 4))
