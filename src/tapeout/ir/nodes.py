@@ -325,6 +325,8 @@ class NodeCall:
                     f"(StructuralScalar or StructuralStruct), got {type(v).__name__}"
                 )
         if self.map_shape is not None:
+            if not isinstance(self.map_shape, tuple):
+                raise TypeError(f"{self.definition} map_shape must be a tuple")
             _validate_positive_shape(self.map_shape, context=f"{self.definition} map_shape")
         if self.output_shapes:
             shapes = _canonical_output_shapes(self.definition, self.output_shapes)

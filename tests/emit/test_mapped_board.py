@@ -200,6 +200,10 @@ int main() {
     expect_runtime_error([&] { board.create(params); }, "bad bias");
     assert(InitBias::destroyed == std::vector<double>({3, 2, 1}));
     InitBias::destroyed.clear();
+    InitBias::fail_on = 2;  // the first mapped element
+    expect_runtime_error([&] { board.create(params); }, "bad bias");
+    assert(InitBias::destroyed == std::vector<double>({1}));
+    InitBias::destroyed.clear();
     InitBias::fail_on = -1;
     { Host h(board, params); }
     assert(InitBias::destroyed == std::vector<double>({8, 7, 5, 3, 2, 1}));

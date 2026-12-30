@@ -106,6 +106,8 @@ class Instance:
         object.__setattr__(self, "nttp_args", MappingProxyType(normalized))
         if self.map_shape is not None:
             object.__setattr__(self, "map_shape", _buffer_shape(self.map_shape))
+        elif self.mapped_ports:
+            raise ValueError(f"Instance of {self.definition!r} has mapped_ports but no map_shape")
         if self.output_shapes:
             shapes = _canonical_output_shapes(self.definition, self.output_shapes)
             object.__setattr__(self, "output_shapes", shapes)

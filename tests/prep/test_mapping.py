@@ -5,6 +5,7 @@ from dataclasses import replace
 
 import pytest
 
+from tapeout.emit import Instance
 from tapeout.ir import EventRef, EventTensorSpec, ExternalRef, Graph, NodeCall, TensorSpec
 from tapeout.prep import (
     GraphLoadError,
@@ -79,6 +80,16 @@ def test_invalid_map_shape(shape: tuple[int, ...], error: type[Exception]) -> No
     wire["nodes"][0]["map_shape"] = shape
     with pytest.raises(GraphLoadError, match="map_shape"):
         load_graph_json(json.dumps(wire))
+
+
+def test_map_shape_must_be_a_tuple() -> None:
+    with pytest.raises(TypeError, match="Add map_shape must be a tuple"):
+        NodeCall("Add", map_shape=[2, 3])  # type: ignore[arg-type]
+
+
+def test_mapped_ports_need_a_map_shape() -> None:
+    with pytest.raises(ValueError, match="'Add' has mapped_ports but no map_shape"):
+        Instance("Add", {}, mapped_ports=frozenset({"a"}))
 
 
 def test_different_map_shape_is_not_deduplicated_or_broadcast() -> None:
