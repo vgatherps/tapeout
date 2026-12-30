@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from tapeout import Graph, NodeCall, OutputRef, Tensor, active_graph
+from tapeout import ExternalRef, Graph, NodeCall, OutputRef, Tensor, active_graph
 from tapeout.codegen import MagicSpec, binary_op, generate_bundle, unary_op
 from tapeout.codegen.magic_spec import BINARY_DUNDERS, REFLECTED_DUNDERS, UNARY_DUNDERS
 from tapeout.compile import compile_board
@@ -151,6 +151,33 @@ def test_replay_only_live_nodes_and_tags(m: Any) -> None:
         assert graph.node_state(1).tag_set.all_tags() == {"prices", "prices/shift", "inside"}
         assert result.get_tags() == {"prices", "result"}
         assert result.ref == m.Neg.map(m.Add.map(a=t, b=m.ConstantF64(1))).ref
+
+
+def test_nested_field_reads_record_the_same_types_as_scalars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = _rich_registry_dict()
+    registry["types"].append({
+        "name": "Outer", "cpp_type": "Outer", "kind": "struct",
+        "fields": [{"name": "quote", "type": "trading::Quote"}],
+    })
+    above_bid = binary_op(
+        "__sub__", "element_ops:above_bid", rhs="Outer", returns="trading::Spread"
+    )
+    m = _bindings(registry, MagicSpec(types={"trading::Price": (above_bid,)}), monkeypatch)
+    m.above_bid = lambda price, outer: m.PriceDiff(a=price, b=outer.quote.bid)
+    recorded = []
+    for mapped in (False, True):
+        g = Graph()
+        g.declare_scalar_external("o", "Outer")
+        outer = m.Outer(ExternalRef("o"), g)
+        price = (
+            m.Price.external_tensor("p", (2,), graph=g) if mapped
+            else m.Price.external("p", graph=g)
+        )
+        _ = price - outer
+        recorded.append(set(g.contracts.types))
+    assert recorded[0] == recorded[1] == {"trading::Price", "trading::Quote", "trading::Spread"}
 
 
 def test_every_operator_runs_its_own_function(monkeypatch: pytest.MonkeyPatch) -> None:

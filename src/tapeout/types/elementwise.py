@@ -284,11 +284,18 @@ def _replay(
         n.definition: scratch._node_contracts[n.definition]
         for _, n in nodes if isinstance(n, NodeCall)
     }
-    types = {
-        t.name: t
-        for contract in contracts.values() for method in contract.methods
+    families = [
+        port.type for contract in contracts.values() for method in contract.methods
         for port in method.ports if not port.is_param
-        for t in _transitive_type_contracts(port.type, scratch._type_contracts)
+    ]
+    # Only generated field reads record a type.
+    families += [
+        n.field_type.family for _, n in nodes
+        if isinstance(n, FieldAccess) and n.field_type.family in scratch._type_contracts
+    ]
+    types = {
+        t.name: t for family in families
+        for t in _transitive_type_contracts(family, scratch._type_contracts)
     }
     graph._record_contracts(tuple(types.values()), *contracts.values())
 
