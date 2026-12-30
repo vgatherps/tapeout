@@ -128,9 +128,10 @@ class Server:
             board = Board(process, stderr)
             try:
                 yield board
-                process.communicate(timeout=_TIMEOUT)
+                extra, _ = process.communicate(timeout=_TIMEOUT)
                 if process.returncode:
                     raise board._exit_error()
+                assert not extra, f"unread output: {extra}"
             except BaseException as error:
                 try:
                     process.communicate(timeout=1)

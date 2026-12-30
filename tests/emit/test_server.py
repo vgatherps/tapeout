@@ -157,6 +157,15 @@ def test_failure_shows_exit_status_and_stderr(
         assert text in notes
 
 
+@pytest.mark.parametrize(("code", "error"), [
+    (0, AssertionError), (5, subprocess.CalledProcessError),
+])
+def test_output_during_shutdown_fails(code: int, error: type[Exception]) -> None:
+    script = f"import sys; sys.stdin.read(); print('late'); sys.exit({code})"
+    with pytest.raises(error), Server((sys.executable, "-c", script)).start():
+        pass
+
+
 def _assert_exact_integer_write(run: Server, name: str, good: str, bad: str) -> None:
     event = {"cmd": "get_event", "name": f"{name}_pulse"}
     stored, before, cleared, rejected, after = run.exchange([
