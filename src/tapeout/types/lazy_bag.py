@@ -75,8 +75,8 @@ class _Sources:
 
     endpoints: tuple[Endpoint, ...]
     stride: int = 1
-    # Set when these are neighbouring elements of another bag.
-    slice_of: tuple[LazyBag[Any], tuple[DimSpec, ...]] | None = None
+    # The slice, its source and its indices, until neighbouring elements of a bag are stored.
+    slice_of: tuple[LazyBag[Any], LazyBag[Any], tuple[DimSpec, ...]] | None = None
     storage: TensorSpec | None = None
 
     def transpose(self, rows: int, cols: int) -> _Sources:
@@ -189,15 +189,17 @@ class LazyBag(_TensorData[E]):
         if not shape:
             return self._value_at(dims)
         if shape == self.shape:
-            return self
+            return LazyBag(
+                self.element_type, shape, self._sources, self.graph, self.element_value_type
+            )
         cols = _positions(dims[1]) if len(dims) == 2 else range(1)
         rows, height = _positions(dims[0]), self.shape[0]
         indices = [col * height + row for col in cols for row in rows]
-        adjacent = indices[-1] - indices[0] == len(indices) - 1
-        sources = _Sources(
-            self._sources.select(indices), slice_of=(self, dims) if adjacent else None
-        )
-        return LazyBag(self.element_type, shape, sources, self.graph, self.element_value_type)
+        sources = _Sources(self._sources.select(indices))
+        bag = LazyBag(self.element_type, shape, sources, self.graph, self.element_value_type)
+        if indices[-1] - indices[0] == len(indices) - 1:
+            sources.slice_of = (bag, self, dims)
+        return bag
 
     def transpose(self) -> LazyBag[E]:
         if len(self.shape) != 2:
@@ -231,23 +233,28 @@ class LazyBag(_TensorData[E]):
             order.stride = 1
         return TensorSpec(OutputRef(node_id, "value"), self.shape)
 
+    def _bind(self, spec: TensorSpec) -> None:
+        assert isinstance(spec.ref, OutputRef)
+        self._spec = spec
+        self._tags._bind_to(self.graph.node_state(spec.ref.node_id).tag_set)
+
     def materialize(self) -> TensorSpec:
         """Gather on first use. Reshapes and slices of neighbouring elements share the gather."""
         if self._spec is None:
+            self.graph._check_ambient()
             sources, value_type = self._sources, self.element_value_type
             if sources.storage is None:
                 if sources.slice_of is None:
                     sources.storage = self._gather()
                 else:
-                    bag, dims = sources.slice_of
-                    shape = compute_output_shape(dims)
-                    sources.storage = self._add(
-                        TensorSlice(bag.materialize(), dims, shape, value_type), shape
-                    )
+                    bag, source, dims = sources.slice_of
+                    node = TensorSlice(source.materialize(), dims, bag.shape, value_type)
+                    sources.storage = self._add(node, bag.shape)
+                    bag._bind(sources.storage)
+                    sources.slice_of = None
             spec = sources.storage
             if spec.shape != self.shape:
                 spec = self._add(TensorReshape(spec, self.shape, value_type), self.shape)
-            assert isinstance(spec.ref, OutputRef)
-            self._spec = spec
-            self._tags._bind_to(self.graph.node_state(spec.ref.node_id).tag_set)
+            self._bind(spec)
+        assert self._spec is not None
         return self._spec

@@ -97,6 +97,7 @@ def _elements(tensor: Tensor[Price]) -> tuple[Endpoint, ...]:
     """Return the scalars a node reading ``tensor`` sees, in column-major order."""
     nodes = tensor.graph.nodes
     view = tensor_view(nodes, tensor.materialize().ref)
+    assert view.contiguous_offset() is not None
     assert isinstance(view.source, OutputRef)
     gather = nodes[view.source.node_id]
     assert isinstance(gather, TensorGather)
@@ -136,6 +137,48 @@ def test_views_share_one_gather_in_any_order(order: tuple[int, ...]) -> None:
     assert m[:, 1][2].ref == ExternalRef("f")
     assert m.reshape(6)[1:5].reshape(2, 2).T[1, 0].ref == ExternalRef("d")
     assert g.node_count == before
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+def test_slice_keeps_its_tags_when_its_reshape_is_used_first(transpose: bool) -> None:
+    g = Graph()
+    a, b, c, d = (g.add_external(x, Price) for x in "abcd")
+    m = Tensor.from_2d([[a, c], [b, d]]).tag("matrix")
+    with g.namespace("prices"):
+        col = m[:, 1:].tag("column")
+    view = (col.T if transpose else col.reshape(2)).tag("view")
+    g.add_output("view", view)
+    assert not col.is_lazy
+    assert [g.node_state(i).tag_set.all_tags() for i in g.nodes] == [
+        {"matrix"}, {"prices", "column"}, {"view"}
+    ]
+    col.tag("late")
+    assert g.node_state(1).tag_set.all_tags() == {"prices", "column", "late"}
+    assert g.node_count == 3 and col[1, 0].ref == ExternalRef("d")
+
+
+def test_stored_views_still_reject_another_ambient_graph() -> None:
+    g = Graph()
+    a, b = (g.add_external(x, Price) for x in "ab")
+    m = Tensor.from_2d([[a, b]])
+    view = m.reshape(2, 1).tag("view")
+    m.T.materialize()
+    with Graph(), pytest.raises(ValueError, match="ambient"):
+        view.materialize()
+    assert view.is_lazy and not g.node_state(0).tag_set.all_tags()
+
+
+def test_unused_full_slice_does_not_tag_its_source() -> None:
+    g = Graph()
+    a, b, c = (g.add_external(x, Price) for x in "abc")
+    vec = Tensor.from_1d([a, b]).tag("vector")
+    with g.namespace("stack"):
+        Tensor.hstack([vec[:], Tensor.from_1d([c])])
+    full = vec[:].tag("full")
+    g.add_output("vector", vec)
+    assert g.node_state(0).tag_set.all_tags() == {"vector"}
+    assert full.ref == vec.ref and g.node_count == 1
+    assert g.node_state(0).tag_set.all_tags() == {"vector", "full"}
 
 
 def test_bag_uses_only_scalar_data() -> None:

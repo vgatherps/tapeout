@@ -15,6 +15,7 @@ from tapeout import Graph
 from tapeout.codegen import generate_bundle
 from tapeout.compile import compile_board, export_params_json, lower_board
 from tapeout.emit import Buffer, Ref, emit_board
+from tapeout.ir.nodes import TensorGather
 from tapeout.ir.refs import ExternalRef
 from tapeout.registry import RegistrySpec, StructuralScalar, load_registry_schema
 from tapeout.types import Tensor
@@ -760,6 +761,8 @@ def test_views_of_a_shared_gather(tmp_path: Path, registry: RegistrySpec, m: Any
         for name, (view, values) in views.items():
             g.add_output(name, view)
             g.add_output(f"{name}_sum", m.Sum(x=view.reshape(len(values))))
+        # The row and the transpose each need their own.
+        assert sum(isinstance(node, TensorGather) for node in g.nodes.values()) == 3
     run = build_server(
         tmp_path, compile_board(g, registry), node_source=_CPP / "tests/nodes/sum.cpp"
     )
