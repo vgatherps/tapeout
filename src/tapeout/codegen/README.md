@@ -47,7 +47,7 @@ with Graph() as g:
     g.add_output("doubled", pair.doubled)
 ```
 
-All tensor inputs must have exactly the same shape. Each output is a tensor of that shape. Scalar inputs, runtime parameters and template arguments are shared. In the example, every price gets the same offset.
+All tensor inputs must have exactly the same shape. Each output is a tensor of that shape. A node with several outputs returns a handle you can import for annotations, here `InterleavedMappedOutputs`. Scalar inputs, runtime parameters and template arguments are shared. In the example, every price gets the same offset.
 
 Each element has its own state. A tensor event fires once for the whole tensor and runs the handler for each element in order. A scalar event runs every handler instance with the same payload. The graph still contains just one node per `.map()` call. See the [board test](../../../tests/compile/test_compile_board.py).
 

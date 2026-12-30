@@ -64,7 +64,8 @@ class mappable[M]:
     def __call__[**P, R](self, factory: Callable[P, R]) -> Mappable[P, R, M]:
         result = cast(Mappable[P, R, M], factory)
         result.map = self.mapped
-        cast(Any, self.mapped).__qualname__ = f"{result.__qualname__}.map"
+        mapped = cast(Any, self.mapped)
+        mapped.__name__, mapped.__qualname__ = "map", f"{result.__qualname__}.map"
         return result
 
 
@@ -85,6 +86,12 @@ def map_call[D: tuple[int, ...]](
 ) -> tuple[Graph, int, D]:
     """Validate against the scalar definition, then wire one call at the common shape."""
     node, type_contracts = contracts
+    for name, value, cls, _ in ports:
+        if not isinstance(value, (cls, Tensor)):
+            raise TypeError(
+                f"port {name!r} expected {cls.__name__} or Tensor[{cls.__name__}], "
+                f"got {type(value).__name__}"
+            )
     scalars = [p for p in ports if not isinstance(p[1], Tensor)]
     tensors = tuple((n, v, cls, ev) for n, v, cls, ev in ports if isinstance(v, Tensor))
     g = validate_and_resolve_graph(graph, *scalars, tensor_ports=tensors)

@@ -501,11 +501,21 @@ def test_map_preserves_scalar_factory_and_excludes_event_outputs(tmp_path: Path)
     m = import_generated_basic_module(tmp_path)
     assert hasattr(m.Add, "map")
     assert not hasattr(m.ThresholdAlert, "map")
+    assert (m.Add.map.__name__, m.Add.map.__qualname__) == ("map", "Add.map")
     assert str(inspect.signature(m.Add)) == (
         "(*, a: 'F64', b: 'F64', graph: '_to.Graph | None' = None) -> 'F64'"
     )
     assert get_type_hints(m.Add) == {"a": m.F64, "b": m.F64, "graph": Graph | None, "return": m.F64}
     assert m.Add.__doc__ == "Create a `Add` node (`tapeout_test::Add`)."
+
+
+def test_mapped_handle_name_is_reserved() -> None:
+    registry = json.loads(BASIC_REGISTRY_PATH.read_text())
+    registry["types"].append(
+        {"name": "InterleavedMappedOutputs", "cpp_type": "Other", "kind": "opaque"}
+    )
+    with pytest.raises(ValueError, match="InterleavedMappedOutputs"):
+        load_registry(registry)
 
 
 def test_map_builds_one_call_for_a_thousand_elements(tmp_path: Path) -> None:
@@ -538,7 +548,7 @@ def test_map_checks_element_types_and_event_inputs(tmp_path: Path) -> None:
     with Graph():
         v = m.F64.external_tensor("v", (2,))
         tick = m.Unit.external("tick")
-        with pytest.raises(TypeError, match="port 'a' expected F64, got Unit"):
+        with pytest.raises(TypeError, match=r"port 'a' expected F64 or Tensor\[F64\], got Unit"):
             m.Add.map(a=tick, b=v)
         with pytest.raises(TypeError, match=r"port 'b' expected Tensor\[F64\], got Tensor\[Unit\]"):
             m.Add.map(a=v, b=m.Unit.external_tensor("ticks", (2,)))
@@ -613,7 +623,9 @@ def test_generated_external_event_roles(tmp_path: Path, split: bool) -> None:
     codegen_cli([str(source), "--split-dir" if split else "-o", str(target)])
     client = tmp_path / "client.py"
     valid = """from typing import assert_type
-from bindings import Add, EventLogger, F64, Interleaved, Pack, Pair, ThresholdAlert, Vec
+from bindings import (
+    Add, EventLogger, F64, Interleaved, InterleavedMappedOutputs, Pack, Pair, ThresholdAlert, Vec
+)
 from tapeout import Event, EventRef, External, ExternalRef, Graph, Tensor, Tensor1D, Tensor2D, Value
 
 factory_name: str = Add.__name__
@@ -650,6 +662,9 @@ vector = F64.external_tensor("vector", (3,), graph=g)
 assert_type(Add.map(a=vector, b=x), Tensor[F64, tuple[int]])
 assert_type(Add.map(a=x, b=m), Tensor[F64, tuple[int, int]])
 assert_type(Interleaved.map(m).negated, Tensor2D[F64, Value])
+mapped: InterleavedMappedOutputs[tuple[int, int]] = Interleaved.map(m)
+mapped.unique_name("mapped")
+assert g.get_by_unique_name("mapped", InterleavedMappedOutputs) is mapped
 assert_type(EventLogger.map(sampled), Tensor2D[F64, Value])
 assert_type(Pack(x).T.T, Tensor2D[F64, Value])
 assert_type(Pair(x).block.T.T, Tensor2D[F64, Value])
@@ -689,6 +704,7 @@ g.add_trigger_group("originals", [x, m, v])
     static_errors = [
         *invalid,
         ("Add.map(a=v, b=x)", "arg-type"),
+        ("EventLogger.map(clock)", "arg-type"),
         ("ThresholdAlert.map(value=m, threshold=x)", "attr-defined"),
     ]
     client.write_text(valid + "\n".join(line for line, _ in static_errors))
@@ -870,6 +886,31 @@ def test_generated_bundle_split_empty_and_shadowing_pass_strict_mypy_and_ruff(
     shadow_bundle = tmp_path / "shadow_bundle.py"
     shadow_bundle.write_text(generate_bundle(shadow_reg), encoding="utf-8")
 
+    # A mapped node whose generated lines can't fit in 100 characters
+    long_source = tmp_path / "long.json"
+    long_source.write_text(json.dumps({
+        "schema_version": 2,
+        "types": [{"name": "VolumeWeightedAveragePrice", "cpp_type": "Vwap", "kind": "opaque"}],
+        "nodes": [{
+            "name": "ExponentiallyWeightedMovingAverage", "cpp_type": "Ewma",
+            "methods": [{"kind": "compute", "name": "compute", "ports": [
+                {"name": name, "access": access, "kind": "scalar",
+                 "type": "VolumeWeightedAveragePrice"}
+                for name, access in (
+                    ("current_volume_weighted_price", "read"),
+                    ("previous_volume_weighted_price", "read"),
+                    ("fast_volume_weighted_average", "write"),
+                    ("slow_volume_weighted_average", "write"),
+                )
+            ]}],
+        }],
+    }), encoding="utf-8")
+    long_bundle, long_dir = tmp_path / "long_bundle.py", tmp_path / "long_pkg"
+    codegen_cli([str(long_source), "-o", str(long_bundle)])
+    codegen_cli([str(long_source), "--split-dir", str(long_dir)])
+    for path in (long_bundle, long_dir / "nodes.py"):
+        assert max(map(len, path.read_text(encoding="utf-8").splitlines())) > 100
+
     # 5. Typed consumer verifying exact static types from generated modules
     consumer = tmp_path / "consumer.py"
     consumer.write_text(
@@ -959,6 +1000,8 @@ def build() -> Graph:
             str(empty_dir),
             str(empty_bundle),
             str(shadow_bundle),
+            str(long_bundle),
+            str(long_dir),
         ],
         capture_output=True,
         text=True,

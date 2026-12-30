@@ -18,6 +18,7 @@ from tapeout.codegen.params_gen import (
 from tapeout.codegen.registry import (
     RegistrySpec,
     load_registry,
+    output_class_names,
     require_module_path,
     resolve_node_ports,
     validate_python_bindings,
@@ -53,6 +54,8 @@ def generate_bundle(
 
     header: list[str] = [
         '"""Generated Tapeout types, params, and node factories — DO NOT EDIT."""',
+        "",
+        "# ruff: noqa: E501",
         "",
         "from __future__ import annotations",
     ]
@@ -147,8 +150,7 @@ def generate_split_init_code(registry: RegistrySpec) -> str:
     for node in registry.nodes:
         node_names.append(node.name)
         ports = resolve_node_ports(node, known_types)
-        if len(ports.outputs) > 1:
-            node_names.append(f"{node.name}Outputs")
+        node_names.extend(output_class_names(node, len(ports.outputs)))
     node_names.sort()
 
     header = [

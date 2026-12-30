@@ -13,6 +13,7 @@ from tapeout.codegen.registry import (
     RegistrySpec,
     ResolvedNodePorts,
     docstring_literal,
+    output_class_names,
     require_module_path,
     resolve_node_ports,
     validate_python_bindings,
@@ -122,8 +123,10 @@ def _map_block(
     dim = f"{shape}: _to_b.tuple[_to_b.int, ...]"
     lines: list[str] = []
     if len(ports.outputs) > 1:
-        cls = f"_to_Mapped_{node.name}"
+        _, cls = output_class_names(node, len(ports.outputs))
         lines.append(f"class {cls}[{dim}](_to_rt.MappedOutputs[{shape}]):")
+        doc = f"Typed multi-output handle for mapped C++ node `{node.cpp_type}`."
+        lines.append(f"    {docstring_literal(doc)}")
         for out in ports.outputs:
             elem = names[out.type]
             lines.extend([
@@ -146,7 +149,8 @@ def _map_block(
         elem = names[p.type]
         scalar = _output_type(p, elem)
         link = ", _to.Event" if p.is_event else ""
-        args.append(f"{p.name}: {scalar} | _to.Tensor[{elem}, {shape}{link}]")
+        tensor = f"_to.Tensor[{elem}, {shape}{link}]"
+        args.append(f"{p.name}: {tensor if len(inputs) == 1 else f'{scalar} | {tensor}'}")
     outputs = (
         _format_literal(tuple(p.name for p in ports.outputs), indent=8)
         if use_family else f"_to_OUTPUT_TYPES_{node.name}"
@@ -208,7 +212,7 @@ def render_node_block(
     is_multi = len(ports.outputs) > 1
     if is_multi:
         out_cls = _outputs_class_name(node.name)
-        exports.append(out_cls)
+        exports.extend(output_class_names(node, len(ports.outputs)))
         out_doc = f"Typed multi-output handle for C++ node `{node.cpp_type}`."
         cls_lines = [
             f"class {out_cls}(_to.NodeOutputs):",
@@ -562,6 +566,8 @@ def generate_nodes_code(
 
     header: list[str] = [
         '"""Generated Tapeout node factories — DO NOT EDIT."""',
+        "",
+        "# ruff: noqa: E501",
         "",
         "from __future__ import annotations",
     ]
