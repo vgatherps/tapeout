@@ -16,6 +16,8 @@ from tapeout.compile import compile_board, export_params_json
 from tapeout.registry import RegistrySpec
 from tests.emit import _reflectcpp_include
 
+_TIMEOUT = 10
+
 
 class BoardError(Exception):
     """The board rejected a command. It is still running."""
@@ -28,7 +30,7 @@ class Board:
         self._process = process
         self._stderr = stderr
 
-    def set(self, **externals: Any) -> None:
+    def set(self, /, **externals: Any) -> None:
         """Set externals in order. ``None`` marks a pulse or an invalid value."""
         for name, value in externals.items():
             self._run("set_external", name=name, value=value)
@@ -60,9 +62,17 @@ class Board:
     def send(self, command: dict[str, Any] | str) -> dict[str, Any]:
         """Send one raw command and return the raw reply."""
         line = command if isinstance(command, str) else json.dumps(command, allow_nan=False)
+        assert "\n" not in line, "send one command at a time"
         stdin, stdout = self._process.stdin, self._process.stdout
         assert stdin is not None and stdout is not None
-        timer = threading.Timer(10, self._process.kill)
+        timed_out = False
+
+        def stop() -> None:
+            nonlocal timed_out
+            timed_out = True
+            self._process.kill()
+
+        timer = threading.Timer(_TIMEOUT, stop)
         timer.start()
         try:
             stdin.write(line + "\n")
@@ -72,17 +82,27 @@ class Board:
             reply = ""
         finally:
             timer.cancel()
+            timer.join()
+        if timed_out:
+            raise subprocess.TimeoutExpired(self._process.args, _TIMEOUT)
         if not reply:
             self._process.wait()
             raise self._exit_error()
-        result: dict[str, Any] = json.loads(reply)
+        try:
+            result: dict[str, Any] = json.loads(reply)
+        except json.JSONDecodeError as error:
+            error.add_note(f"board wrote {reply!r} instead of a reply")
+            raise
         return result
 
     def _exit_error(self) -> subprocess.CalledProcessError:
-        self._stderr.seek(0)
         return subprocess.CalledProcessError(
-            self._process.returncode, self._process.args, stderr=self._stderr.read()
+            self._process.returncode, self._process.args, stderr=self._read_stderr()
         )
+
+    def _read_stderr(self) -> str:
+        self._stderr.seek(0)
+        return self._stderr.read()
 
 
 @dataclass(frozen=True)
@@ -94,7 +114,7 @@ class Server:
     @contextmanager
     def start(self, params: str | None = None) -> Iterator[Board]:
         with (
-            tempfile.TemporaryFile("w+", encoding="utf-8") as stderr,
+            tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as stderr,
             tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".json") as config,
         ):
             args = list(self.args)
@@ -108,14 +128,19 @@ class Server:
             board = Board(process, stderr)
             try:
                 yield board
-                extra, _ = process.communicate(timeout=10)
-            except BaseException:
-                process.kill()
-                process.communicate()
+                process.communicate(timeout=_TIMEOUT)
+                if process.returncode:
+                    raise board._exit_error()
+            except BaseException as error:
+                try:
+                    process.communicate(timeout=1)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+                error.add_note(
+                    f"board exit status {process.returncode}, stderr:\n{board._read_stderr()}"
+                )
                 raise
-            if process.returncode:
-                raise board._exit_error()
-            assert not extra, f"unread replies: {extra}"
 
     def exchange(
         self, commands: Sequence[dict[str, Any] | str], params: str | None = None

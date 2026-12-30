@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -134,6 +135,26 @@ def test_live_board_reports_why_it_exited(
         use(board)
     assert failure.value.returncode == 1
     assert "expected parameter array" in failure.value.stderr
+
+
+@pytest.mark.parametrize(("script", "error", "shown"), [
+    (r"sys.stderr.buffer.write(b'bad \xff'); sys.exit(3)",
+     subprocess.CalledProcessError, ("status 3", "bad \ufffd")),
+    ("print('debug', flush=True); sys.stderr.write('boom'); sys.exit(7)",
+     json.JSONDecodeError, ("'debug\\n'", "status 7", "boom")),
+    ("sys.stderr.write('stuck'); sys.stderr.flush(); time.sleep(60)",
+     subprocess.TimeoutExpired, ("stuck",)),
+])
+def test_failure_shows_exit_status_and_stderr(
+    monkeypatch: pytest.MonkeyPatch, script: str, error: type[Exception], shown: tuple[str, ...]
+) -> None:
+    monkeypatch.setattr("tests.emit.server._TIMEOUT", 1, raising=False)
+    server = Server((sys.executable, "-c", f"import sys, time; {script}"))
+    with pytest.raises(error) as failure, server.start() as board:
+        board.call()
+    notes = "\n".join(getattr(failure.value, "__notes__", ()))
+    for text in shown:
+        assert text in notes
 
 
 def _assert_exact_integer_write(run: Server, name: str, good: str, bad: str) -> None:
