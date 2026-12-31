@@ -20,6 +20,14 @@ from tapeout.registry import load_registry_schema
 
 DEFAULTS = {
     "tree": ("16", "64", "256", "1024"),
+    "fanout": ("64", "256", "1024"),
+    "streams": ("32x5",),
+    "grid": ("16x12x8",),
+    "hourglass": ("64", "256", "1024"),
+    "handlers": ("",),
+    "mapped": ("32", "256"),
+    "events": ("256", "1024"),
+    "pulse": ("256",),
 }
 
 
@@ -34,13 +42,34 @@ class Case:
 
 
 def _case(name: str, size: str, args: argparse.Namespace) -> Case:
+    if name == "handlers" and not size:
+        return Case(name, shapes.handlers)
     label = f"{name}:{size}"
-    if size.isascii() and size.isdecimal():
-        n = int(size)
-        if name == "tree" and n >= 2 and n.bit_count() == 1:
-            label += f"@{args.opaque:g}" if args.opaque else ""
-            return Case(label, partial(shapes.tree, n=n, opaque=args.opaque))
-    raise ValueError(f"invalid size for {name}: {size!r}")
+    opaque = f"@{args.opaque:g}" if args.opaque else ""
+    parts = size.split("x")
+    if not all(s.isascii() and s.isdecimal() for s in parts):
+        raise ValueError(f"invalid size: {label}")
+    dims = tuple(map(int, parts))
+    match name, dims:
+        case ("tree" | "fanout" | "hourglass"), (n,) if n.bit_count() == 1 and n >= 2:
+            if name != "hourglass" or n >= 8:
+                make = {"tree": shapes.tree, "fanout": shapes.fanout, "hourglass": shapes.hourglass}
+                return Case(label + opaque, partial(make[name], n=n, opaque=args.opaque))
+        case "streams", (w, d) if w >= 2 and w.bit_count() == 1 and d >= 1:
+            return Case(label + opaque, partial(
+                shapes.streams, width=w, depth=d, opaque=args.opaque,
+            ))
+        case "grid", (b, s, d) if b >= 2 and s >= 1 and d >= 2:
+            return Case(label + opaque, partial(
+                shapes.grid, batches=b, streams=s, depth=d, opaque=args.opaque,
+            ))
+        case "events", (n,) if n >= 2 and n.bit_count() == 1:
+            return Case(label, partial(shapes.events, n=n))
+        case _, (n,) if n >= 2:
+            simple = {"mapped": shapes.mapped, "pulse": shapes.pulse}
+            if name in simple:
+                return Case(label, partial(simple[name], n=n))
+    raise ValueError(f"invalid size: {label}")
 
 
 def _parse(argv: Sequence[str] | None) -> tuple[Path, list[Case]]:
@@ -56,6 +85,8 @@ def _parse(argv: Sequence[str] | None) -> tuple[Path, list[Case]]:
         name, colon, size = raw.partition(":")
         if name not in DEFAULTS:
             parser.error(f"unknown shape: {name}")
+        if colon and not size:
+            parser.error(f"missing size: {raw}")
         try:
             for dims in (size,) if colon else DEFAULTS[name]:
                 cases.append(_case(name, dims, args))
