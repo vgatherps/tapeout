@@ -5,12 +5,17 @@ from io import StringIO
 from pathlib import Path
 
 import pytest
-from bench.run import main
+from bench.run import load_nodes, main
+
+from bench import shapes
+from tapeout import NodeCall
 
 
 @pytest.fixture(scope="module")
 def build(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return tmp_path_factory.mktemp("bench")
+    directory = tmp_path_factory.mktemp("bench")
+    main(["tree:8", "--build-dir", str(directory)], time_ms=2)
+    return directory
 
 
 def test_run(build: Path) -> None:
@@ -25,8 +30,18 @@ def test_run(build: Path) -> None:
         assert 0 < low <= median <= high
 
 
-def test_mixed_adds_and_wrong_output(build: Path) -> None:
-    main(["tree:8", "tree:4", "--opaque", "0.5", "--build-dir", str(build)], time_ms=2)
+def test_opaque_adds(build: Path) -> None:
+    output = StringIO()
+    with redirect_stdout(output):
+        main(["tree:8", "--opaque", "0.5", "--build-dir", str(build)], time_ms=2)
+    assert output.getvalue().splitlines()[1].startswith("tree:8@0.5 ")
+    graph = shapes.tree(load_nodes(build), 8, 0.5).graph
+    names = [n.definition for n in graph.nodes.values() if isinstance(n, NodeCall)]
+    assert names.count("AddOutOfLine") == 3
+    assert names.count("Add") == 4
+
+
+def test_wrong_output(build: Path) -> None:
     script = build / "wrong.json"
     script.write_text(json.dumps({
         "params": [],

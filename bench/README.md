@@ -20,6 +20,7 @@ Each call includes input marks and cleanup. See the [tests](../tests/bench/test_
 
 - `tree`: a binary reduction of independent inputs. Use powers of two from 2 up.
 
-`--opaque F` puts a fraction of scalar adds out of line. The sorter still treats them as
-inline because it checks only whether the node has state. Breadboard's cleanup shape is
+`--opaque F` puts a fraction of the adds in `tree` out of line and labels the row, for example
+`tree:1024@0.5`. The sorter still treats them as inline because it checks only whether the
+node has state. Breadboard's cleanup shape is
 absent because native Tapeout boards reject cleanup methods.

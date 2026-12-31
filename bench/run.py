@@ -4,6 +4,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
@@ -29,7 +30,7 @@ class Case:
 
     @property
     def target(self) -> str:
-        return self.label.replace(":", "_")
+        return re.sub(r"\W", "_", self.label)
 
 
 def _case(name: str, size: str, args: argparse.Namespace) -> Case:
@@ -37,6 +38,7 @@ def _case(name: str, size: str, args: argparse.Namespace) -> Case:
     if size.isascii() and size.isdecimal():
         n = int(size)
         if name == "tree" and n >= 2 and n.bit_count() == 1:
+            label += f"@{args.opaque:g}" if args.opaque else ""
             return Case(label, partial(shapes.tree, n=n, opaque=args.opaque))
     raise ValueError(f"invalid size for {name}: {size!r}")
 
