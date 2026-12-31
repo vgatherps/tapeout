@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import inspect
 import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, get_type_hints
 
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from tapeout import ExternalRef, Graph
+from tapeout import ExternalRef, Graph, NodeCall
 from tapeout.codegen import (
     generate_bundle,
     generate_nodes_code,
@@ -23,6 +24,7 @@ from tapeout.codegen import (
 )
 from tapeout.codegen.generate import main as codegen_cli
 from tapeout.codegen.registry import unqualified_cpp_name
+from tests.prep.builders import import_generated_basic_module
 
 BASIC_REGISTRY_PATH = (
     Path(__file__).resolve().parent.parent / "cpp" / "tests" / "golden" / "basic_registry.json"
@@ -323,8 +325,6 @@ def test_ephemeral_writers_must_agree_even_in_init() -> None:
 
 @pytest.mark.parametrize("split", [False, True])
 def test_graph_int_does_not_shadow_param_types(tmp_path: Path, split: bool) -> None:
-    from typing import get_type_hints
-
     value = {**_F64, "name": "int", "cpp_type": "int"}
     param = {"name": "cfg", "access": "read", "kind": "param", "type": "struct"}
     output = {"name": "out", "access": "write", "kind": "scalar", "type": "int"}
@@ -482,8 +482,6 @@ def test_generate_bundle_from_real_cpp_basic_registry(tmp_path: Path) -> None:
         m.Counter(trigger=tick, new_value=px, initial=True, graph=g)
 
     # Typed hashable params stay typed on IR NodeCall; JSON encoding happens at wire boundary
-    from tapeout import NodeCall
-
     const_node = g.nodes[0]
     assert isinstance(const_node, NodeCall)
     assert const_node.params == m.ConstantInit(value=100.0)
@@ -497,6 +495,79 @@ def test_generate_bundle_from_real_cpp_basic_registry(tmp_path: Path) -> None:
     assert add_node["definition"] == "Add"
     assert add_node["inputs"]["a"] == {"ext": "px"}
     assert add_node["inputs"]["b"] == {"node": 0, "port": "output"}
+
+
+def test_map_preserves_scalar_factory_and_excludes_event_outputs(tmp_path: Path) -> None:
+    m = import_generated_basic_module(tmp_path)
+    assert hasattr(m.Add, "map")
+    assert not hasattr(m.ThresholdAlert, "map")
+    assert (m.Add.map.__name__, m.Add.map.__qualname__) == ("map", "Add.map")
+    assert str(inspect.signature(m.Add)) == (
+        "(*, a: 'F64', b: 'F64', graph: '_to.Graph | None' = None) -> 'F64'"
+    )
+    assert get_type_hints(m.Add) == {"a": m.F64, "b": m.F64, "graph": Graph | None, "return": m.F64}
+    assert m.Add.__doc__ == "Create a `Add` node (`tapeout_test::Add`)."
+
+
+def test_mapped_handle_name_is_reserved() -> None:
+    registry = json.loads(BASIC_REGISTRY_PATH.read_text())
+    registry["types"].append(
+        {"name": "InterleavedMappedOutputs", "cpp_type": "Other", "kind": "opaque"}
+    )
+    with pytest.raises(ValueError, match="InterleavedMappedOutputs"):
+        load_registry(registry)
+
+
+def test_map_builds_one_call_for_a_thousand_elements(tmp_path: Path) -> None:
+    m = import_generated_basic_module(tmp_path)
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (1000,))
+        y = m.Add.map(a=x, b=x)
+    assert y.shape == (1000,)
+    (call,) = g.nodes.values()
+    assert isinstance(call, NodeCall) and call.map_shape == (1000,)
+    assert "Add" in g.contracts.nodes
+
+
+def test_map_requires_a_tensor_and_equal_shapes(tmp_path: Path) -> None:
+    m = import_generated_basic_module(tmp_path)
+    with Graph():
+        scalar = m.F64.external("s")
+        v = m.F64.external_tensor("v", (6,))
+        matrix = m.F64.external_tensor("m", (2, 3))
+        with pytest.raises(TypeError, match="at least one tensor"):
+            m.Add.map(a=scalar, b=scalar)
+        with pytest.raises(TypeError, match=r"^Add\.map\(\) missing .*'b'"):
+            m.Add.map(a=v)
+        with pytest.raises(ValueError, match=r"'a'.*\(6,\).*'b'.*\(2, 3\)"):
+            m.Add.map(a=v, b=matrix)
+
+
+def test_map_checks_element_types_and_event_inputs(tmp_path: Path) -> None:
+    m = import_generated_basic_module(tmp_path)
+    with Graph():
+        v = m.F64.external_tensor("v", (2,))
+        tick = m.Unit.external("tick")
+        with pytest.raises(TypeError, match=r"port 'a' expected F64 or Tensor\[F64\], got Unit"):
+            m.Add.map(a=tick, b=v)
+        with pytest.raises(TypeError, match=r"port 'b' expected Tensor\[F64\], got Tensor\[Unit\]"):
+            m.Add.map(a=v, b=m.Unit.external_tensor("ticks", (2,)))
+        with pytest.raises(TypeError, match="event port 'log' requires an event"):
+            m.EventLogger.map(m.Add.map(a=v, b=v))
+        with pytest.raises(TypeError, match="event port 'new_value' requires an event"):
+            m.Counter.map(trigger=m.Unit.external_tensor("t", (2,)), new_value=v[0], initial=0)
+
+
+def test_map_respects_input_explicit_and_ambient_graphs(tmp_path: Path) -> None:
+    m = import_generated_basic_module(tmp_path)
+    x = m.F64.external_tensor("x", (2,), graph=Graph())
+    y = m.F64.external("y", graph=Graph())
+    with pytest.raises(ValueError, match="different Graph instances"):
+        m.Add.map(a=x, b=y)
+    with pytest.raises(ValueError, match="explicit `graph`"):
+        m.Add.map(a=x, b=x, graph=y.graph)
+    with Graph(), pytest.raises(ValueError, match="ambient"):
+        m.Add.map(a=x, b=x)
 
 
 def test_event_tensor_without_declared_rank(tmp_path: Path) -> None:
@@ -537,7 +608,11 @@ def test_generated_external_event_roles(tmp_path: Path, split: bool) -> None:
         "ndim": 2, "dims": [2, 3],
     }
     row = {**block, "name": "row", "ndim": 1, "dims": [3]}
-    for name, outputs in (("Pack", [block]), ("Pair", [row, block])):
+    scalars = [
+        {"name": name, "access": "write", "kind": "scalar", "type": "F64"}
+        for name in ("D", "other")
+    ]
+    for name, outputs in (("Pack", [block]), ("Pair", [row, block]), ("Split", scalars)):
         ports = [{"name": "x", "access": "read", "kind": "scalar", "type": "F64"}, *outputs]
         registry["nodes"].append({
             "name": name, "cpp_type": name, "methods": [{**_COMPUTE, "ports": ports}],
@@ -548,9 +623,12 @@ def test_generated_external_event_roles(tmp_path: Path, split: bool) -> None:
     codegen_cli([str(source), "--split-dir" if split else "-o", str(target)])
     client = tmp_path / "client.py"
     valid = """from typing import assert_type
-from bindings import Add, EventLogger, F64, Pack, Pair, ThresholdAlert, Vec
+from bindings import (
+    Add, EventLogger, F64, Interleaved, InterleavedMappedOutputs, Pack, Pair, ThresholdAlert, Vec
+)
 from tapeout import Event, EventRef, External, ExternalRef, Graph, Tensor, Tensor1D, Tensor2D, Value
 
+factory_name: str = Add.__name__
 g = Graph()
 x = F64.external("x", graph=g)
 clock = F64.external("clock", graph=g)
@@ -580,6 +658,14 @@ assert_type(m, Tensor2D[F64, External])
 assert_type(m.split(), Tensor2D[F64, Event])
 assert_type(plain.split(), Tensor2D[F64, Value])
 assert_type(sampled.split(), Tensor2D[F64, Event])
+vector = F64.external_tensor("vector", (3,), graph=g)
+assert_type(Add.map(a=vector, b=x), Tensor[F64, tuple[int]])
+assert_type(Add.map(a=x, b=m), Tensor[F64, tuple[int, int]])
+assert_type(Interleaved.map(m).negated, Tensor2D[F64, Value])
+mapped: InterleavedMappedOutputs[tuple[int, int]] = Interleaved.map(m)
+mapped.unique_name("mapped")
+assert g.get_by_unique_name("mapped", InterleavedMappedOutputs) is mapped
+assert_type(EventLogger.map(sampled), Tensor2D[F64, Value])
 assert_type(Pack(x).T.T, Tensor2D[F64, Value])
 assert_type(Pair(x).block.T.T, Tensor2D[F64, Value])
 assert_type(Pair(x).row, Tensor1D[F64, Value])
@@ -615,15 +701,21 @@ g.add_trigger_group("originals", [x, m, v])
             "plain", "m.reshape(2, 3)", "m.trigger_like(m)", "Tensor(F64, g, spec=m.spec)",
         )),
     ]
-    client.write_text(valid + "\n".join(line for line, _ in invalid))
+    static_errors = [
+        *invalid,
+        ("Add.map(a=v, b=x)", "arg-type"),
+        ("EventLogger.map(clock)", "arg-type"),
+        ("ThresholdAlert.map(value=m, threshold=x)", "attr-defined"),
+    ]
+    client.write_text(valid + "\n".join(line for line, _ in static_errors))
     check = subprocess.run(
         [sys.executable, "-m", "mypy", "--strict", str(tmp_path)],
         text=True, capture_output=True,
     )
     errors = [line for line in check.stdout.splitlines() if ": error:" in line]
-    assert check.returncode == 1 and len(errors) == len(invalid), check.stdout + check.stderr
+    assert check.returncode == 1 and len(errors) == len(static_errors), check.stdout + check.stderr
     for number, ((_, code), error) in enumerate(
-        zip(invalid, errors, strict=True), start=valid.count("\n") + 1
+        zip(static_errors, errors, strict=True), start=valid.count("\n") + 1
     ):
         assert f"client.py:{number}: error:" in error and f"[{code}]" in error, check.stdout
 
@@ -794,6 +886,31 @@ def test_generated_bundle_split_empty_and_shadowing_pass_strict_mypy_and_ruff(
     shadow_bundle = tmp_path / "shadow_bundle.py"
     shadow_bundle.write_text(generate_bundle(shadow_reg), encoding="utf-8")
 
+    # A mapped node whose generated lines can't fit in 100 characters
+    long_source = tmp_path / "long.json"
+    long_source.write_text(json.dumps({
+        "schema_version": 2,
+        "types": [{"name": "VolumeWeightedAveragePrice", "cpp_type": "Vwap", "kind": "opaque"}],
+        "nodes": [{
+            "name": "ExponentiallyWeightedMovingAverage", "cpp_type": "Ewma",
+            "methods": [{"kind": "compute", "name": "compute", "ports": [
+                {"name": name, "access": access, "kind": "scalar",
+                 "type": "VolumeWeightedAveragePrice"}
+                for name, access in (
+                    ("current_volume_weighted_price", "read"),
+                    ("previous_volume_weighted_price", "read"),
+                    ("fast_volume_weighted_average", "write"),
+                    ("slow_volume_weighted_average", "write"),
+                )
+            ]}],
+        }],
+    }), encoding="utf-8")
+    long_bundle, long_dir = tmp_path / "long_bundle.py", tmp_path / "long_pkg"
+    codegen_cli([str(long_source), "-o", str(long_bundle)])
+    codegen_cli([str(long_source), "--split-dir", str(long_dir)])
+    for path in (long_bundle, long_dir / "nodes.py"):
+        assert max(map(len, path.read_text(encoding="utf-8").splitlines())) > 100
+
     # 5. Typed consumer verifying exact static types from generated modules
     consumer = tmp_path / "consumer.py"
     consumer.write_text(
@@ -883,6 +1000,8 @@ def build() -> Graph:
             str(empty_dir),
             str(empty_bundle),
             str(shadow_bundle),
+            str(long_bundle),
+            str(long_dir),
         ],
         capture_output=True,
         text=True,

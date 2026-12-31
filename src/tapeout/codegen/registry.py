@@ -22,6 +22,7 @@ from tapeout.registry import (
     TypeFieldSpec,
     TypeSpec,
     load_registry_schema,
+    map_error,
     unqualified_cpp_name,
 )
 
@@ -219,6 +220,14 @@ def _register_write_port(
     outputs[port.name] = port
 
 
+def output_class_names(node: NodeSpec, output_count: int) -> tuple[str, ...]:
+    """Name the handle classes exported for a node with several outputs."""
+    if output_count < 2:
+        return ()
+    names = (f"{node.name}Outputs",)
+    return names if map_error(node) else (*names, f"{node.name}MappedOutputs")
+
+
 def resolve_node_ports(
     node: NodeSpec,
     known_types: set[str],
@@ -293,17 +302,13 @@ def resolve_node_ports(
             f"node '{node.name}' port(s) {sorted(overlap)!r} appear as both read and write"
         )
     if len(outputs) > 1:
-        outputs_cls = f"{node.name}Outputs"
-        explicit_names = {np.name for np in explicit_nttps}
-        if (
-            outputs_cls in all_inputs
-            or outputs_cls in explicit_names
-            or param_port_name == outputs_cls
-        ):
-            raise ValueError(
-                f"multi-output node '{node.name}' argument {outputs_cls!r} collides with "
-                f"generated NodeOutputs handle class"
-            )
+        arguments = {*all_inputs, *(np.name for np in explicit_nttps), param_port_name}
+        for outputs_cls in output_class_names(node, len(outputs)):
+            if outputs_cls in arguments:
+                raise ValueError(
+                    f"multi-output node '{node.name}' argument {outputs_cls!r} collides with "
+                    f"generated NodeOutputs handle class"
+                )
         for out_name in outputs:
             if out_name.startswith("_") or out_name in RESERVED_NODE_OUTPUT_PORTS:
                 raise ValueError(
@@ -423,11 +428,9 @@ def validate_python_bindings(spec: RegistrySpec) -> None:
         ports = resolve_node_ports(
             node, known_types, disallowed_input_names=type_and_param_names
         )
-        if len(ports.outputs) > 1:
+        for name in output_class_names(node, len(ports.outputs)):
             _claim_symbol(
-                exported_symbols,
-                f"{node.name}Outputs",
-                f"multi-output handle for node '{node.name}'",
+                exported_symbols, name, f"multi-output handle for node '{node.name}'"
             )
 
 
@@ -460,6 +463,7 @@ __all__ = [
     "TypeSpec",
     "docstring_literal",
     "load_registry",
+    "output_class_names",
     "require_module_path",
     "require_python_identifier",
     "resolve_node_ports",

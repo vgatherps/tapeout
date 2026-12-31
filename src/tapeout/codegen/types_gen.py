@@ -214,6 +214,8 @@ def generate_types_code(
     header: list[str] = [
         '"""Generated Tapeout value types — DO NOT EDIT."""',
         "",
+        "# ruff: noqa: E501",
+        "",
         "from __future__ import annotations",
     ]
     if has_types:

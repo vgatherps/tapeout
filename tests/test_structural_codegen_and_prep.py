@@ -957,6 +957,39 @@ def test_unsigned_template_arguments_in_generated_calls_and_json(tmp_path: Path)
             load_graph_json(json.dumps(wire))
 
 
+def test_map_shares_parameter_struct_and_explicit_template(tmp_path: Path) -> None:
+    m = _import_code(tmp_path, "map_params", generate_bundle(_structural_registry_dict()))
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (3,))
+        cfg = m.AffineCfg(scale=2, offset=1, count=4, enabled=True)
+        y = m.AffineRuntimeStruct.map(x=x, cfg=cfg)
+        z = m.AffineStructConst.map(x=y, cfg=cfg)
+        with pytest.raises(TypeError, match="expected AffineCfg"):
+            m.AffineRuntimeStruct.map(x=x, cfg=cfg.model_dump())
+        scalar = m.AffineStructConst(x=x[0], cfg=cfg)
+    runtime = g.nodes[y.ref.node_id]
+    mapped = g.nodes[z.ref.node_id]
+    ordinary = g.nodes[scalar.ref.node_id]
+    assert isinstance(runtime, NodeCall) and runtime.params == cfg
+    assert isinstance(mapped, NodeCall) and isinstance(ordinary, NodeCall)
+    assert mapped.nttp_args == ordinary.nttp_args
+
+
+def test_map_infers_templates_from_element_types_and_rejects_conflicts(tmp_path: Path) -> None:
+    m = _import_code(tmp_path, "map_vec", generate_bundle(_family_registry_payload()))
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (2, 4))
+        v = m.FillVec.map(v=x, n=3)
+        y = m.RollingVector.map(x=v, window=7)
+        assert y.shape == (2, 4)
+        assert y.element_value_type == ValueType("Vec", (("n", StructuralScalar("u64", 3)),))
+        call = g.nodes[y.ref.node_id]
+        assert isinstance(call, NodeCall)
+        assert call.nttp_args == (("window", StructuralScalar("u64", 7)),)
+        with pytest.raises(ValueError, match="conflicting bindings.*'n'"):
+            m.DotVec.map(a=y, b=m.Vec.external("b", n=5))
+
+
 def test_family_resolution_inferred_nttps_and_propagation_live_and_wire(tmp_path: Path) -> None:
     import inspect
     import json
