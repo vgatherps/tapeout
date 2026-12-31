@@ -14,9 +14,8 @@ from tapeout.codegen import generate_bundle
 from tapeout.compile import compile_board, export_params_json, lower_board
 from tapeout.prep import load_graph_json
 from tapeout.registry import RegistrySpec, load_registry_schema
-from tests.compile.test_compile_board import check_transcript
 from tests.emit import _CPP, _compile_init_expect_failure, compile_cpp, dump_registry
-from tests.emit.server import Server, build_server
+from tests.emit.server import Server, build_server, run_board
 from tests.test_codegen import _import_module_from_path
 
 
@@ -103,24 +102,18 @@ def vectors(m: Any, registry: RegistrySpec, tmp_path_factory: pytest.TempPathFac
 
 
 def test_join_different_lengths_and_read_element_three(vectors: Server) -> None:
-    check_transcript(
-        vectors,
-        ({"cmd": "set_external", "name": "a", "value": [1, 2]}, {}),
-        ({"cmd": "set_external", "name": "b", "value": [3, 4, 5]}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "joined"}, {"data": [1, 2, 3, 4, 5]}),
-        ({"cmd": "get_output", "name": "twice"}, {"data": 8}),
-    )
+    with vectors.start() as board:
+        board.set(a=[1, 2], b=[3, 4, 5])
+        board.call()
+        assert board.get("joined") == [1, 2, 3, 4, 5]
+        assert board.get("twice") == 8
 
 
 def test_stack_infers_row_count_and_width(vectors: Server) -> None:
-    check_transcript(
-        vectors,
-        ({"cmd": "set_external", "name": "a", "value": [1, 2]}, {}),
-        ({"cmd": "set_external", "name": "b", "value": [9, 3, 4]}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "stack"}, {"data": [1, 3, 2, 4]}),
-    )
+    with vectors.start() as board:
+        board.set(a=[1, 2], b=[9, 3, 4])
+        board.call()
+        assert board.get("stack") == [1, 3, 2, 4]
 
 
 def test_stack_rejects_unequal_lengths(m: Any) -> None:
@@ -134,7 +127,8 @@ def test_stack_rejects_matrix(m: Any) -> None:
 
 
 def test_sum_of_empty_tensor_list_is_zero(vectors: Server) -> None:
-    check_transcript(vectors, ({"cmd": "get_output", "name": "empty"}, {"data": 0}))
+    with vectors.start() as board:
+        assert board.get("empty") == 0
 
 
 def test_join_empty_list_rejects_zero_output_size(m: Any) -> None:
@@ -148,13 +142,10 @@ def test_stack_empty_list_leaves_width_unbound(m: Any) -> None:
 
 
 def test_scalar_list_shapes_size_vector_and_omit_single_scalar(vectors: Server) -> None:
-    check_transcript(
-        vectors,
-        ({"cmd": "set_external", "name": "a", "value": [1, 2]}, {}),
-        ({"cmd": "set_external", "name": "b", "value": [3, 4, 5]}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "shifted"}, {"data": [4, 5]}),
-    )
+    with vectors.start() as board:
+        board.set(a=[1, 2], b=[3, 4, 5])
+        board.call()
+        assert board.get("shifted") == [4, 5]
 
 
 def test_mix_column_gather_and_ephemeral_tensor(
@@ -168,18 +159,14 @@ def test_mix_column_gather_and_ephemeral_tensor(
         g.add_output("joined", m.ConcatTensors([matrix[:, 1], gathered, shifted]))
         g.add_output("corners", m.LastCorners([matrix[:, :1], matrix]))
         g.add_trigger_group("a_only", [a])
-    check_transcript(
-        build_server(tmp_path, compile_board(g, registry)),
-        ({"cmd": "set_external", "name": "m", "value": [1, 2, 3, 4]}, {}),
-        ({"cmd": "set_external", "name": "a", "value": 5}, {}),
-        ({"cmd": "set_external", "name": "b", "value": 6}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "joined"}, {"data": [3, 4, 6, 5, 6, 11]}),
-        ({"cmd": "get_output", "name": "corners"}, {"data": 6}),
-        ({"cmd": "set_external", "name": "a", "value": 7}, {}),
-        ({"cmd": "call_group", "name": "a_only"}, {}),
-        ({"cmd": "get_output", "name": "joined"}, {"data": [3, 4, 6, 7, 6, 13]}),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        board.set(m=[1, 2, 3, 4], a=5, b=6)
+        board.call()
+        assert board.get("joined") == [3, 4, 6, 5, 6, 11]
+        assert board.get("corners") == 6
+        board.set(a=7)
+        board.call("a_only")
+        assert board.get("joined") == [3, 4, 6, 7, 6, 13]
 
 
 def test_struct_slice_uses_level_stride(tmp_path: Path, registry: RegistrySpec, m: Any) -> None:
@@ -277,12 +264,11 @@ def test_saved_join_compiles_without_shape_module(
         a = m.F64.external_tensor("a", (2,))
         g.add_output("joined", m.ConcatTensors([a, a[:1]]))
     saved = load_graph_json(g.to_json())
-    check_transcript(
-        build_server(tmp_path, compile_board(saved, registry, require_contracts=True)),
-        ({"cmd": "set_external", "name": "a", "value": [1, 2]}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "joined"}, {"data": [1, 2, 1]}),
-    )
+    server = build_server(tmp_path, compile_board(saved, registry, require_contracts=True))
+    with server.start() as board:
+        board.set(a=[1, 2])
+        board.call()
+        assert board.get("joined") == [1, 2, 1]
 
 
 def test_lazy_tensor_sequence_evaluates_each_member_once(m: Any) -> None:

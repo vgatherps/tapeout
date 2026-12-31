@@ -13,9 +13,8 @@ import pytest
 from tapeout import ExternalRef, Graph, NodeCall, OutputRef, Tensor, active_graph
 from tapeout.codegen import MagicSpec, binary_op, generate_bundle, unary_op
 from tapeout.codegen.magic_spec import BINARY_DUNDERS, REFLECTED_DUNDERS, UNARY_DUNDERS
-from tapeout.compile import compile_board
-from tests.compile.test_compile_board import _registry_with_constant_f64, check_transcript
-from tests.emit.server import build_server
+from tests.compile.test_compile_board import _registry_with_constant_f64
+from tests.emit.server import run_board
 from tests.test_magic_spec import _port, _render_typed_ops, _rich_registry_dict
 from tests.test_structural_codegen_and_prep import _family_registry_payload
 
@@ -382,10 +381,7 @@ def test_operator_chain_on_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         t = m.F64.external_tensor("t", (2,))
         offset = m.F64.external("offset")
         g.add_output("out", -(t + offset) + 1.0)
-    check_transcript(
-        build_server(tmp_path, compile_board(g, registry)),
-        ({"cmd": "set_external", "name": "t", "value": [2, -5]}, {}),
-        ({"cmd": "set_external", "name": "offset", "value": 3}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "out"}, {"data": [-4, 3]}),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        board.set(t=[2, -5], offset=3)
+        board.call()
+        assert board.get("out") == [-4, 3]

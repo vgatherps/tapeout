@@ -925,30 +925,19 @@ def test_rolling_vector_from_external_tensor_over_stdio(
     bundle = compile_board(g, registry, name="rolling_board")
     assert bundle == compile_board(load_graph_json(g.to_json()), registry, name="rolling_board")
 
-    run = build_server(tmp_path, bundle, main=Path(__file__).with_name("vec_server.cpp"))
-    commands: list[dict[str, Any]] = []
-    expected: list[dict[str, Any]] = []
-    for sample, total in (
-        ([1, 10, -2], [1, 10, -2]),
-        ([2, 10, 3], [3, 20, 1]),
-        ([3, 10, -4], [6, 30, -3]),
-        ([4, 10, 5], [10, 40, 2]),
-        ([5, 10, -6], [15, 50, -4]),
-        ([6, 10, 7], [20, 50, 5]),  # Evicts the first vector.
-    ):
-        values = [{"data": [100, 200, 300]}, {"data": sample}]
-        commands.extend([
-            {"cmd": "set_external", "name": "vectors", "value": values},
-            {"cmd": "call"},
-            {"cmd": "get_output", "name": "rolling"},
-        ])
-        expected.extend([
-            {"status": "ok"},
-            {"status": "ok"},
-            {"status": "ok", "data": {"data": total}},
-        ])
-
-    assert run.exchange(commands) == expected
+    server = build_server(tmp_path, bundle, main=Path(__file__).with_name("vec_server.cpp"))
+    with server.start() as board:
+        for sample, total in (
+            ([1, 10, -2], [1, 10, -2]),
+            ([2, 10, 3], [3, 20, 1]),
+            ([3, 10, -4], [6, 30, -3]),
+            ([4, 10, 5], [10, 40, 2]),
+            ([5, 10, -6], [15, 50, -4]),
+            ([6, 10, 7], [20, 50, 5]),  # Evicts the first vector.
+        ):
+            board.set(vectors=[{"data": [100, 200, 300]}, {"data": sample}])
+            board.call()
+            assert board.get("rolling") == {"data": total}
 
 
 def test_rolling_vector_accepts_non_probe_window_and_changed_probes(

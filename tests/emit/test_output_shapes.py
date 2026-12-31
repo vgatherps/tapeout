@@ -18,9 +18,8 @@ from tapeout.compile import compile_board, lower_board
 from tapeout.emit import Instance, emit_board
 from tapeout.prep import GraphValidationError, load_graph_dict, load_graph_json
 from tapeout.registry import PortSpec, RegistrySpec, StructuralScalar, load_registry_schema
-from tests.compile.test_compile_board import check_transcript
 from tests.emit import _compile_init_expect_failure, dump_registry
-from tests.emit.server import build_server
+from tests.emit.server import build_server, run_board
 from tests.test_codegen import _import_module_from_path
 
 
@@ -178,15 +177,13 @@ def test_softmax_lengths_and_index(tmp_path: Path, registry: RegistrySpec) -> No
             graph.add_output(f"y{n}", y)
             graph.add_output(f"fourth{n}", y[3])
 
-    run = build_server(tmp_path, compile_board(graph, registry))
+    server = build_server(tmp_path, compile_board(graph, registry))
     for n in (5, 7):
-        check_transcript(
-            run,
-            ({"cmd": "set_external", "name": f"x{n}", "value": [0] * n}, {}),
-            ({"cmd": "call"}, {}),
-            ({"cmd": "get_output", "name": f"y{n}"}, {"data": [1 / n] * n}),
-            ({"cmd": "get_output", "name": f"fourth{n}"}, {"data": 1 / n}),
-        )
+        with server.start() as board:
+            board.set(**{f"x{n}": [0] * n})
+            board.call()
+            assert board.get(f"y{n}") == [1 / n] * n
+            assert board.get(f"fourth{n}") == 1 / n
 
 
 def test_repeat_infers_downstream_template(tmp_path: Path, registry: RegistrySpec) -> None:
@@ -198,12 +195,11 @@ def test_repeat_infers_downstream_template(tmp_path: Path, registry: RegistrySpe
         graph.add_output("dot", dot)
     spec = lower_board(graph, registry)
     assert spec.instances[dot.ref.node_id].nttp_args["n"] == StructuralScalar("u64", 8)
-    run = build_server(tmp_path, emit_board(registry, spec))
-    check_transcript(
-        run,
-        ({"cmd": "set_external", "name": "x", "value": [1, 2, 3, 4]}, {}),
-        ({"cmd": "call"}, {}), ({"cmd": "get_output", "name": "dot"}, {"data": 60}),
-    )
+    server = build_server(tmp_path, emit_board(registry, spec))
+    with server.start() as board:
+        board.set(x=[1, 2, 3, 4])
+        board.call()
+        assert board.get("dot") == 60
 
 
 _SIZE_ERROR = "tapeout: tensor size in the graph differs from the size this port declares"
@@ -264,14 +260,11 @@ def test_event_shape_uses_explicit_struct_and_inferred_size(
         assert out.tiles.shape == (4, 2) and out.copy.shape == (6,)
         graph.add_output("tiles", out.tiles)
         graph.add_output("copy", out.copy)
-    run = build_server(tmp_path, compile_board(graph, registry))
-    check_transcript(
-        run,
-        ({"cmd": "set_external", "name": "x", "value": [1, 2, 3, 4, 5, 6]}, {}),
-        ({"cmd": "call_main_only"}, {}),
-        ({"cmd": "get_event", "name": "tiles"}, {"data": [15, 12.5, 10, 7.5] * 2, "fired": True}),
-        ({"cmd": "get_output", "name": "copy"}, {"data": [1, 2, 3, 4, 5, 6]}),
-    )
+    with run_board(tmp_path, graph, registry) as board:
+        board.set(x=[1, 2, 3, 4, 5, 6])
+        board.call(cleanup=False)
+        assert board.event("tiles") == ([15, 12.5, 10, 7.5] * 2, True)
+        assert board.get("copy") == [1, 2, 3, 4, 5, 6]
 
 
 @pytest.mark.parametrize("result", [(2, 3), (0,), (-1,), (2.5,), (True,), [2]])
@@ -292,12 +285,11 @@ def test_saved_graph_compiles_without_shape_module(tmp_path: Path, registry: Reg
     saved = load_graph_json(graph.to_json())
     call = saved.nodes[y.ref.node_id]
     assert isinstance(call, NodeCall) and call.output_shapes == (("y", (4,)),)
-    run = build_server(tmp_path, compile_board(saved, registry))
-    check_transcript(
-        run,
-        ({"cmd": "set_external", "name": "x", "value": [2, 4]}, {}),
-        ({"cmd": "call"}, {}), ({"cmd": "get_output", "name": "y"}, {"data": [2, 4, 2, 4]}),
-    )
+    server = build_server(tmp_path, compile_board(saved, registry))
+    with server.start() as board:
+        board.set(x=[2, 4])
+        board.call()
+        assert board.get("y") == [2, 4, 2, 4]
 
 
 @pytest.mark.parametrize(("node", "shapes", "message"), [

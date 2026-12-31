@@ -16,7 +16,6 @@ from tapeout.ir.refs import EventRef, ExternalRef
 from tapeout.prep import GraphValidationError, load_graph_json
 from tapeout.registry import RegistrySpec, load_registry_schema
 from tapeout.types import Tensor
-from tests.compile.test_compile_board import check_transcript
 from tests.emit import (
     _CPP,
     _compile_init_expect_failure,
@@ -24,7 +23,7 @@ from tests.emit import (
     compile_cpp,
     dump_registry,
 )
-from tests.emit.server import Server, build_server
+from tests.emit.server import Server, build_server, run_board
 from tests.test_codegen import _import_module_from_path
 
 
@@ -110,38 +109,31 @@ def sums(m: Any, registry: RegistrySpec, tmp_path_factory: pytest.TempPathFactor
 
 
 def test_one_out_of_line_sum_handles_three_five_and_zero(sums: Server) -> None:
-    check_transcript(
-        sums,
-        ({"cmd": "set_external", "name": "a", "value": 2}, {}),
-        ({"cmd": "set_external", "name": "b", "value": 7}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "three"}, {"data": 11}),
-        ({"cmd": "get_output", "name": "five"}, {"data": 20}),
-        ({"cmd": "get_output", "name": "empty"}, {"data": 0}),
-        ({"cmd": "get_output", "name": "length"}, {"data": 0}),
-    )
+    with sums.start() as board:
+        board.set(a=2, b=7)
+        board.call()
+        assert board.get("three") == 11
+        assert board.get("five") == 20
+        assert board.get("empty") == 0
+        assert board.get("length") == 0
 
 
 def test_saved_lists_ready_before_first_named_update(sums: Server) -> None:
-    check_transcript(
-        sums,
-        ({"cmd": "set_external", "name": "a", "value": 4}, {}),
-        ({"cmd": "call_group", "name": "prices"}, {}),
-        ({"cmd": "get_output", "name": "plus_empty"}, {"data": 4}),
-        ({"cmd": "get_output", "name": "three"}, {"data": 8}),
-    )
+    with sums.start() as board:
+        board.set(a=4)
+        board.call("prices")
+        assert board.get("plus_empty") == 4
+        assert board.get("three") == 8
 
 
 def test_list_sum_skips_invalid_members_including_all_invalid(sums: Server) -> None:
-    check_transcript(
-        sums,
-        ({"cmd": "set_external", "name": "b", "value": 4}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "three"}, {"data": 4}),
-        ({"cmd": "set_external", "name": "b", "value": None}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "three"}, {"data": 0}),
-    )
+    with sums.start() as board:
+        board.set(b=4)
+        board.call()
+        assert board.get("three") == 4
+        board.set(b=None)
+        board.call()
+        assert board.get("three") == 0
 
 
 @pytest.fixture(scope="module")
@@ -156,31 +148,26 @@ def changes(m: Any, registry: RegistrySpec, tmp_path_factory: pytest.TempPathFac
 
 
 def test_changes_infers_length_and_keeps_each_members_history(changes: Server) -> None:
-    tick = {"cmd": "set_external", "name": "tick", "value": 1}
-    delta = {"cmd": "get_output", "name": "delta"}
-    check_transcript(
-        changes,
-        ({"cmd": "set_external", "name": "a", "value": 1}, {}),
-        ({"cmd": "set_external", "name": "b", "value": 4}, {}),
-        (tick, {}), ({"cmd": "call"}, {}), (delta, {"data": [5, 4]}),
-        ({"cmd": "set_external", "name": "b", "value": 2}, {}),
-        (tick, {}), ({"cmd": "call"}, {}), (delta, {"data": [-2, -2]}),
-        ({"cmd": "set_external", "name": "a", "value": 7}, {}),
-        (tick, {}), ({"cmd": "call"}, {}), (delta, {"data": [6, 0]}),
-    )
+    with changes.start() as board:
+        board.set(a=1, b=4, tick=1)
+        board.call()
+        assert board.get("delta") == [5, 4]
+        board.set(b=2, tick=1)
+        board.call()
+        assert board.get("delta") == [-2, -2]
+        board.set(a=7, tick=1)
+        board.call()
+        assert board.get("delta") == [6, 0]
 
 
 def test_list_producer_precedes_event_but_cannot_trigger_it(changes: Server) -> None:
-    delta = {"cmd": "get_output", "name": "delta"}
-    check_transcript(
-        changes,
-        ({"cmd": "set_external", "name": "a", "value": 1}, {}),
-        ({"cmd": "set_external", "name": "b", "value": 3}, {}),
-        ({"cmd": "call"}, {}), (delta, {"data": [None, None]}),
-        ({"cmd": "set_external", "name": "a", "value": 10}, {}),
-        ({"cmd": "set_external", "name": "tick", "value": 1}, {}),
-        ({"cmd": "call"}, {}), (delta, {"data": [13, 3]}),
-    )
+    with changes.start() as board:
+        board.set(a=1, b=3)
+        board.call()
+        assert board.get("delta") == [None, None]
+        board.set(a=10, tick=1)
+        board.call()
+        assert board.get("delta") == [13, 3]
 
 
 def test_list_table_with_non_standard_layout_state(
@@ -206,20 +193,18 @@ def test_list_reads_const_gather_and_ephemeral(
         g.add_trigger_group("prices", [x])
     spec = lower_board(g, registry)
     assert nested.ref in spec.in_place
-    run = build_server(
+    server = build_server(
         tmp_path, emit_board(registry, spec, reuse=reuse),
         node_source=_CPP / "tests/nodes/lists.cpp",
     )
-    check_transcript(
-        run,
-        ({"cmd": "get_output", "name": "total"}, {"data": 3}),
-        ({"cmd": "set_external", "name": "x", "value": 2}, {}),
-        ({"cmd": "call_group", "name": "prices"}, {}),
-        ({"cmd": "get_output", "name": "total"}, {"data": 12}),
-        ({"cmd": "set_external", "name": "x", "value": 5}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "total"}, {"data": 21}),
-    )
+    with server.start() as board:
+        assert board.get("total") == 3
+        board.set(x=2)
+        board.call("prices")
+        assert board.get("total") == 12
+        board.set(x=5)
+        board.call()
+        assert board.get("total") == 21
 
 
 def test_portfolio_variance_with_list_and_identity_matrix(
@@ -229,27 +214,21 @@ def test_portfolio_variance_with_list_and_identity_matrix(
         weights = list(m.F64.external_tensor("weights", (2,)))
         cov = m.F64.external_tensor("cov", (2, 2))
         g.add_output("variance", m.PortfolioVariance(weights=weights, cov=cov))
-    check_transcript(
-        build_server(tmp_path, compile_board(g, registry)),
-        ({"cmd": "set_external", "name": "weights", "value": [1, 2]}, {}),
-        ({"cmd": "set_external", "name": "cov", "value": [1, 0, 0, 1]}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "variance"}, {"data": 5}),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        board.set(weights=[1, 2], cov=[1, 0, 0, 1])
+        board.call()
+        assert board.get("variance") == 5
 
 
 def test_init_and_event_share_ready_list(tmp_path: Path, registry: RegistrySpec, m: Any) -> None:
     with Graph() as g:
         values = [m.RuntimeConstantF64(3.0), m.ConstantF64(4.0)]
         g.add_output("total", m.PairSum(values=values, tick=m.F64.external("tick")))
-    check_transcript(
-        build_server(tmp_path, compile_board(g, registry)),
-        ({"cmd": "get_output", "name": "total"}, {"data": 7}),
-        ({"cmd": "set_external", "name": "tick", "value": 2}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "total"}, {"data": 9}),
-        params=export_params_json(g),
-    )
+    with run_board(tmp_path, g, registry) as board:
+        assert board.get("total") == 7
+        board.set(tick=2)
+        board.call()
+        assert board.get("total") == 9
 
 
 def test_init_names_member_without_initializing_writer(registry: RegistrySpec, m: Any) -> None:
