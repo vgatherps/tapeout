@@ -104,10 +104,7 @@ def immovable_for_emit(
     snapshot = validated.snapshot
     immovable: set[Endpoint] = {ExternalRef(ext.name) for ext in snapshot.externals}
     immovable.update(data_of(link) for link in extra_immovable)
-    for nid, node in snapshot.nodes.items():
-        if not isinstance(node, NodeCall):
-            continue
-        node_def = validated.registry.nodes[node.definition]
+    for nid, node_def in validated.node_defs.items():
         for method in node_def.methods:
             for port in method.ports:
                 if port.access == "write" and (port.is_event or port.immutable):
@@ -160,10 +157,9 @@ def _compute_instance_order(validated: ValidatedGraph) -> tuple[int, ...]:
 
 
 def _is_init_written(validated: ValidatedGraph, ref: OutputRef) -> bool:
-    node = validated.snapshot.nodes[ref.node_id]
-    if not isinstance(node, NodeCall):
+    node_def = validated.node_defs.get(ref.node_id)
+    if node_def is None:
         return False
-    node_def = validated.registry.nodes[node.definition]
     init_m = node_def.init_method()
     if init_m is None:
         return False
@@ -199,11 +195,8 @@ def _hints_for_call(prepared: PreparedGraph, call: MethodAccess) -> ExecutionHin
     if call.kind in _SYNTHETIC_KINDS:
         return ExecutionHints.synthetic()
     if call.graph_node_id is not None:
-        node = prepared.validated.snapshot.nodes[call.graph_node_id]
-        if (
-            isinstance(node, NodeCall)
-            and not prepared.validated.registry.nodes[node.definition].has_state
-        ):
+        node_def = prepared.validated.node_defs[call.graph_node_id]
+        if not node_def.has_state:
             return ExecutionHints.inline()
     return ExecutionHints()
 
@@ -333,10 +326,7 @@ def lower_schedule(
     # 2. Precompute per-method lookup for gather copy dependencies (only if copies exist).
     methods_by_node: dict[int, dict[str, frozenset[str]]] = {}
     if copies_by_buffer:
-        for nid, node in snapshot.nodes.items():
-            if not isinstance(node, NodeCall):
-                continue
-            node_def = validated.registry.nodes[node.definition]
+        for nid, node_def in validated.node_defs.items():
             methods_by_node[nid] = {
                 m.name: frozenset(
                     p.name

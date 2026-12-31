@@ -60,7 +60,9 @@ Write the input, call `input.mark()`, then run a group. Read outputs and event f
 
 Use `board.output_buffer<double>("square").values()` to read an `F64` tensor or contiguous slice in column-major order. A one-element slice still uses `output_buffer`; `output<double>` reads a scalar element. For a tensor event, bind `auto bar = board.event_buffer<double>("bar")`. Read `bar.fired()` before cleanup. `bar.values()` keeps the latest values after cleanup. The [tensor board tests](../../../tests/emit/test_tensor_board.py) also show how to sample a slice on a separate trigger.
 
-Generated calls include the graph's exact dimensions, for example `tapeout::In<tapeout::Vector<double, 5>, "x">{ptr}`. A node that declares `Vector<double>` reads `5` from `size()`. A node that declares `Vector<double, 4>` fails to compile.
+Calls to native tensor ports include the graph's exact dimensions, for example `tapeout::In<tapeout::Vector<double, 5>, "x">{ptr}`. A node that declares `Vector<double>` reads `5` from `size()`. A node that declares `Vector<double, 4>` fails to compile.
+
+For a [mapped scalar node](../../../tests/emit/test_mapped_board.py), the board calls the original scalar method in a loop over the tensor. Each element has its own state and runs `init` with its own inputs. One event fires the handler for every element, in column-major order. If an initializer throws, the board destroys only the states it finished constructing, in reverse order.
 
 For outputs with a [shape function](../codegen/README.md#tensor-output-shapes), the board allocates the number of elements recorded in the graph.
 

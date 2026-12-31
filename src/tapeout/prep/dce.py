@@ -4,21 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Collection
 
-from tapeout.ir.nodes import NodeCall
 from tapeout.ir.refs import OutputRef
 from tapeout.prep._ir_walk import iter_link_endpoints, iter_node_links
 from tapeout.prep.errors import GraphValidationError
-from tapeout.prep.registry import NodeRegistry
 from tapeout.prep.snapshot import GraphSnapshot
 from tapeout.prep.validator import ValidatedGraph
 
 
 def _collect_visibility_roots(
-    snapshot: GraphSnapshot,
-    registry: NodeRegistry,
+    validated: ValidatedGraph,
     extra_roots: Collection[int],
 ) -> list[int]:
     """Collect live roots from extra_roots, outputs, and always_live nodes."""
+    snapshot = validated.snapshot
     roots: list[int] = []
 
     for root_id in extra_roots:
@@ -36,9 +34,7 @@ def _collect_visibility_roots(
             if isinstance(ep, OutputRef):
                 roots.append(ep.node_id)
 
-    for nid, node in snapshot.nodes.items():
-        if isinstance(node, NodeCall) and registry.nodes[node.definition].always_live:
-            roots.append(nid)
+    roots.extend(nid for nid, node in validated.node_defs.items() if node.always_live)
 
     return roots
 
@@ -72,16 +68,11 @@ def eliminate_dead_nodes(
     configs remain valid after DCE.
     """
     snapshot = validated.snapshot
-    registry = validated.registry
-    roots = _collect_visibility_roots(snapshot, registry, extra_roots)
+    roots = _collect_visibility_roots(validated, extra_roots)
     live = _trace_live_nodes(snapshot, roots)
 
     dead_params = snapshot.dead_params | frozenset(
-        nid
-        for nid, node in snapshot.nodes.items()
-        if nid not in live
-        and isinstance(node, NodeCall)
-        and registry.nodes[node.definition].has_params
+        nid for nid, node in validated.node_defs.items() if nid not in live and node.has_params
     )
     retained_named = live | dead_params
 
@@ -99,7 +90,8 @@ def eliminate_dead_nodes(
     )
     return ValidatedGraph(
         snapshot=live_snapshot,
-        registry=registry,
+        registry=validated.registry,
+        node_defs={nid: node for nid, node in validated.node_defs.items() if nid in live},
         field_resolutions={
             nid: res for nid, res in validated.field_resolutions.items() if nid in live
         },

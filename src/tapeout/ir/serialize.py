@@ -147,8 +147,8 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             payload["nttp_args"] = {k: v.to_wire() for k, v in node.nttp_args}
         if node.params is not None:
             payload["params"] = encode_wire_value(node.params)
-        if node.map_variant is not None:
-            payload["map_variant"] = node.map_variant
+        if node.map_shape is not None:
+            payload["map_shape"] = list(node.map_shape)
         payload.update(meta)
         return payload
 

@@ -239,7 +239,7 @@ class _WireNodeCall(_WireNodeBase):
     output_shapes: dict[_NonEmptyStr, list[int]] = Field(default_factory=dict)
     nttp_args: dict[_NonEmptyStr, Any] = Field(default_factory=dict)
     params: Any = None
-    map_variant: _NonEmptyStr | None = None
+    map_shape: list[int] | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -276,7 +276,7 @@ class _WireNodeCall(_WireNodeBase):
             output_shapes=tuple((k, tuple(v)) for k, v in self.output_shapes.items()),
             nttp_args=tuple(nttp_pairs),
             params=params,
-            map_variant=self.map_variant,
+            map_shape=tuple(self.map_shape) if self.map_shape is not None else None,
         )
 
 
