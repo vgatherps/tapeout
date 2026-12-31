@@ -55,6 +55,21 @@ Because it is one node, an update to any input runs the method for every element
 
 Only nodes with at least one input and one output can have `.map()`. Tensor or list ports, event outputs, `ConstOut` and cleanup methods rule it out.
 
+## Operators on tensors
+
+A tensor has the operators of its element type. For example, if `F64` supports addition and negation:
+
+```python
+with Graph() as g:
+    prices = F64.external_tensor("prices", (32,))
+    offset = F64.external("offset")
+    g.add_output("adjusted", -(prices + offset) + 1.0)
+```
+
+Tensor shapes must match. A scalar or literal is shared by all elements. Tapeout runs the handwritten operator function once on a stand-in for one element. Each node it builds from that element gets its own loop. The function can use nodes that have only plain scalar inputs, and can read fields of a shared struct. Anything else, including an operator that returns an event, raises `TypeError` without adding the operator's nodes.
+
+With a scalar on the left, Python and type checkers look at the tensor's reflected operator. Give an operator `reflected=` in the `MagicSpec` so that mypy accepts `price - prices`. A comparison has no separate reflection. `s < t` runs the element's `>` function, or its `<` if it has no `>`. mypy accepts `s < t` only if the element has `__gt__`. For an overloaded operator, type checkers use only the first signature. Matrix multiplication (`@`) and named methods such as `.clamp()` aren't included. See the [operator tests](../../../tests/test_elementwise.py) and [type checks](../../../tests/test_magic_spec.py).
+
 ## Tensor output shapes
 
 The generated module imports the functions named in [the node's `tapeout_shapes`](../../../cpp/README.md). For `Repeat` with input `x` of length `N`, `my_shapes.py` can define:

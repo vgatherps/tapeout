@@ -45,6 +45,19 @@ def active_graph() -> Graph | None:
     return _active_graph
 
 
+@contextmanager
+def _scratch_graph() -> Iterator[Graph]:
+    """Temporarily isolate a scalar operator from the caller's ambient graph."""
+    global _active_graph, _active_graph_depth
+    previous = _active_graph, _active_graph_depth
+    _active_graph, _active_graph_depth = None, 0
+    try:
+        with Graph() as scratch:
+            yield scratch
+    finally:
+        _active_graph, _active_graph_depth = previous
+
+
 def resolve_graph(graph: Graph | None = None) -> Graph:
     """Return ``graph`` (validated against any active ambient graph) or the active graph."""
     match (graph, _active_graph):
@@ -190,21 +203,21 @@ class Graph:
     def _record_contracts(
         self,
         types: tuple[ValueFamilyContract, ...],
-        node: NodeFamilyContract | None = None,
+        *nodes: NodeFamilyContract,
     ) -> None:
-        """Record a generated factory's precomputed, name-unique declarations atomically."""
+        """Record generated factories' precomputed, name-unique declarations atomically."""
         self._check_ambient()
-        existing_node = self._node_contracts.get(node.name) if node is not None else None
-        if (
-            node is not None
-            and existing_node is not None
-            and existing_node is not node
-            and (diff := _contract_difference(existing_node, node))
-        ):
-            raise ValueError(
-                f"conflicting generated bindings for node family {node.name!r} "
-                f"in the same Graph: {diff}; regenerate Python bindings from one registry"
-            )
+        for node in nodes:
+            existing_node = self._node_contracts.get(node.name)
+            if (
+                existing_node is not None
+                and existing_node is not node
+                and (diff := _contract_difference(existing_node, node))
+            ):
+                raise ValueError(
+                    f"conflicting generated bindings for node family {node.name!r} "
+                    f"in the same Graph: {diff}; regenerate Python bindings from one registry"
+                )
 
         new_types = False
         for spec in types:
@@ -217,8 +230,8 @@ class Graph:
                     f"in the same Graph: {diff}; regenerate Python bindings from one registry"
                 )
 
-        if node is not None and existing_node is None:
-            self._node_contracts[node.name] = node
+        for node in nodes:
+            self._node_contracts.setdefault(node.name, node)
         if new_types:
             for spec in types:
                 self._type_contracts.setdefault(spec.name, spec)
