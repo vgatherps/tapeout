@@ -948,7 +948,7 @@ def test_rolling_vector_from_external_tensor_over_stdio(
             {"status": "ok", "data": {"data": total}},
         ])
 
-    assert run(commands) == expected
+    assert run.exchange(commands) == expected
 
 
 def test_rolling_vector_accepts_non_probe_window_and_changed_probes(

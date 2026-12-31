@@ -212,7 +212,7 @@ def test_exported_pre_and_post_dce_params_compile_and_run(tmp_path: Path) -> Non
     count = {"cmd": "get_output", "name": "count"}
     ok = {"status": "ok"}
     for config in (pre_dce_json, post_dce_json):
-        assert run([
+        assert run.exchange([
             count,
             {"cmd": "set_external", "name": "tick", "value": None},
             {"cmd": "call"},

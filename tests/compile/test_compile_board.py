@@ -30,7 +30,7 @@ from tapeout.prep import DecodedParamStruct, GraphSnapshot, load_graph_json
 from tapeout.registry import RegistrySpec, StructuralScalar, load_registry_schema
 from tapeout.types import Tensor
 from tests.emit import REGISTRY_PATH
-from tests.emit.server import Server, build_server
+from tests.emit.server import Server, build_server, run_board
 from tests.prep.builders import import_generated_basic_module, make_registry, method, node_def, port
 
 
@@ -77,7 +77,7 @@ def check_transcript(
     *steps: tuple[dict[str, Any], dict[str, Any]],
     params: str | None = None,
 ) -> None:
-    replies = run([cmd for cmd, _ in steps], params)
+    replies = run.exchange([cmd for cmd, _ in steps], params)
     for (cmd, expected), reply in zip(steps, replies, strict=True):
         if expected == {"status": "error"}:
             assert reply["status"] == "error" and reply["message"], (cmd, reply)
@@ -101,20 +101,14 @@ def test_mapped_factories_on_the_server(tmp_path: Path) -> None:
         assert shifted.shape == (2, 2)
         g.add_output("shifted", shifted)
 
-    board = compile_board(g, load_registry_schema(REGISTRY_PATH))
-    check_transcript(
-        build_server(tmp_path, board),
-        ({"cmd": "set_external", "name": "x", "value": [2, 5]}, {}),
-        ({"cmd": "set_external", "name": "offset", "value": 3}, {}),
-        ({"cmd": "set_external", "name": "matrix", "value": [1, 2, 4, 8]}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "shifted"}, {"data": [4, 5, 7, 11]}),
-        ({"cmd": "get_output", "name": "negated"}, {"data": [-7, -13]}),
-        ({"cmd": "set_external", "name": "tick", "value": None}, {}),
-        ({"cmd": "call"}, {}),
-        ({"cmd": "get_output", "name": "doubled"}, {"data": [16, 28]}),
-        params=export_params_json(g),
-    )
+    with run_board(tmp_path, g, load_registry_schema(REGISTRY_PATH)) as board:
+        board.set(x=[2, 5], offset=3, matrix=[1, 2, 4, 8])
+        board.call()
+        assert board.get("shifted") == [4, 5, 7, 11]
+        assert board.get("negated") == [-7, -13]
+        board.set(tick=None)
+        board.call()
+        assert board.get("doubled") == [16, 28]
 
 
 def test_end_to_end_generated_dsl_to_compiled_board_live_and_wire(tmp_path: Path) -> None:
