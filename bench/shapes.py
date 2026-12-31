@@ -1,9 +1,10 @@
 """Graph definitions and their input and output sequences."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from types import ModuleType
 
-from tapeout import Graph, Scalar
+from tapeout import Graph, Scalar, Tensor
 
 type Values = dict[str, float | list[float]]
 
@@ -182,3 +183,52 @@ def pulse(nodes: ModuleType, n: int) -> Shape:
         counts = [count + (f"p{k}_z" in inputs) for k, count in enumerate(counts)]
         steps.append(Step(inputs, {f"runs_{k}": count for k, count in enumerate(counts)}))
     return Shape(g, tuple(steps), tuple(zs), every=2)
+
+
+def _copy(
+    nodes: ModuleType, g: Graph, copy: Tensor[Scalar], size: int, sources: Sequence[int],
+) -> Shape:
+    g.add_output("result", nodes.Add.map(a=copy, b=copy))
+    steps = tuple(
+        Step(
+            {"x": [k + offset for k in range(size)]},
+            {"result": [2.0 * (k + offset) for k in sources]},
+        )
+        for offset in (1.0, 0.5)
+    )
+    return Shape(g, steps, ("x",))
+
+
+def transpose(nodes: ModuleType, n: int) -> Shape:
+    with Graph() as g:
+        x = nodes.F64.external_tensor("x", (n, n))
+        copy = Tensor.from_2d([[x[c, r] for c in range(n)] for r in range(n)])
+        return _copy(nodes, g, copy, n * n, [k // n + (k % n) * n for k in range(n * n)])
+
+
+def rowslice(nodes: ModuleType, n: int) -> Shape:
+    with Graph() as g:
+        x = nodes.F64.external_tensor("x", (4, n))
+        copy = Tensor.from_1d([x[1, c] for c in range(n)])
+        return _copy(nodes, g, copy, 4 * n, range(1, 4 * n, 4))
+
+
+def shortruns(nodes: ModuleType, n: int) -> Shape:
+    with Graph() as g:
+        x = nodes.F64.external_tensor("x", (4, n))
+        copy = Tensor.from_2d([[x[r, c] for c in range(n)] for r in range(2)])
+        return _copy(nodes, g, copy, 4 * n, [k % 2 + (k // 2) * 4 for k in range(2 * n)])
+
+
+def gather(nodes: ModuleType, n: int) -> Shape:
+    with Graph() as g:
+        x = nodes.F64.external_tensor("x", (n,))
+        copy = Tensor.from_1d([x[i] for i in reversed(range(n))])
+        return _copy(nodes, g, copy, n, range(n - 1, -1, -1))
+
+
+def gatherrep(nodes: ModuleType, n: int) -> Shape:
+    with Graph() as g:
+        x = nodes.F64.external_tensor("x", (n,))
+        copy = Tensor.from_1d([x[0]] * n)
+        return _copy(nodes, g, copy, n, [0] * n)

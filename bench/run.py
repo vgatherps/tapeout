@@ -28,6 +28,11 @@ DEFAULTS = {
     "mapped": ("32", "256"),
     "events": ("256", "1024"),
     "pulse": ("256",),
+    "transpose": ("8", "16", "64"),
+    "rowslice": ("4096",),
+    "shortruns": ("4096",),
+    "gather": ("1024",),
+    "gatherrep": ("1024",),
 }
 
 
@@ -66,7 +71,11 @@ def _case(name: str, size: str, args: argparse.Namespace) -> Case:
         case "events", (n,) if n >= 2 and n.bit_count() == 1:
             return Case(label, partial(shapes.events, n=n))
         case _, (n,) if n >= 2:
-            simple = {"mapped": shapes.mapped, "pulse": shapes.pulse}
+            simple = {
+                "mapped": shapes.mapped, "pulse": shapes.pulse, "transpose": shapes.transpose,
+                "rowslice": shapes.rowslice, "shortruns": shapes.shortruns,
+                "gather": shapes.gather, "gatherrep": shapes.gatherrep,
+            }
             if name in simple:
                 return Case(label, partial(simple[name], n=n))
     raise ValueError(f"invalid size: {label}")
@@ -81,7 +90,7 @@ def _parse(argv: Sequence[str] | None) -> tuple[Path, list[Case]]:
     if not 0 <= args.opaque <= 1:
         parser.error("--opaque must be between 0 and 1")
     cases = []
-    for raw in args.cases or DEFAULTS:
+    for raw in args.cases or [name for name in DEFAULTS if name != "gatherrep"]:
         name, colon, size = raw.partition(":")
         if name not in DEFAULTS:
             parser.error(f"unknown shape: {name}")
