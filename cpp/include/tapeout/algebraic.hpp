@@ -6,14 +6,17 @@
 #include <type_traits>
 
 // Put this first in a function or block to let Clang regroup, cancel and fuse the float
-// operations written there, even after inlining. Other code keeps its order. NaN and infinity
-// checks still work, but a NaN operand can cancel: (a - b) + b may become a. Check inputs first.
+// operations written there. Results computed anywhere else don't change. But an operation here can
+// combine with the one that produced its input, even in another node: given s = a + b, computing
+// s - b here may give a. NaN and infinity checks still work, but a NaN can cancel the same way.
 // Boards and node libraries built with Tapeout's CMake functions ignore the sign of zero, which
 // Clang needs to do most of this. GCC has no equivalent for single operations and keeps the order.
+// The empty statement makes this an error at file scope, where it would affect all later code.
 #ifdef __clang__
-#define TAPEOUT_ALGEBRAIC _Pragma("clang fp reassociate(on) reciprocal(on) contract(fast)")
+#define TAPEOUT_ALGEBRAIC \
+    _Pragma("clang fp reassociate(on) reciprocal(on) contract(fast)") static_cast<void>(0);
 #else
-#define TAPEOUT_ALGEBRAIC
+#define TAPEOUT_ALGEBRAIC static_cast<void>(0);
 #endif
 
 namespace tapeout {
@@ -25,13 +28,13 @@ concept AlgebraicOperand = std::is_arithmetic_v<U> && std::same_as<std::common_t
 
 }  // namespace detail
 
-// A number whose own arithmetic may be reordered. Both sides of `Algebraic(a) * b` are covered,
-// but `a * b` is computed first, in order, in `Algebraic(c) + a * b`. Adding a double to an
-// Algebraic<float> doesn't compile.
+// A number whose arithmetic may be reordered. In `Algebraic(c) + a * b` that covers the addition
+// but not the plain `a * b`. An Algebraic<float> plus a double is a plain double, as in C++.
 template <std::floating_point T>
 class Algebraic {
 public:
-    constexpr Algebraic(T value) noexcept : value_(value) {}
+    template <detail::AlgebraicOperand<T> U>
+    constexpr Algebraic(U value) noexcept : value_(static_cast<T>(value)) {}
     constexpr operator T() const noexcept { return value_; }
 
     friend constexpr Algebraic operator-(Algebraic a) noexcept { return -a.value_; }
@@ -55,21 +58,21 @@ public:
 
     // Without these, `Algebraic(a) + 2` is ambiguous with the built-in operator.
     template <detail::AlgebraicOperand<T> U>
-    friend constexpr Algebraic operator+(Algebraic a, U b) noexcept { return a + Algebraic(static_cast<T>(b)); }
+    friend constexpr Algebraic operator+(Algebraic a, U b) noexcept { return a + Algebraic(b); }
     template <detail::AlgebraicOperand<T> U>
-    friend constexpr Algebraic operator+(U a, Algebraic b) noexcept { return Algebraic(static_cast<T>(a)) + b; }
+    friend constexpr Algebraic operator+(U a, Algebraic b) noexcept { return Algebraic(a) + b; }
     template <detail::AlgebraicOperand<T> U>
-    friend constexpr Algebraic operator-(Algebraic a, U b) noexcept { return a - Algebraic(static_cast<T>(b)); }
+    friend constexpr Algebraic operator-(Algebraic a, U b) noexcept { return a - Algebraic(b); }
     template <detail::AlgebraicOperand<T> U>
-    friend constexpr Algebraic operator-(U a, Algebraic b) noexcept { return Algebraic(static_cast<T>(a)) - b; }
+    friend constexpr Algebraic operator-(U a, Algebraic b) noexcept { return Algebraic(a) - b; }
     template <detail::AlgebraicOperand<T> U>
-    friend constexpr Algebraic operator*(Algebraic a, U b) noexcept { return a * Algebraic(static_cast<T>(b)); }
+    friend constexpr Algebraic operator*(Algebraic a, U b) noexcept { return a * Algebraic(b); }
     template <detail::AlgebraicOperand<T> U>
-    friend constexpr Algebraic operator*(U a, Algebraic b) noexcept { return Algebraic(static_cast<T>(a)) * b; }
+    friend constexpr Algebraic operator*(U a, Algebraic b) noexcept { return Algebraic(a) * b; }
     template <detail::AlgebraicOperand<T> U>
-    friend constexpr Algebraic operator/(Algebraic a, U b) noexcept { return a / Algebraic(static_cast<T>(b)); }
+    friend constexpr Algebraic operator/(Algebraic a, U b) noexcept { return a / Algebraic(b); }
     template <detail::AlgebraicOperand<T> U>
-    friend constexpr Algebraic operator/(U a, Algebraic b) noexcept { return Algebraic(static_cast<T>(a)) / b; }
+    friend constexpr Algebraic operator/(U a, Algebraic b) noexcept { return Algebraic(a) / b; }
 
     constexpr Algebraic& operator+=(Algebraic b) noexcept { return *this = *this + b; }
     constexpr Algebraic& operator-=(Algebraic b) noexcept { return *this = *this - b; }
@@ -79,6 +82,9 @@ public:
 private:
     T value_;
 };
+
+template <std::floating_point T>
+Algebraic(T) -> Algebraic<T>;
 
 // GCC only reorders a sum in a loop marked for OpenMP SIMD. Tapeout's CMake functions define this
 // macro and pass -fopenmp-simd, which doesn't need the OpenMP runtime.

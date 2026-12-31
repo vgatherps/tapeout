@@ -39,6 +39,11 @@ tapeout_doctest(name_test)
 tapeout_doctest(algebraic_test)
 target_compile_options(algebraic_test PRIVATE -O2)
 _tapeout_algebraic_options(algebraic_test)
+if(NOT TAPEOUT_SANITIZE)
+    # Sanitizer checks inside a loop stop the compiler from vectorizing it.
+    target_compile_definitions(algebraic_test PRIVATE TAPEOUT_EXPECT_REORDER)
+endif()
+tapeout_compile_fail(algebraic_file_scope "expected unqualified-id")
 
 tapeout_doctest(tensor_test)
 tapeout_compile_fail(tensor_zero_length "tapeout: a vector length must be positive")

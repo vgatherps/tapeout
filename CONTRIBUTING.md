@@ -212,7 +212,7 @@ examples](cpp/tests/eigen_test.cpp). Other Tapeout headers don't need Eigen.
 
 By default the compiler keeps float operations in the order you wrote them. Include
 [`<tapeout/algebraic.hpp>`](cpp/include/tapeout/algebraic.hpp) where speed matters more than
-the last digits. The rest of the board keeps its order.
+the last digits. Results computed elsewhere on the board don't change.
 
 ```cpp
 out.set(tapeout::algebraic_dot(weights, prices));   // also algebraic_sum
@@ -226,11 +226,12 @@ static void compute(In<double, "x"> x, In<double, "y"> y, Out<double, "out"> out
 }
 ```
 
-Neighboring algebraic nodes can be combined once they're inlined into the same chunk.
+An algebraic operation can combine with the one that produced its input, even in another node.
+If an ordinary node outputs `s = a + b`, `s` is exact, but an algebraic `s - b` may return `a`.
 
-NaN and infinity checks still work, but a NaN can cancel out before you check the result:
-`(a - b) + b` may become `a`. Check inputs with `is_valid()` first. Boards also ignore the
-difference between `0.0` and `-0.0`.
+NaN and infinity checks still work, but a NaN can cancel the same way, so `(a - b) + b` can be
+valid when `b` isn't. Check inputs with `is_valid()` first. Boards also ignore the difference
+between `0.0` and `-0.0`.
 
 GCC only speeds up `algebraic_sum` and `algebraic_dot`. It runs the other forms in order.
 

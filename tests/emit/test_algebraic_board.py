@@ -1,4 +1,4 @@
-"""Algebraic nodes combine across calls without affecting the nodes around them."""
+"""Algebraic nodes combine across calls. Other nodes still compute their own results in order."""
 
 from pathlib import Path
 
@@ -18,7 +18,7 @@ def test_only_algebraic_nodes_are_reordered(tmp_path: Path) -> None:
 tapeout::Register<tapeout_test::AlgebraicAdd> add{};
 tapeout::Register<tapeout_test::AlgebraicSubtract> subtract{};
 tapeout::Register<tapeout_test::OrderedAdd> ordered{};
-tapeout::Register<tapeout_test::IsNumber> is_number{};
+tapeout::Register<tapeout_test::CheckNumber> check{};
 int main() { return tapeout::dump_registry(std::cout, std::cerr); }
 """))
     g = Graph()
@@ -30,10 +30,16 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
         return OutputRef(g.add_node(NodeCall(node, inputs=tuple(inputs.items()))), "out")
 
     difference = call("AlgebraicSubtract", a=a, b=b)
+    total = call("OrderedAdd", a=a, b=b)
+    check = call("CheckNumber", x=call("AlgebraicAdd", a=a, b=b)).node_id
     for name, value in {
         "cancelled": call("AlgebraicAdd", a=difference, b=b),
         "in_order": call("OrderedAdd", a=difference, b=b),
-        "valid": call("IsNumber", x=call("AlgebraicAdd", a=a, b=b)),
+        # The algebraic reader may look through this sum, but can't change it.
+        "total": total,
+        "reader": call("AlgebraicSubtract", a=total, b=b),
+        "input_ok": OutputRef(check, "input_ok"),
+        "result_ok": OutputRef(check, "result_ok"),
     }.items():
         g.add_output_ref(name, value, type_name="F64")
 
@@ -43,10 +49,12 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
         board.call()
         assert board.get("cancelled") == 1
         assert board.get("in_order") == 0
-        assert board.get("valid") == 1
+        assert board.get("total") == 1e100
+        assert board.get("input_ok") == board.get("result_ok") == 1
 
         for a_value, b_value in ((1, None), (None, 1), ("inf", "-inf")):
             board.set(a=a_value, b=b_value)
             board.call()
-            assert board.get("valid") == 0
+            assert board.get("input_ok") == board.get("result_ok") == 0
             assert board.get("in_order") is None
+            assert board.get("total") is None

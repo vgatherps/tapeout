@@ -45,11 +45,14 @@ TEST_CASE("arithmetic stays algebraic with plain numbers on either side") {
 }
 
 template <class A, class B>
-concept Addable = requires(A a, B b) { a + b; };
+concept Accumulates = requires(A a, B b) { a += b; };
 
-TEST_CASE("a float does not mix with a double") {
+TEST_CASE("a double is never narrowed to an algebraic float") {
     static_assert(std::same_as<decltype(Algebraic(1.0f) + 2), Algebraic<float>>);
-    static_assert(!Addable<Algebraic<float>, double>);
+    static_assert(std::same_as<decltype(Algebraic(1.0f) + 2.0), double>);
+    static_assert(Accumulates<Algebraic<float>, int>);
+    static_assert(!Accumulates<Algebraic<float>, double>);
+    static_assert(!std::convertible_to<double, Algebraic<float>>);
 }
 
 TEST_CASE("checks on computed values still see NaN and infinity") {
@@ -68,6 +71,22 @@ TEST_CASE("checks on computed values still see NaN and infinity") {
         CHECK(sum != sum);
     }
 }
+
+#ifdef TAPEOUT_EXPECT_REORDER
+TEST_CASE("sum and dot are reordered") {
+    // In order, each 1 is lost: 1e16 + 1 rounds back to 1e16.
+    std::array<double, 64> data;
+    data.fill(opaque(1.0));
+    data[0] = opaque(1e16);
+    std::array<double, 64> ones;
+    ones.fill(opaque(1.0));
+    double in_order = 0;
+    for (double x : data) in_order += x;
+    CHECK(in_order == 1e16);
+    CHECK(algebraic_sum(data) > 1e16);
+    CHECK(algebraic_dot(data, ones) > 1e16);
+}
+#endif
 
 TEST_CASE("sum and dot read vectors, matrix rows and spans") {
     std::array<double, 40> data;
