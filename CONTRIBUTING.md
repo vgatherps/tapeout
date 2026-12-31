@@ -208,6 +208,32 @@ The map shares the original storage and keeps fixed sizes in its type. Like `dat
 it requires an always-loadable input element type. See the [matrix product and row
 examples](cpp/tests/eigen_test.cpp). Other Tapeout headers don't need Eigen.
 
+### Reorderable float math
+
+By default the compiler keeps float operations in the order you wrote them. Include
+[`<tapeout/algebraic.hpp>`](cpp/include/tapeout/algebraic.hpp) where speed matters more than
+the last digits. The rest of the board keeps its order.
+
+```cpp
+out.set(tapeout::algebraic_dot(weights, prices));   // also algebraic_sum
+
+tapeout::Algebraic mid = *bid;                      // every step may be reordered
+mid = (mid + *ask) / 2;
+
+static void compute(In<double, "x"> x, In<double, "y"> y, Out<double, "out"> out) {
+    TAPEOUT_ALGEBRAIC                               // everything written in this block
+    out.set(*x * *x + *y);
+}
+```
+
+Neighboring algebraic nodes can be combined once they're inlined into the same chunk.
+
+NaN and infinity checks still work, but a NaN can cancel out before you check the result:
+`(a - b) + b` may become `a`. Check inputs with `is_valid()` first. Boards also ignore the
+difference between `0.0` and `-0.0`.
+
+GCC only speeds up `algebraic_sum` and `algebraic_dot`. It runs the other forms in order.
+
 ### Lists of inputs
 
 Use `ListIn` to read several edges in order. For `ListSum(values=[bid, ask, bid])`,

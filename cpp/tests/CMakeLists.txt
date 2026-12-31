@@ -35,6 +35,11 @@ tapeout_compile_fail(finite_math "tapeout: NaN is the invalid value of double an
 
 tapeout_doctest(name_test)
 
+# Optimize, or the compiler never tries to remove the NaN checks.
+tapeout_doctest(algebraic_test)
+target_compile_options(algebraic_test PRIVATE -O2)
+_tapeout_algebraic_options(algebraic_test)
+
 tapeout_doctest(tensor_test)
 tapeout_compile_fail(tensor_zero_length "tapeout: a vector length must be positive")
 tapeout_compile_fail(tensor_zero_rows "tapeout: matrix dimensions must be positive")
