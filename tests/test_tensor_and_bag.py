@@ -17,7 +17,7 @@ from tapeout.ir.nodes import (
     TensorSpec,
     TensorTranspose,
 )
-from tapeout.ir.refs import OutputRef, data_of
+from tapeout.ir.refs import Endpoint, OutputRef, data_of
 from tapeout.ir.tensor_view import tensor_view
 from tests._sample_types import Price, Tick
 
@@ -93,12 +93,92 @@ def test_lazy_tensor_trigger_like_and_output_name_for() -> None:
     assert g1.node_count == 1
 
 
-def _gather(tensor: Tensor[Price]) -> TensorGather:
-    ref = tensor.materialize().ref
-    assert isinstance(ref, OutputRef)
-    node = tensor.graph.nodes[ref.node_id]
-    assert isinstance(node, TensorGather)
-    return node
+def _elements(tensor: Tensor[Price]) -> tuple[Endpoint, ...]:
+    """Return the scalars a node reading ``tensor`` sees, in column-major order."""
+    nodes = tensor.graph.nodes
+    view = tensor_view(nodes, tensor.materialize().ref)
+    assert view.contiguous_offset() is not None
+    assert isinstance(view.source, OutputRef)
+    gather = nodes[view.source.node_id]
+    assert isinstance(gather, TensorGather)
+    if not view.transforms:
+        return gather.sources
+    return tuple(gather.sources[i] for i in view.source_indices())
+
+
+def _gather_count(g: Graph) -> int:
+    return sum(isinstance(node, TensorGather) for node in g.nodes.values())
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2, 3, 4), (4, 3, 2, 1, 0), (2, 0, 4, 1, 3)])
+def test_views_share_one_gather_in_any_order(order: tuple[int, ...]) -> None:
+    g = Graph()
+    a, b, c, d, e, f = (g.add_external(x, Price) for x in "abcdef")
+    m = Tensor.from_2d([[a, d], [b, e], [c, f]])
+    views: list[tuple[Tensor[Price], str]] = [
+        (m, "abcdef"),
+        (m.reshape(2, 3), "abcdef"),
+        (m[:, 1], "def"),
+        (m.reshape(6)[1:5], "bcde"),
+        (m.reshape(6)[1:5].reshape(2, 2)[:, 1], "de"),
+    ]
+    assert g.node_count == 0
+    for i in order:
+        tensor, names = views[i]
+        assert _elements(tensor) == tuple(ExternalRef(x) for x in names)
+    assert _gather_count(g) == 1
+
+    for tensor, names in ((m[1, :], "be"), (m.T, "adbecf"), (m[::2, 0], "ac")):
+        before = _gather_count(g)
+        assert _elements(tensor) == tuple(ExternalRef(x) for x in names)
+        assert _gather_count(g) == before + 1
+
+    before = g.node_count
+    assert m[:, 1][2].ref == ExternalRef("f")
+    assert m.reshape(6)[1:5].reshape(2, 2).T[1, 0].ref == ExternalRef("d")
+    assert g.node_count == before
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+def test_slice_keeps_its_tags_when_its_reshape_is_used_first(transpose: bool) -> None:
+    g = Graph()
+    a, b, c, d = (g.add_external(x, Price) for x in "abcd")
+    m = Tensor.from_2d([[a, c], [b, d]]).tag("matrix")
+    with g.namespace("prices"):
+        col = m[:, 1:].tag("column")
+    view = (col.T if transpose else col.reshape(2)).tag("view")
+    g.add_output("view", view)
+    assert not col.is_lazy
+    assert [g.node_state(i).tag_set.all_tags() for i in g.nodes] == [
+        {"matrix"}, {"prices", "column"}, {"view"}
+    ]
+    col.tag("late")
+    assert g.node_state(1).tag_set.all_tags() == {"prices", "column", "late"}
+    assert g.node_count == 3 and col[1, 0].ref == ExternalRef("d")
+
+
+def test_stored_views_still_reject_another_ambient_graph() -> None:
+    g = Graph()
+    a, b = (g.add_external(x, Price) for x in "ab")
+    m = Tensor.from_2d([[a, b]])
+    view = m.reshape(2, 1).tag("view")
+    m.T.materialize()
+    with Graph(), pytest.raises(ValueError, match="ambient"):
+        view.materialize()
+    assert view.is_lazy and not g.node_state(0).tag_set.all_tags()
+
+
+def test_unused_full_slice_does_not_tag_its_source() -> None:
+    g = Graph()
+    a, b, c = (g.add_external(x, Price) for x in "abc")
+    vec = Tensor.from_1d([a, b]).tag("vector")
+    with g.namespace("stack"):
+        Tensor.hstack([vec[:], Tensor.from_1d([c])])
+    full = vec[:].tag("full")
+    g.add_output("vector", vec)
+    assert g.node_state(0).tag_set.all_tags() == {"vector"}
+    assert full.ref == vec.ref and g.node_count == 1
+    assert g.node_state(0).tag_set.all_tags() == {"vector", "full"}
 
 
 def test_bag_uses_only_scalar_data() -> None:
@@ -121,8 +201,8 @@ def test_bag_uses_only_scalar_data() -> None:
     assert_type(Tensor.from_2d([[linked]])[0, 0], Price[Value])
     stacked = Tensor.hstack([vec[:], mat.trigger_like(b)[:, 1]])
     assert not stacked[2].is_event and g.node_count == 0
-    assert _gather(stacked).sources == (ExternalRef("x"),) * 3
-    assert _gather(vec).sources == (ExternalRef("x"),)
+    assert _elements(stacked) == (ExternalRef("x"),) * 3
+    assert _elements(vec) == (ExternalRef("x"),)
     assert vec[0].ref == ExternalRef("x") and not vec[0].is_event
     assert linked.ref == EventRef(ExternalRef("a"), ExternalRef("x"))
     assert g.node_count == 2
@@ -150,7 +230,7 @@ def test_explicit_bag_cannot_substitute_an_unrelated_spec() -> None:
     with pytest.raises(ValueError, match="spec"):
         Tensor(Price, g, bag=bag, spec=unrelated)
     assert vec.is_lazy
-    assert _gather(vec).sources == (ExternalRef("a"), ExternalRef("b"))
+    assert _elements(vec) == (ExternalRef("a"), ExternalRef("b"))
     with pytest.raises(AttributeError):
         bag.shape = (1, 2)  # type: ignore[misc]
     with pytest.raises(AttributeError):
@@ -300,9 +380,9 @@ def test_alternating_lazy_views_keep_column_major_order(shape: tuple[int, int]) 
     assert g.node_count == 0
     flat = view.reshape(indices.size)
     expected = tuple(ExternalRef(f"x{i}") for i in indices.ravel(order="F"))
-    assert _gather(flat).sources == expected
-    assert _gather(view).sources == expected
-    assert _gather(view.T).sources == tuple(ExternalRef(f"x{i}") for i in indices.flat)
+    assert _elements(flat) == expected
+    assert _elements(view) == expected
+    assert _elements(view.T) == tuple(ExternalRef(f"x{i}") for i in indices.flat)
 
 
 def test_duplicate_gather_preserves_symbolic_order_and_tags() -> None:
@@ -317,8 +397,8 @@ def test_duplicate_gather_preserves_symbolic_order_and_tags() -> None:
     assert g.output_name_for(flat) == "flat" and g.node_count == 1
     assert g.node_state(0).tag_set.all_tags() == {"early", "late"}
     assert flat[1].ref == transposed[1, 0].ref == ExternalRef("b")
-    assert _gather(transposed).sources == tuple(ExternalRef(x) for x in "abcdef")
-    assert _gather(original).sources == tuple(ExternalRef(x) for x in "adbecf")
+    assert _elements(transposed) == tuple(ExternalRef(x) for x in "abcdef")
+    assert _elements(original) == tuple(ExternalRef(x) for x in "adbecf")
 
 
 def test_recreated_views_keep_their_exports_and_pending_tags() -> None:
@@ -330,8 +410,8 @@ def test_recreated_views_keep_their_exports_and_pending_tags() -> None:
     assert g.output_name_for(m.T) == "transposed"
     assert g.output_name_for(m.T.T) is None and g.node_count == 1
     m.T.tag("late")
-    assert _gather(m.T.reshape(6)).sources == tuple(ExternalRef(x) for x in "abcdef")
-    assert _gather(m.T.T).sources == tuple(ExternalRef(x) for x in "adbecf")
+    assert _elements(m.T.reshape(6)) == tuple(ExternalRef(x) for x in "abcdef")
+    assert _elements(m.T.T) == tuple(ExternalRef(x) for x in "adbecf")
     assert g.node_state(0).tag_set.all_tags() == {"first", "late"}
     assert g.node_state(1).tag_set.all_tags() == {"pending"}
     assert not g.node_state(2).tag_set.all_tags()
@@ -349,8 +429,8 @@ def test_transposed_order_across_consumers() -> None:
     flat = t.reshape(6)
     reshaped = t.reshape(2, 3)
     assert reshaped[0, 2].ref == ExternalRef("e") and g.node_count == 0
-    assert _gather(t).sources == tuple(ExternalRef(x) for x in "abcdef")
-    assert _gather(t.T).sources == tuple(ExternalRef(x) for x in "adbecf")
+    assert _elements(t) == tuple(ExternalRef(x) for x in "abcdef")
+    assert _elements(t.T) == tuple(ExternalRef(x) for x in "adbecf")
     assert not m.is_lazy and t[1, 1].ref == ExternalRef("e") and g.node_count == 2
     for tensor, order in (
         (t[::2, :], "acdf"),
@@ -360,9 +440,9 @@ def test_transposed_order_across_consumers() -> None:
         (horizontal, "abcdefabc"),
         (vertical, "abcbdefe"),
     ):
-        assert _gather(tensor).sources == tuple(ExternalRef(x) for x in order)
+        assert _elements(tensor) == tuple(ExternalRef(x) for x in order)
     square = Tensor.from_2d([[a, b], [d, e]])
-    assert _gather(square.T).sources == tuple(ExternalRef(x) for x in "abde")
+    assert _elements(square.T) == tuple(ExternalRef(x) for x in "abde")
 
 
 def test_dense_reshape_boundaries() -> None:
@@ -415,7 +495,7 @@ def test_view_of_lazy_gather_selects_without_materializing() -> None:
     x = Tensor.from_1d([a, b, c])
     selected = x.view[::2]
     assert selected.is_lazy and x.is_lazy and g.node_count == 0
-    assert _gather(selected).sources == (data_of(a.ref), data_of(c.ref))
+    assert _elements(selected) == (data_of(a.ref), data_of(c.ref))
     assert x.is_lazy
 
 
