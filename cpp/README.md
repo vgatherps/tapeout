@@ -23,10 +23,10 @@ A group propagates its selected inputs, not every pending mark. For example, run
 
 The host checks scalar versus buffer and compares C++ RTTI names, so `Vec<5>` cannot bind a `Vec<3>` port. Names do not verify layout or guarantee compatibility across builds. Use the same value definitions and a compatible compiler ABI on both sides. Regenerate and rebuild boards and catalogs for `tapeout_board_v2`.
 
-- Use `input<tapeout::Unit>("tick").mark()` for a pulse. Fill `input_buffer<T>(name).values()` and call `mark()` on the buffer handle when ready.
+- Use `input<tapeout::Unit>("tick").mark()` for a pulse. For each buffer update, call `values()` again on the input handle, fill the span and call `mark()`.
 - Read a scalar with `valid_ref()` (null when invalid), or `*output` for always-loadable types. `output_buffer<T>(name).values()` returns a read-only flat span.
 - Bind plain values with `output<T>` or `output_buffer<T>` and events with `event<T>` or `event_buffer<T>`. A mismatched binding throws. Only event views have `fired()`. Pass an event view to code expecting a plain view to read just the payload.
-- Read event flags before calling `board.cleanup()`. The next mark or group call also performs pending cleanup. A failed group throws without rolling back state.
+- Read event results before touching inputs. `set()`, `mark()` and even asking for a writable span with `values()` clear the last run's flags. So do `board.cleanup()` and the next group call. A failed group throws without rolling back state.
 
 Use [`Vector` or `Matrix`](include/tapeout/tensor.hpp) to index a flat buffer without copying it. For a column-major buffer with two rows, `tapeout::Matrix<const double, 2> m{p, cols}` takes only the column count after the pointer. `m.col(c)` is contiguous. `m.row(r)` steps by two elements at a time. See the [view tests](tests/tensor_test.cpp).
 

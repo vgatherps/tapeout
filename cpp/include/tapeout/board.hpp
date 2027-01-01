@@ -40,8 +40,9 @@ public:
         void set(const T& value) const noexcept(std::is_nothrow_copy_assignable_v<T>)
             requires std::is_copy_assignable_v<T>
         {
+            input_.finish_cleanup();
             *static_cast<T*>(input_.data) = value;
-            input_.mark();
+            *input_.flag = true;
         }
         void mark() const noexcept requires std::same_as<T, Unit> { input_.mark(); }
 
@@ -66,7 +67,10 @@ public:
     template <ValueType T>
     class InputBuffer {
     public:
-        std::span<T> values() const noexcept { return {static_cast<T*>(input_.data), count_}; }
+        std::span<T> values() const noexcept {
+            input_.finish_cleanup();
+            return {static_cast<T*>(input_.data), count_};
+        }
         void mark() const noexcept { input_.mark(); }
 
     private:

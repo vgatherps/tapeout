@@ -172,6 +172,34 @@ def test_load_two_versions_and_reload_while_the_other_is_live(tmp_path: Path) ->
         assert symbols.split() == ["_tapeout_board_v2" if darwin else "tapeout_board_v2"]
 
 
+def test_borrowing_input_buffer_clears_last_event_before_mark(tmp_path: Path) -> None:
+    empty = plan(ExecutionGraph())
+    batch = ExternalRef("batch")
+    spec = BoardSpec(
+        instances={}, externals={"batch": Buffer("F64", 2)}, buffers={}, calls={}, events={},
+        outputs={"received": Ref(batch)}, output_events={"received": batch},
+        entries={"all": Entry(empty, ("batch",))}, propagation=empty,
+    )
+    board = emit_board(load_registry_schema(REGISTRY_PATH), spec, shared=False)
+    compile_cpp(tmp_path, """
+        #include <tapeout/board.hpp>
+        #include <cassert>
+
+        int main() {
+            auto board = tapeout::Board::linked("board");
+            auto batch = board.input_buffer<double>("batch");
+            auto received = board.event_buffer<double>("received");
+            batch.values()[0] = 7;
+            batch.mark();
+            board.group("all")();
+            assert(received.fired());
+            auto next = batch.values();
+            assert(!received.fired());
+            assert(next[0] == 7);
+        }
+    """, link_host=True, board=board)
+
+
 def test_external_only_value_uses_exported_provider_header(tmp_path: Path) -> None:
     registry = dump_registry(tmp_path, """
         #include <nodes/count.hpp>
