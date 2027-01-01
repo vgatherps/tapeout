@@ -239,6 +239,9 @@ def test_vstack_rows_and_transposed_gather_copy_with_steps(tmp_path: Path) -> No
         x = m.F64.external_tensor("x", (2, 3))
         g.add_output("rows", Tensor.vstack(rows))
         g.add_output("transpose", Tensor.from_2d([[x[c, r] for c in range(2)] for r in range(3)]))
+        # Copies run in groups of 16, then one at a time.
+        wide = m.F64.external_tensor("wide", (2, 35))
+        g.add_output("row", Tensor.from_1d([wide[1, c] for c in range(35)]))
         g.add_output("reverse", Tensor.from_1d([rows[1][i] for i in reversed(range(4))]))
         g.add_trigger_group("middle", [rows[1]])
 
@@ -247,6 +250,9 @@ def test_vstack_rows_and_transposed_gather_copy_with_steps(tmp_path: Path) -> No
         board.call()
         assert board.get("rows") == [1, 5, 9, 2, 6, 10, 3, 7, 11, 4, 8, 12]
         assert board.get("transpose") == [1, 3, 5, 2, 4, 6]
+        board.set(wide=list(range(70)))
+        board.call()
+        assert board.get("row") == list(range(1, 70, 2))
         assert board.get("reverse") == [8, 7, 6, 5]
         board.set(r0=[0, 0, 0, 0], r1=[13, 14, 15, 16], x=[6, 5, 4, 3, 2, 1])
         board.call("middle")
