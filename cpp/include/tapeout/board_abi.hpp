@@ -11,6 +11,8 @@ struct Port {
     std::string_view name;
     std::string_view type;
     std::string_view cpp_type;
+    std::size_t element_size;
+    std::size_t element_alignment;
     std::size_t count;  // Zero for a scalar, otherwise the contiguous element count.
     bool is_event;
 };
@@ -60,6 +62,6 @@ struct Descriptor {
 }  // namespace tapeout::abi
 
 extern "C" {
-extern const tapeout::abi::Descriptor tapeout_board_v2;
+extern const tapeout::abi::Descriptor tapeout_board_v3;
 extern const std::span<const tapeout::abi::Descriptor* const> tapeout_boards;
 }

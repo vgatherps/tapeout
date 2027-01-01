@@ -679,7 +679,7 @@ def test_shared_board_hides_inline_constexpr_symbols(
             void* lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
             assert(lib);
             const auto* d = static_cast<const tapeout::abi::Descriptor*>(
-                dlsym(lib, "tapeout_board_v2"));
+                dlsym(lib, "tapeout_board_v3"));
             assert(d);
             {
                 Host h(*d);
@@ -695,7 +695,7 @@ def test_shared_board_hides_inline_constexpr_symbols(
     flags = ["-gUj"] if darwin else ["-D", "--defined-only", "-j"]
     library = tmp_path / "const_shared" / "board.so"
     symbols = subprocess.check_output(["nm", *flags, library], text=True)
-    assert symbols.split() == ["_tapeout_board_v2" if darwin else "tapeout_board_v2"]
+    assert symbols.split() == ["_tapeout_board_v3" if darwin else "tapeout_board_v3"]
 
 
 def test_check_board_validates_nttp_args_and_immutable_in_place(

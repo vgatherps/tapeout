@@ -176,7 +176,7 @@ int main(int argc, char** argv) {
     assert(argc == 5 && tapeout_boards.size() == 2);
     rejects([] { Board::linked("absent"); }, "absent");
     rejects([] { Board::linked("ask"); }, "missing parameter for node 9");
-    rejects([&] { Board::load(argv[2]); }, "tapeout_board_v2");
+    rejects([&] { Board::load(argv[2]); }, "tapeout_board_v3");
 
     auto other = Board::linked("prices", argv[4]);
     auto y = other.event<double>("y");
@@ -219,7 +219,7 @@ file(GENERATE OUTPUT provider.path CONTENT "$<TARGET_FILE:provider>")
         darwin = sys.platform == "darwin"
         flags = ["-gUj"] if darwin else ["-D", "--defined-only", "-j"]
         symbols = subprocess.check_output(["nm", *flags, library], text=True)
-        assert symbols.split() == ["_tapeout_board_v2" if darwin else "tapeout_board_v2"]
+        assert symbols.split() == ["_tapeout_board_v3" if darwin else "tapeout_board_v3"]
 
     build_and_run()
     # Regroup both entries into one file. Compiling the stale second file would define repeat twice.
