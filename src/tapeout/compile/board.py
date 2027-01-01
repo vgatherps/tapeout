@@ -20,6 +20,7 @@ from tapeout.ir.graph import Graph
 from tapeout.ir.nodes import (
     DimIndex,
     FieldAccess,
+    GatherSource,
     NodeCall,
     TensorGather,
     TensorIndex,
@@ -63,25 +64,26 @@ def _view_name(view: TensorView) -> str:
 
 
 def _resolve_ref(
-    validated: ValidatedGraph, ep: Endpoint, views: dict[Endpoint, TensorView], port: str
+    validated: ValidatedGraph, ep: GatherSource, views: dict[Endpoint, TensorView], port: str
 ) -> Ref:
-    """Resolve a data endpoint through fields and indices to an emit ``Ref``."""
+    """Resolve a gather source or data endpoint to an emit ``Ref``."""
+    nodes = validated.snapshot.nodes
     if isinstance(ep, ExternalRef):
         return Ref(ep)
-
-    nodes = validated.snapshot.nodes
-    node = nodes[ep.node_id]
-    if isinstance(node, FieldAccess):
-        res = validated.field_resolutions[ep.node_id]
-        base_ref = _resolve_ref(validated, res.base, views, port)
-        return Ref(base_ref.base, base_ref.index, base_ref.fields + res.field_path)
-
-    if isinstance(node, NodeCall):
-        return Ref(ep)
-    if isinstance(node, TensorGather):
-        return Ref(BufferRef(ep.node_id))
-
-    base = node.source.ref if isinstance(node, TensorIndex) else ep
+    if isinstance(ep, OutputRef):
+        node = nodes[ep.node_id]
+        if isinstance(node, FieldAccess):
+            res = validated.field_resolutions[ep.node_id]
+            base_ref = _resolve_ref(validated, res.base, views, port)
+            return Ref(base_ref.base, base_ref.index, base_ref.fields + res.field_path)
+        if isinstance(node, NodeCall):
+            return Ref(ep)
+        if isinstance(node, TensorGather):
+            return Ref(BufferRef(ep.node_id))
+        base = node.source.ref if isinstance(node, TensorIndex) else ep
+    else:
+        node = ep
+        base = ep.source.ref
     view = views.get(base)
     if view is None:
         views[base] = view = tensor_view(nodes, base)

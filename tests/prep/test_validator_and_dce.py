@@ -460,6 +460,24 @@ def test_dual_handler_requires_all_event_ports_and_dce_never_mutates_nodes() -> 
     validate_graph(post.snapshot, reg)
 
 
+@pytest.mark.parametrize(
+    ("dtype", "size", "index", "message"),
+    [
+        ("F64", 6, 5, r"index 5 out of bounds for axis 0 \(size 4\)"),
+        ("F32", 4, 2, "element_type 'F64' does not match source type 'F32'"),
+    ],
+)
+def test_gather_element_checked(dtype: str, size: int, index: int, message: str) -> None:
+    g = Graph()
+    g.declare_scalar_external("s", "F64")
+    g.declare_tensor_external("x", dtype, (4,))
+    element = TensorIndex(TensorSpec(ExternalRef("x"), (size,)), (index,), "F64")
+    g.add_node(TensorGather((ExternalRef("s"),) * 3 + (element,), (4,), "F64"))
+    reg = make_registry(extra_types=(type_spec("F32", cpp_type="float"),))
+    with pytest.raises(GraphValidationError, match=rf"TensorGather source\[3\] {message}"):
+        validate_graph(snapshot_from_graph(g), reg)
+
+
 def test_field_access_chaining_transparent_tensors_always_live_and_error_cases() -> None:
     reg = load_registry(BASIC_REGISTRY_PATH)
     g = Graph()

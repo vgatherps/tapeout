@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import struct
-from collections.abc import Hashable, Mapping
+from collections.abc import Hashable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
@@ -432,17 +432,20 @@ class TensorSlice:
         object.__setattr__(self, "element_type", vt)
 
 
+type GatherSource = Endpoint | TensorIndex
+
+
 @dataclass(frozen=True, init=False)
 class TensorGather:
     """Assemble scalars (column-major) into a dense tensor."""
 
-    sources: tuple[Endpoint, ...]
+    sources: tuple[GatherSource, ...]
     shape: tuple[int, ...]
     element_type: ValueType
 
     def __init__(
         self,
-        sources: tuple[Endpoint, ...],
+        sources: tuple[GatherSource, ...],
         shape: tuple[int, ...],
         element_type: ValueType | str,
     ) -> None:
@@ -452,12 +455,23 @@ class TensorGather:
             raise ValueError(
                 f"TensorGather shape {shape} requires {expected} sources, got {len(sources)}"
             )
-        for source in sources:
-            _require_endpoint(source, "TensorGather source")
         vt = coerce_value_type_input(element_type, context="TensorGather.element_type")
+        for i, source in enumerate(sources):
+            if isinstance(source, TensorIndex):
+                if source.element_type != vt:
+                    raise ValueError(
+                        f"TensorGather source {i} has element type "
+                        f"{source.element_type.format_display()}, expected {vt.format_display()}"
+                    )
+            else:
+                _require_endpoint(source, "TensorGather source")
         object.__setattr__(self, "sources", sources)
         object.__setattr__(self, "shape", shape)
         object.__setattr__(self, "element_type", vt)
+
+    def _iter_endpoints(self) -> Iterator[Endpoint]:
+        for source in self.sources:
+            yield source.source.ref if isinstance(source, TensorIndex) else source
 
 
 @dataclass(frozen=True, init=False)

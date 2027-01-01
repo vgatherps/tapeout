@@ -252,6 +252,40 @@ def test_hstack_slice_only_fires_for_its_input(tmp_path: Path) -> None:
         assert board.event("alert") == (12, True)
 
 
+def test_dense_stack_round_trips_and_fires_per_input(tmp_path: Path) -> None:
+    m = import_generated_basic_module(tmp_path)
+    registry = load_registry_schema(REGISTRY_PATH)
+    with Graph() as g:
+        prefix = m.F64.external_tensor("prefix", (1,))
+        a = m.F64.external_tensor("a", (2,))
+        b = m.F64.external_tensor("b", (3,))
+        rows = Tensor.vstack([Tensor.hstack([prefix, a]), b])
+        tail = rows[:, 1:]
+        doubled = m.Add.map(a=tail, b=tail)
+        zero = m.Constant(m.ConstantInit(value=0.0))
+        g.add_output("rows", rows)
+        g.add_output("doubled", doubled)
+        g.add_output("alert", m.ThresholdAlert(value=doubled[0, 0], threshold=zero).alert)
+        g.add_trigger_group("skipped", [prefix])
+        g.add_trigger_group("included", [a])
+
+    bundle = compile_board(g, registry)
+    assert bundle == compile_board(load_graph_json(g.to_json()), registry)
+    with build_server(tmp_path, bundle).start(export_params_json(g)) as board:
+        board.set(prefix=[1], a=[2, 3], b=[4, 5, 6])
+        board.call(cleanup=False)
+        assert board.get("doubled") == [4, 10, 6, 12]
+        assert board.event("alert") == (4, True)
+        board.set(prefix=[7])
+        board.call("skipped", cleanup=False)
+        assert board.get("rows") == [7, 4, 2, 5, 3, 6]
+        assert board.event("alert") == (4, False)
+        board.set(a=[8, 9])
+        board.call("included", cleanup=False)
+        assert board.get("doubled") == [16, 10, 18, 12]
+        assert board.event("alert") == (16, True)
+
+
 def test_vstack_rows_and_transposed_gather_copy_with_steps(tmp_path: Path) -> None:
     m = import_generated_basic_module(tmp_path)
     with Graph() as g:
@@ -287,13 +321,26 @@ def test_vstack_rows_lower_to_one_copy_each(tmp_path: Path) -> None:
     with Graph() as g:
         rows = [m.F64.external_tensor(f"r{i}", (4,)) for i in range(3)]
         g.add_output("rows", Tensor.vstack(rows))
+        x = m.F64.external_tensor("x", (3, 4))
+        g.add_output("selected", Tensor.vstack([x[2, :], x[0, :]]))
+        g.add_output("row", Tensor.hstack([x[1:2, c] for c in range(4)]))
+        g.add_output("flat", Tensor.hstack([x[:, c] for c in range(4)]))
 
     spec = lower_board(g, load_registry_schema(REGISTRY_PATH))
     dest = spec.outputs["rows"].base
+    selected = spec.outputs["selected"].base
     copies = [call for call in spec.calls.values() if isinstance(call, Copy)]
-    assert len(copies) == 3
+    assert len(copies) == 7
+    assert Copy(
+        Ref(ExternalRef("x"), 1), Ref(spec.outputs["row"].base, 0), count=4, source_stride=3
+    ) in copies
+    assert Copy(Ref(ExternalRef("x"), 0), Ref(spec.outputs["flat"].base, 0), count=12) in copies
     for i in range(3):
         assert Copy(Ref(ExternalRef(f"r{i}"), 0), Ref(dest, i), count=4, target_stride=3) in copies
+    for i, row in enumerate((2, 0)):
+        assert Copy(
+            Ref(ExternalRef("x"), row), Ref(selected, i), count=4, source_stride=3, target_stride=2
+        ) in copies
 
 
 def test_gather_keeps_placed_output_between_adjacent_source_elements(tmp_path: Path) -> None:

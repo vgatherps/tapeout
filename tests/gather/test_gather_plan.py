@@ -198,9 +198,8 @@ def test_immovable_views_via_graph_adapter() -> None:
 
     fa_x = g.add_node(FieldAccess(source=_ext("point"), field_name="x", field_type="F64"))
     fa_y = g.add_node(FieldAccess(source=_ext("point"), field_name="y", field_type="F64"))
-    ti = g.add_node(
-        TensorIndex(source=TensorSpec(_ext("t"), (4,)), indices=(2,), element_type="F64")
-    )
+    element = TensorIndex(TensorSpec(_ext("t"), (4,)), (2,), "F64")
+    ti = g.add_node(element)
     gid = g.add_node(
         TensorGather(
             sources=(
@@ -209,8 +208,9 @@ def test_immovable_views_via_graph_adapter() -> None:
                 _out(ti, "element"),
                 _out(fa_y, "field"),
                 _ext("b"),
+                element,
             ),
-            shape=(5,),
+            shape=(6,),
             element_type="F64",
         )
     )
@@ -223,6 +223,7 @@ def test_immovable_views_via_graph_adapter() -> None:
         GatherCopy(gid, _out(fa_x, "field"), 1, "F64"),
         GatherCopy(gid, _out(ti, "element"), 2, "F64"),
         GatherCopy(gid, _out(fa_y, "field"), 3, "F64"),
+        GatherCopy(gid, element, 5, "F64"),
     )
 
 

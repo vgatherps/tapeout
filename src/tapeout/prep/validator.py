@@ -543,6 +543,7 @@ class _GraphValidator:
         *,
         label: str,
         node_id: int,
+        indices: tuple[int, ...] | None = None,
     ) -> tuple[int, ValueType]:
         bound_elem = self._validate_concrete_type(element_type, context=label, node_id=node_id)
         elem_count = self._validate_tensor_shape(
@@ -552,6 +553,8 @@ class _GraphValidator:
             node_id=node_id,
         )
         src_info = self._resolve_endpoint(source.ref, node_id=node_id, port=None)
+        if indices is not None and src_info.shape is not None:
+            self._check_index_bounds(indices, src_info.shape, label, node_id)
         self._check_tensor_source_shape(
             src_info, source.shape, context=label, node_id=node_id, port=None
         )
@@ -967,21 +970,25 @@ class _GraphValidator:
             value_type=expected_field_vt, shape=None
         )
 
-    def _validate_tensor_index(self, nid: int, node: TensorIndex) -> None:
-        _, bound_elem = self._validate_unary_tensor_source(
-            node.source, node.element_type, label="TensorIndex", node_id=nid
-        )
-        if len(node.indices) != len(node.source.shape):
+    @staticmethod
+    def _check_index_bounds(
+        indices: tuple[int, ...], shape: tuple[int, ...], label: str, nid: int
+    ) -> None:
+        if len(indices) != len(shape):
             raise GraphValidationError(
-                f"TensorIndex expected {len(node.source.shape)} indices, got {len(node.indices)}",
-                node_id=nid,
+                f"{label} expected {len(shape)} indices, got {len(indices)}", node_id=nid
             )
-        for axis, (idx, dim) in enumerate(zip(node.indices, node.source.shape, strict=True)):
+        for axis, (idx, dim) in enumerate(zip(indices, shape, strict=True)):
             if isinstance(idx, bool) or not (0 <= idx < dim):
                 raise GraphValidationError(
-                    f"TensorIndex index {idx} out of bounds for axis {axis} (size {dim})",
+                    f"{label} index {idx} out of bounds for axis {axis} (size {dim})",
                     node_id=nid,
                 )
+
+    def _validate_tensor_index(self, nid: int, node: TensorIndex) -> None:
+        _, bound_elem = self._validate_unary_tensor_source(
+            node.source, node.element_type, label="TensorIndex", node_id=nid, indices=node.indices
+        )
         self.node_output_types[(nid, "element")] = ValueTypeInfo(
             value_type=bound_elem, shape=None
         )
@@ -1068,13 +1075,13 @@ class _GraphValidator:
                 node_id=nid,
             )
         for idx, src in enumerate(node.sources):
-            self._check_scalar_link(
-                src,
-                bound_elem,
-                label=f"TensorGather source[{idx}]",
-                node_id=nid,
-                port=None,
-            )
+            label = f"TensorGather source[{idx}]"
+            if isinstance(src, TensorIndex):
+                self._validate_unary_tensor_source(
+                    src.source, src.element_type, label=label, node_id=nid, indices=src.indices
+                )
+            else:
+                self._check_scalar_link(src, bound_elem, label=label, node_id=nid, port=None)
         self.node_output_types[(nid, "value")] = ValueTypeInfo(
             value_type=bound_elem, shape=node.shape
         )

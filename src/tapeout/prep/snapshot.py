@@ -324,17 +324,33 @@ class _WireTensorSlice(_WireNodeBase):
         )
 
 
+class _WireGatherElement(BaseModel):
+    model_config = _WIRE_STRICT
+    tensor: _WireTensorSpec
+    indices: list[int]
+
+    def to_ir(self, element_type: ValueType, ctx: str, slot: int) -> TensorIndex:
+        try:
+            return TensorIndex(self.tensor.to_ir(), tuple(self.indices), element_type)
+        except (IndexError, ValueError) as exc:
+            raise GraphLoadError(f"{ctx}.sources[{slot}]: {exc}") from exc
+
+
 class _WireTensorGather(_WireNodeBase):
     kind: Literal["TensorGather"]
-    sources: list[_WireEndpoint]
+    sources: list[_WireEndpoint | _WireGatherElement]
     shape: list[int]
     element_type: _WireTypeField
 
     def to_ir(self, ctx: str) -> TensorGather:
+        element_type = _decode_wire_type(self.element_type, context=f"{ctx}.element_type")
         return TensorGather(
-            sources=tuple(s.to_ir() for s in self.sources),
+            sources=tuple(
+                s.to_ir(element_type, ctx, i) if isinstance(s, _WireGatherElement) else s.to_ir()
+                for i, s in enumerate(self.sources)
+            ),
             shape=tuple(self.shape),
-            element_type=_decode_wire_type(self.element_type, context=f"{ctx}.element_type"),
+            element_type=element_type,
         )
 
 

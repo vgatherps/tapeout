@@ -183,7 +183,11 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
     if isinstance(node, TensorGather):
         return {
             "kind": "TensorGather",
-            "sources": [_ser_endpoint(s) for s in node.sources],
+            "sources": [
+                {"tensor": _ser_tensor_spec(s.source), "indices": list(s.indices)}
+                if isinstance(s, TensorIndex) else _ser_endpoint(s)
+                for s in node.sources
+            ],
             "shape": list(node.shape),
             "element_type": _ser_value_type(node.element_type),
             **meta,

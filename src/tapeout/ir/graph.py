@@ -95,7 +95,7 @@ def _iter_node_links(node: GraphNode) -> Iterator[Link]:
     elif isinstance(node, (TensorIndex, TensorSlice, TensorReshape, TensorTranspose)):
         yield node.source.ref
     elif isinstance(node, TensorGather):
-        yield from node.sources
+        yield from node._iter_endpoints()
 
 
 class Graph:

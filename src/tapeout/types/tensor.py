@@ -12,6 +12,7 @@ from typing_extensions import TypeVar
 from tapeout.ir.graph import Graph, resolve_graph
 from tapeout.ir.nodes import (
     DimIndex,
+    GatherSource,
     TensorIndex,
     TensorReshape,
     TensorSlice,
@@ -207,7 +208,7 @@ class Tensor(Edge[L], Elementwise[Elem, Shape], Generic[Elem, Shape, L]):
 
     @property
     def has_bag(self) -> bool:
-        """True if scalar elements are available without a TensorIndex node."""
+        """True if indexing can select an original source without reading the gather."""
         return isinstance(self._data, LazyBag)
 
     @property
@@ -282,26 +283,17 @@ class Tensor(Edge[L], Elementwise[Elem, Shape], Generic[Elem, Shape, L]):
         bag = LazyBag._assemble(rows[0][0], elements, (n_rows, n_cols), element_type)
         return Tensor(_data=bag)
 
-    def _endpoint_at(self, row: int, col: int) -> Endpoint:
+    def _element_at(self, row: int, col: int) -> GatherSource:
         if isinstance(self._data, LazyBag):
             return self._data._at(row, col)
         indices = (row,) if self.ndim == 1 else (row, col)
-        ref = self._index(indices)
-        if tags := self.graph.current_namespace_tags():
-            self.graph.node_state(ref.node_id).tag_set._include(tags)
-        return ref
+        return TensorIndex(self.spec, indices, self.element_value_type)
 
-    def _index(self, indices: tuple[int, ...]) -> OutputRef:
-        node = TensorIndex(
-            source=self.spec, indices=indices, element_type=self.element_value_type
-        )
-        return OutputRef(node_id=self._graph.add_node(node), port="element")
-
-    def _elements_col_major(self) -> Iterator[Endpoint]:
+    def _elements_col_major(self) -> Iterator[GatherSource]:
         rows, cols = self.shape if self.ndim == 2 else (self.shape[0], 1)
         for col in range(cols):
             for row in range(rows):
-                yield self._endpoint_at(row, col)
+                yield self._element_at(row, col)
 
     @overload
     @classmethod
@@ -345,8 +337,8 @@ class Tensor(Edge[L], Elementwise[Elem, Shape], Generic[Elem, Shape, L]):
                         f"Tensor.hstack requires matching row count {n_rows}, got {t.shape}"
                     )
             shape = (n_rows, sum(t.shape[1] for t in tensors))
-        sources = tuple(ep for t in tensors for ep in t._elements_col_major())
-        return Tensor(_data=LazyBag(elem_cls, shape, _Sources(sources), g, elem_vt))
+        sources = _Sources.gather(g, (ep for t in tensors for ep in t._elements_col_major()))
+        return Tensor(_data=LazyBag(elem_cls, shape, sources, g, elem_vt))
 
     @classmethod
     def vstack[E: Scalar[Value]](
@@ -371,13 +363,14 @@ class Tensor(Edge[L], Elementwise[Elem, Shape], Generic[Elem, Shape, L]):
                     f"Tensor.vstack requires matching column count {n_cols}, got {t.shape}"
                 )
             total_rows += 1 if t.ndim == 1 else t.shape[0]
-        sources = tuple(
-            t._endpoint_at(col, 0) if t.ndim == 1 else t._endpoint_at(row, col)
+        elements = (
+            t._element_at(col, 0) if t.ndim == 1 else t._element_at(row, col)
             for col in range(n_cols)
             for t in tensors
             for row in range(1 if t.ndim == 1 else t.shape[0])
         )
-        return Tensor(_data=LazyBag(elem_cls, (total_rows, n_cols), _Sources(sources), g, elem_vt))
+        sources = _Sources.gather(g, elements)
+        return Tensor(_data=LazyBag(elem_cls, (total_rows, n_cols), sources, g, elem_vt))
 
     # ------------------------------------------------------------------
     # Indexing, slicing, transpose, reshape, unsqueeze, squeeze
@@ -404,7 +397,9 @@ class Tensor(Edge[L], Elementwise[Elem, Shape], Generic[Elem, Shape, L]):
                     f"zero-copy view; use tensor[...] instead of tensor.view[...]"
                 )
             return Tensor(_data=self._view_data(node, out_shape))
-        endpoint = self._index(tuple(d.index for d in dims if isinstance(d, DimIndex)))
+        indices = tuple(d.index for d in dims if isinstance(d, DimIndex))
+        index_node = TensorIndex(self.spec, indices, self.element_value_type)
+        endpoint = OutputRef(self._graph.add_node(index_node), "element")
         return self.element_type._make_value(
             endpoint, self._graph, value_type=self.element_value_type
         )

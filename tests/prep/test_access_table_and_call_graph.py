@@ -464,13 +464,18 @@ def test_deep_reshape_chain_reads_original_external() -> None:
     assert prepared.call_deps[call.call_id] == (prepared.external_handler_calls[base],)
 
 
-def test_repeated_gather_slots_share_one_dependency_per_reader() -> None:
+@pytest.mark.parametrize("inline", [False, True])
+def test_repeated_gather_slots_share_one_dependency_per_reader(inline: bool) -> None:
     g = Graph()
     g.declare_tensor_external("m", "F64", (2,))
     m = ExternalRef("m")
-    index = g.add_node(TensorIndex(TensorSpec(m, (2,)), (0,), "F64"))
     n = 128
-    buf = g.add_node(TensorGather((OutputRef(index, "element"),) * n, (n,), "F64"))
+    index = TensorIndex(TensorSpec(m, (2,)), (0,), "F64")
+    for _ in range(n):
+        buf = g.add_node(TensorGather((index,), (1,), "F64"))
+        index = TensorIndex(TensorSpec(OutputRef(buf, "value"), (1,)), (0,), "F64")
+    source = index if inline else OutputRef(g.add_node(index), "element")
+    buf = g.add_node(TensorGather((source,) * n, (n,), "F64"))
     view = TensorSpec(OutputRef(buf, "value"), (n,))
     readers = [_read_vector(g, view, "out0")]
     for i in range(1, n):

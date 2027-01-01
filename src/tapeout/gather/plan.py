@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from types import MappingProxyType
 
+from tapeout.ir.nodes import GatherSource, TensorIndex
 from tapeout.ir.refs import Endpoint, ExternalRef, Link, OutputRef, data_of
 from tapeout.registry.structural import ValueType, coerce_value_type_input
 
@@ -38,13 +39,13 @@ class GatherBuffer:
     """One dense gather destination buffer and its ordered scalar sources."""
 
     buffer_id: int
-    sources: tuple[Endpoint, ...]
+    sources: tuple[GatherSource, ...]
     element_type: ValueType
 
     def __init__(
         self,
         buffer_id: int,
-        sources: tuple[Endpoint, ...],
+        sources: tuple[GatherSource, ...],
         element_type: ValueType | str,
     ) -> None:
         buf_id = _require_int_coord(buffer_id, "buffer_id")
@@ -53,8 +54,10 @@ class GatherBuffer:
         if not sources:
             raise GatherPlanError(f"GatherBuffer {buffer_id} must have at least one source")
         for src in sources:
-            if not isinstance(src, (OutputRef, ExternalRef)):
-                raise GatherPlanError(f"GatherBuffer {buffer_id} sources must be Endpoints")
+            if not isinstance(src, (OutputRef, ExternalRef, TensorIndex)):
+                raise GatherPlanError(
+                    f"GatherBuffer {buffer_id} sources must be Endpoints or tensor elements"
+                )
         if isinstance(element_type, str) and not element_type:
             raise GatherPlanError(f"GatherBuffer {buffer_id} element_type must be non-empty")
         try:
@@ -81,14 +84,14 @@ class GatherCopy:
     """Single-hop scalar copy into a gather buffer slot."""
 
     dest_buffer_id: int
-    source: Endpoint
+    source: GatherSource
     dest_index: int
     element_type: ValueType
 
     def __init__(
         self,
         dest_buffer_id: int,
-        source: Endpoint,
+        source: GatherSource,
         dest_index: int,
         element_type: ValueType | str,
     ) -> None:
@@ -101,17 +104,17 @@ class GatherCopy:
 
 @dataclass(frozen=True, slots=True, init=False)
 class CopySourceGroup:
-    """All destinations copied from one data endpoint in a single buffer."""
+    """All destinations copied from one source in a single buffer."""
 
     dest_buffer_id: int
-    source: Endpoint
+    source: GatherSource
     dest_indices: tuple[int, ...]
     element_type: ValueType
 
     def __init__(
         self,
         dest_buffer_id: int,
-        source: Endpoint,
+        source: GatherSource,
         dest_indices: tuple[int, ...],
         element_type: ValueType | str,
     ) -> None:
@@ -166,15 +169,14 @@ def plan_gather(
     wanted_by: dict[Endpoint, list[int]] = defaultdict(list)
     for buf_idx, buf in enumerate(sorted_buffers):
         for src in dict.fromkeys(buf.sources):
-            wanted_by[src].append(buf_idx)
+            if not isinstance(src, TensorIndex) and src not in immovable:
+                wanted_by[src].append(buf_idx)
 
     # 2. Assign uncontested movable sources and break conflicts by highest uncontested count.
     inplace_eligible_count = [0] * len(sorted_buffers)
     won_by_buf: list[set[Endpoint]] = [set() for _ in sorted_buffers]
     conflicts: list[tuple[Endpoint, list[int]]] = []
     for src, buffer_idxs in wanted_by.items():
-        if src in immovable:
-            continue
         if len(buffer_idxs) == 1:
             inplace_eligible_count[buffer_idxs[0]] += 1
             won_by_buf[buffer_idxs[0]].add(src)
@@ -191,17 +193,17 @@ def plan_gather(
     copy_source_groups: list[CopySourceGroup] = []
     for buf_idx, buf in enumerate(sorted_buffers):
         pending_nest = won_by_buf[buf_idx]
-        buf_copy_groups: dict[Endpoint, list[int]] = defaultdict(list)
-        for pos, src in enumerate(buf.sources):
-            if src in pending_nest:
-                pending_nest.remove(src)
-                nesting_allocations[src] = NestingInfo(buf.buffer_id, pos)
+        buf_copy_groups: dict[GatherSource, list[int]] = defaultdict(list)
+        for pos, source in enumerate(buf.sources):
+            if not isinstance(source, TensorIndex) and source in pending_nest:
+                pending_nest.remove(source)
+                nesting_allocations[source] = NestingInfo(buf.buffer_id, pos)
             else:
-                copy_operations.append(GatherCopy(buf.buffer_id, src, pos, buf.element_type))
-                buf_copy_groups[src].append(pos)
-        for src, indices in buf_copy_groups.items():
+                copy_operations.append(GatherCopy(buf.buffer_id, source, pos, buf.element_type))
+                buf_copy_groups[source].append(pos)
+        for source, indices in buf_copy_groups.items():
             copy_source_groups.append(
-                CopySourceGroup(buf.buffer_id, src, tuple(indices), buf.element_type)
+                CopySourceGroup(buf.buffer_id, source, tuple(indices), buf.element_type)
             )
 
     return GatherAllocationPlan(
@@ -214,7 +216,7 @@ def plan_gather(
 def _validate_nestings(
     plan: GatherAllocationPlan,
     buffers_by_id: Mapping[int, GatherBuffer],
-    first_pos_by_id: Mapping[int, Mapping[Endpoint, int]],
+    first_pos_by_id: Mapping[int, Mapping[GatherSource, int]],
     immovable: AbstractSet[Endpoint],
 ) -> set[tuple[int, int]]:
     """Verify nesting immovables, bounds, slot uniqueness, ordering, and first occurrence."""
@@ -250,10 +252,12 @@ def _validate_copies(
     sorted_buffers: Sequence[GatherBuffer],
     buffers_by_id: Mapping[int, GatherBuffer],
     nested_slots: AbstractSet[tuple[int, int]],
-) -> dict[int, dict[Endpoint, list[int]]]:
+) -> dict[int, dict[GatherSource, list[int]]]:
     """Verify copy ordering, validity, mutual exclusion with nesting, and full slot coverage."""
     copied_slots: set[tuple[int, int]] = set()
-    copies_by_buf_src: dict[int, dict[Endpoint, list[int]]] = defaultdict(lambda: defaultdict(list))
+    copies_by_buf_src: dict[int, dict[GatherSource, list[int]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
     prev_copy: tuple[int, int] | None = None
     for copy in plan.copy_operations:
         buf_id = _require_int_coord(copy.dest_buffer_id, "copy dest_buffer_id")
@@ -294,14 +298,14 @@ def _validate_conflict_winners(
     plan: GatherAllocationPlan,
     sorted_buffers: Sequence[GatherBuffer],
     buffers_by_id: Mapping[int, GatherBuffer],
-    first_pos_by_id: Mapping[int, Mapping[Endpoint, int]],
+    first_pos_by_id: Mapping[int, Mapping[GatherSource, int]],
     immovable: AbstractSet[Endpoint],
 ) -> None:
     """Independently recompute uncontested scores and check every movable source's winner."""
     wanted_by: dict[Endpoint, list[int]] = defaultdict(list)
     for buf in sorted_buffers:
         for src in dict.fromkeys(buf.sources):
-            if src not in immovable:
+            if not isinstance(src, TensorIndex) and src not in immovable:
                 wanted_by[src].append(buf.buffer_id)
     eligible_score = dict.fromkeys(buffers_by_id, 0)
     for wanting_ids in wanted_by.values():
@@ -320,10 +324,10 @@ def _validate_conflict_winners(
 def _validate_copy_source_groups(
     plan: GatherAllocationPlan,
     buffers_by_id: Mapping[int, GatherBuffer],
-    copies_by_buf_src: Mapping[int, Mapping[Endpoint, Sequence[int]]],
+    copies_by_buf_src: Mapping[int, Mapping[GatherSource, Sequence[int]]],
 ) -> None:
     """Verify that groups partition the copies in first-destination order."""
-    seen_groups: set[tuple[int, Endpoint]] = set()
+    seen_groups: set[tuple[int, GatherSource]] = set()
     prev_group: tuple[int, int] | None = None
     for group in plan.copy_source_groups:
         buf_id = _require_int_coord(group.dest_buffer_id, "copy_source_group dest_buffer_id")

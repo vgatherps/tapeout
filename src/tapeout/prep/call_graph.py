@@ -6,7 +6,14 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from tapeout.ir.nodes import GraphNode, NodeCall, TensorGather, TensorIndex, TensorSlice
+from tapeout.ir.nodes import (
+    GatherSource,
+    GraphNode,
+    NodeCall,
+    TensorGather,
+    TensorIndex,
+    TensorSlice,
+)
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, OutputRef
 from tapeout.ir.tensor_view import TensorView, tensor_view
 from tapeout.prep._ir_walk import NodeCallPortMaps, node_call_port_maps, transparent_sources
@@ -85,25 +92,58 @@ class _TransparentResolver:
         self._nodes = nodes
         self._memo: dict[int, _DepNode] = {}
         self._views: dict[OutputRef, TensorView] = {}
+        self._slots: dict[tuple[int, int], Endpoint] = {}
+
+    def _view(self, base: OutputRef) -> TensorView:
+        if base not in self._views:
+            self._views[base] = tensor_view(self._nodes, base)
+        return self._views[base]
+
+    def _source(self, source: GatherSource) -> Endpoint:
+        # Share the producer of every slot along a chain of indexed stacks.
+        path: list[tuple[int, int]] | None = None
+        while isinstance(source, TensorIndex):
+            base = source.source.ref
+            if isinstance(base, ExternalRef):
+                source = base
+                break
+            view = self._view(base)
+            if isinstance(view.source, ExternalRef):
+                source = view.source
+                break
+            gather = self._nodes[view.source.node_id]
+            if not isinstance(gather, TensorGather):
+                source = view.source
+                break
+            key = (view.source.node_id, view.source_index(source))
+            if key in self._slots:
+                source = self._slots[key]
+                break
+            if path is None:
+                path = []
+            path.append(key)
+            source = gather.sources[key[1]]
+        if path:
+            for key in path:
+                self._slots[key] = source
+        return source
 
     def _sources(self, nid: int) -> tuple[Endpoint, ...]:
         node = self._nodes[nid]
         if isinstance(node, TensorGather):
-            # A repeated slot needs a copy per destination but only one dependency.
-            return tuple(dict.fromkeys(node.sources))
-        if isinstance(node, (TensorIndex, TensorSlice)) and isinstance(node.source.ref, OutputRef):
-            base = node.source.ref if isinstance(node, TensorIndex) else OutputRef(nid, "value")
-            if base not in self._views:
-                self._views[base] = tensor_view(self._nodes, base)
-            view = self._views[base]
+            return tuple(dict.fromkeys(self._source(s) for s in node.sources))
+        if isinstance(node, TensorIndex):
+            return (self._source(node),)
+        if isinstance(node, TensorSlice) and isinstance(node.source.ref, OutputRef):
+            view = self._view(OutputRef(nid, "value"))
             if isinstance(view.source, OutputRef):
                 gather = self._nodes[view.source.node_id]
                 if isinstance(gather, TensorGather):
-                    if isinstance(node, TensorIndex):
-                        return (gather.sources[view.source_index(node)],)
-                    return tuple(dict.fromkeys(gather.sources[j] for j in view.source_indices()))
+                    return tuple(dict.fromkeys(
+                        self._source(gather.sources[j]) for j in view.source_indices()
+                    ))
             return (view.source,)
-        return transparent_sources(node)
+        return tuple(transparent_sources(node))
 
     def _is_transparent(self, ep: OutputRef) -> bool:
         return not isinstance(self._nodes[ep.node_id], NodeCall)
