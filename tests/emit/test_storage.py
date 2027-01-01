@@ -6,7 +6,7 @@ from typing import cast
 
 import pytest
 
-from tapeout.emit.storage import Access, Chunk, TensorSlot, chunks, plan_storage, walk
+from tapeout.emit.storage import Access, Dispatch, TensorSlot, chunks, plan_storage, walk
 from tapeout.ir.refs import OutputRef
 from tapeout.sort.types import (
     CutContinuation,
@@ -48,7 +48,7 @@ def _executed(schedule: ExecutionPlan, fired: set[EventId]) -> Iterator[NodeId]:
             todo.extend(reversed(item.items))
 
 
-def _taken(runs: tuple[Chunk, ...], fired: set[EventId]) -> Iterator[tuple[int, NodeId]]:
+def _taken(runs: Dispatch, fired: set[EventId]) -> Iterator[tuple[int, NodeId]]:
     enabled = [True]
     for index, item in walk(runs):
         if isinstance(item, NodeItem):

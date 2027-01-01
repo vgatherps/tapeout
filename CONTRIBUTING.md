@@ -5,6 +5,10 @@
 Needs CMake 3.24 or newer, Ninja, a C++20 Clang (Apple clang 17 and LLVM 21 are the tested ones),
 nlohmann_json and doctest. With Homebrew: `brew install nlohmann-json doctest`.
 
+Boards also build with GCC 13, tested on Linux. On macOS use Clang: GCC 13 exports extra runtime
+symbols from shared boards, and its exceptions crash with Apple's current linker. Some C++ tests
+expect Clang's error messages, so run those with Clang.
+
 ```
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build build

@@ -11,7 +11,7 @@ import pytest
 from tapeout import EventRef, ExternalRef, Graph, NodeCall
 from tapeout.codegen import generate_bundle
 from tapeout.ir import EventTensorSpec
-from tests.emit import dump_registry
+from tests.emit import _CPP, dump_registry
 from tests.test_codegen import _import_module_from_path
 
 
@@ -36,6 +36,7 @@ tapeout::RegisterFamily<tapeout_test::Unpack> unpack{};
 
 int main() { return tapeout::dump_registry(std::cout, std::cerr); }
 """,
+        node_source=_CPP / "tests/nodes/sum.cpp",
     )
 
 

@@ -9,26 +9,14 @@
 #define TAPEOUT_INIT [[gnu::noinline]]
 #endif
 
-#if __has_cpp_attribute(clang::musttail)
-#define TAPEOUT_MUSTTAIL [[clang::musttail]]
-#elif __has_cpp_attribute(gnu::musttail)
-#define TAPEOUT_MUSTTAIL [[gnu::musttail]]
-#else
-#error "tapeout: continuation chunks require compiler support for musttail"
-#endif
-
+// Chunks must not return the board pointer. When LLVM infers `returned` on AArch64,
+// it can omit register saves required across a preserve_none call.
 #if (defined(__x86_64__) || defined(__aarch64__)) && __has_cpp_attribute(clang::preserve_none)
 #define TAPEOUT_CHUNK_CC [[clang::preserve_none]]
 #elif (defined(__x86_64__) || defined(__aarch64__)) && __has_cpp_attribute(gnu::preserve_none)
 #define TAPEOUT_CHUNK_CC [[gnu::preserve_none]]
-#elif defined(__x86_64__) && __has_cpp_attribute(gnu::no_callee_saved_registers)
-#define TAPEOUT_CHUNK_CC [[gnu::no_callee_saved_registers]]
 #else
 #define TAPEOUT_CHUNK_CC
 #endif
 
-#if __has_cpp_attribute(gnu::noipa)
-#define TAPEOUT_CHUNK TAPEOUT_CHUNK_CC [[gnu::visibility("hidden"), gnu::noipa]]
-#else
-#define TAPEOUT_CHUNK TAPEOUT_CHUNK_CC [[gnu::visibility("hidden"), gnu::noinline]]
-#endif
+#define TAPEOUT_CHUNK [[gnu::visibility("hidden"), gnu::noinline]]

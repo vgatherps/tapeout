@@ -56,7 +56,7 @@ def _reflectcpp_include() -> Path:
     return build / "_deps/reflectcpp-src/include"
 
 
-def dump_registry(tmp_path: Path, source: str) -> Path:
+def dump_registry(tmp_path: Path, source: str, *, node_source: Path | None = None) -> Path:
     unit = tmp_path / "dump.cpp"
     unit.write_text(
         "#if !__has_include(<rfl/field_names_t.hpp>)\n"
@@ -68,7 +68,7 @@ def dump_registry(tmp_path: Path, source: str) -> Path:
     subprocess.run([
         *_compiler(), f"-I{_CPP / 'include'}", f"-I{_CPP / 'tests'}",
         "-isystem", str(_reflectcpp_include()),
-        unit, _CPP / "src/registry.cpp", "-o", exe,
+        unit, _CPP / "src/registry.cpp", *([node_source] if node_source else []), "-o", exe,
     ], check=True)
     registry = tmp_path / "registry.json"
     registry.write_bytes(subprocess.check_output([exe]))

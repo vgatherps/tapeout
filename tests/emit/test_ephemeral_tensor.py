@@ -11,7 +11,7 @@ from tapeout.compile import compile_board
 from tapeout.registry import RegistrySpec, load_registry_schema
 from tapeout.sort import CutConfig
 from tapeout.types import Tensor
-from tests.emit import compile_cpp, dump_registry
+from tests.emit import _CPP, compile_cpp, dump_registry
 from tests.emit.test_output_shapes import bindings
 
 
@@ -37,7 +37,7 @@ tapeout::Register<tapeout_test::FillMatrix> fill{};
 tapeout::RegisterFamily<tapeout_test::DotTensor> dot{};
 
 int main() { return tapeout::dump_registry(std::cout, std::cerr); }
-"""))
+""", node_source=_CPP / "tests/nodes/sum.cpp"))
 
 
 @pytest.fixture(scope="module")
