@@ -92,6 +92,9 @@ If `x` is pinned, the group covers all three. [Scheduling](../compile/README.md)
 orders the copies after the writer of `x`. See the
 [allocation tests](../../../tests/gather/test_gather_plan.py).
 
+The planner still lists one copy per slot. The [compiler](../compile/README.md)
+combines consecutive copies from one input or node output before sorting.
+
 ## Post-DCE Graph Adapter (`HasNodes`, Zero `prep` Coupling)
 
 `graph_adapter` accepts any `HasNodes` object (anything exposing a read-only
@@ -124,6 +127,3 @@ validate_gather_plan(plan, buffers, immovable=immovable)
 - **Static selection & repetition stay in Python**: operations such as
   `take([2, 0, 2])` and row/column/diagonal extraction remain in Python /
   `LazyBag` until materialized.
-- **Contiguous-run dense stacking (targeted future IR extension)**: represent
-  dense stacking as `(source endpoint, start, count)` runs in typed elements with
-  destination offsets computed as prefix sums of counts.
