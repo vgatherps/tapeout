@@ -56,14 +56,12 @@ def type_spec(
     cpp_type: str | None = None,
     kind: TypeKind = "builtin",
     fields: tuple[tuple[str, str], ...] = (),
-    has_cleanup: bool = False,
 ) -> TypeSpec:
     return TypeSpec(
         name=name,
         cpp_type=cpp_type or name,
         kind=kind,
         fields=tuple(TypeFieldSpec(name=fn, type=ft) for fn, ft in fields),
-        has_cleanup=has_cleanup,
     )
 
 
@@ -118,7 +116,6 @@ def node_def(
     params: ParamsSpec | None = None,
     always_live: bool = False,
     ephemeral: bool = False,
-    has_cleanup: bool = False,
 ) -> NodeSpec:
     return NodeSpec(
         name=name,
@@ -128,7 +125,6 @@ def node_def(
         methods=methods,
         always_live=always_live,
         ephemeral=ephemeral,
-        has_cleanup=has_cleanup,
     )
 
 

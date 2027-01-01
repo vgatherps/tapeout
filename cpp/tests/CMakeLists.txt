@@ -105,6 +105,9 @@ tapeout_compile_fail(ephemeral_two_writers "tapeout: an EphemeralOut port has on
 
 tapeout_doctest(node_rules_test)
 
+tapeout_compile_fail(cleanup_throws "tapeout: cleanup is noexcept")
+tapeout_compile_fail(cleanup_with_port "tapeout: cleanup is a void member function without ports")
+
 tapeout_compile_fail(foreign_method "tapeout: every method in tapeout_methods is a member function of the node")
 tapeout_compile_fail(free_function_init "no member named 'make'|make.*is not a member of")
 tapeout_compile_fail(not_value_initializable "tapeout: a node without init is value-initializable with N.*2 errors generated")

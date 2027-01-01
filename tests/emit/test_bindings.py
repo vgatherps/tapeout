@@ -591,16 +591,13 @@ def test_matrix_list_rejects_vector_as_second_member() -> None:
         check_board(registry, spec)
 
 
-@pytest.mark.parametrize("kind", ["cleanup", "tensor", "aggregate_tensor"])
-def test_native_calls_reject_cleanup_and_tensors_without_dimensions(kind: str) -> None:
-    method: dict[str, Any] = {"name": "end", "kind": "cleanup"}
-    reads: dict[str, Ref | tuple[Ref, ...]] = {}
-    error = "native boards do not support cleanup methods on Reader"
-    if kind != "cleanup":
-        port = {"name": "input", "access": "read", "type": "F64", "kind": kind}
-        method = {"name": "compute", "kind": "compute", "ports": [port]}
-        reads["input"] = Ref(BOOKS) if kind == "tensor" else (Ref(BOOKS),)
-        error = f"unsupported native port 'input': {kind}"
+@pytest.mark.parametrize("kind", ["tensor", "aggregate_tensor"])
+def test_native_calls_reject_tensors_without_dimensions(kind: str) -> None:
+    port = {"name": "input", "access": "read", "type": "F64", "kind": kind}
+    method = {"name": "compute", "kind": "compute", "ports": [port]}
+    reads: dict[str, Ref | tuple[Ref, ...]] = {
+        "input": Ref(BOOKS) if kind == "tensor" else (Ref(BOOKS),)
+    }
     registry = load_registry_schema({
         "schema_version": 2,
         "types": [{"name": "F64", "cpp_type": "double", "kind": "builtin"}],
@@ -608,14 +605,14 @@ def test_native_calls_reject_cleanup_and_tensors_without_dimensions(kind: str) -
             {"name": "init", "kind": "init"}, method,
         ]}],
     })
-    plan = _sequence() if kind == "cleanup" else _sequence(COMPUTE)
+    plan = _sequence(COMPUTE)
     spec = BoardSpec(
         instances={0: Instance("Reader", reads)},
         externals={"books": Buffer("F64", 2)}, buffers={}, events={}, outputs={}, propagation=plan,
-        calls={} if kind == "cleanup" else {COMPUTE: Method(0, "compute")},
+        calls={COMPUTE: Method(0, "compute")},
         entries={"all": Entry(plan, ("books",))},
     )
-    with pytest.raises(ValueError, match=error):
+    with pytest.raises(ValueError, match=f"unsupported native port 'input': {kind}"):
         check_board(registry, spec)
 
 

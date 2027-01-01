@@ -40,8 +40,6 @@ _Y = port("y", "write", "scalar", "F64")
     (node_def("Fixed", method("init", "init", PortSpec(
         name="out", access="write", type="F64", kind="scalar", immutable=True,
     ))), "ConstOut 'out'"),
-    (node_def("Clean", method("compute", "compute", _X, _Y), method("cleanup", "cleanup")),
-     "cleanup"),
 ], ids=lambda item: item.name if isinstance(item, NodeSpec) else None)
 def test_map_error_names_refused_kind(node: NodeSpec, reason: str) -> None:
     error = map_error(node)

@@ -281,47 +281,11 @@ def test_node_method_port_tensor_and_ephemeral_rules() -> None:
             )
         )
 
-    # ephemeral + has_cleanup rejected
-    with pytest.raises(RegistryError, match="ephemeral=True and has_cleanup=True"):
-        load_registry_schema(
-            _base_registry(nodes=[_minimal_node("BadEph", ephemeral=True, has_cleanup=True)])
-        )
-
-    # ephemeral write port on has_cleanup type rejected
-    with pytest.raises(RegistryError, match="cannot be ephemeral"):
-        load_registry_schema(
-            _base_registry(
-                types=[
-                    {
-                        "name": "Handle",
-                        "cpp_type": "app::Handle",
-                        "kind": "opaque",
-                        "has_cleanup": True,
-                    }
-                ],
-                nodes=[
-                    _minimal_node(
-                        "BadPortEph",
-                        methods=[
-                            {
-                                "kind": "compute",
-                                "name": "compute",
-                                "static": True,
-                                "ports": [
-                                    {
-                                        "name": "h",
-                                        "access": "write",
-                                        "kind": "scalar",
-                                        "type": "Handle",
-                                        "ephemeral": True,
-                                    }
-                                ],
-                            }
-                        ],
-                    )
-                ],
-            )
-        )
+    cleanup = {"kind": "cleanup", "name": "cleanup", "static": False, "ports": []}
+    with pytest.raises(RegistryError, match="OnlyCleanup.*method other than cleanup"):
+        load_registry_schema(_base_registry(nodes=[
+            _minimal_node("OnlyCleanup", has_state=True, methods=[cleanup]),
+        ]))
 
     # Tensor ndim must be 1 or 2
     with pytest.raises(RegistryError, match="<= 2"):
@@ -359,7 +323,6 @@ def test_node_method_port_tensor_and_ephemeral_rules() -> None:
                     "TensorWorker",
                     has_state=True,
                     always_live=True,
-                    has_cleanup=True,
                     methods=[
                         {
                             "kind": "event",
@@ -398,7 +361,7 @@ def test_node_method_port_tensor_and_ephemeral_rules() -> None:
                                 },
                             ],
                         },
-                        {"kind": "cleanup", "name": "cleanup", "static": False, "ports": []},
+                        cleanup,
                     ],
                 )
             ]
@@ -406,7 +369,6 @@ def test_node_method_port_tensor_and_ephemeral_rules() -> None:
     )
     node = rich.nodes[0]
     assert node.always_live is True
-    assert node.has_cleanup is True
     assert node.methods[0].event_port == "ev_mat"
     ev_port, agg_s, agg_t, out_ev = node.methods[0].ports
     assert ev_port.is_tensor and ev_port.is_event and not ev_port.is_param

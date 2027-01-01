@@ -9,7 +9,7 @@
 
 namespace tapeout {
 
-enum class MethodKind { init, compute, event };
+enum class MethodKind { init, compute, event, cleanup };
 
 namespace detail {
 
