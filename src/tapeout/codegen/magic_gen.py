@@ -8,6 +8,7 @@ from tapeout.codegen.magic_spec import (
     BINARY_DUNDERS,
     BUILTIN_ARG_TYPES,
     REFLECTED_DUNDERS,
+    UNARY_DUNDERS,
     MagicSpec,
     OpMethod,
     parse_target,
@@ -185,11 +186,28 @@ def resolve_magic_spec(registry: RegistrySpec, magic: MagicSpec) -> ResolvedMagi
             raise ValueError(f"MagicSpec.tensors references unknown type {owner_type!r}")
         resolved_ops = []
         for name, target in ops.items():
-            if name != "__matmul__":
+            if name not in UNARY_DUNDERS | BINARY_DUNDERS:
                 raise ValueError(
-                    f"MagicSpec.tensors[{owner_type!r}]: {name!r} is not supported; "
-                    "use '__matmul__'"
+                    f"MagicSpec.tensors[{owner_type!r}]: {name!r} is not a unary or binary "
+                    "operator such as '__neg__', '__add__' or '__matmul__'"
                 )
+            if name != "__matmul__":
+                scalar = next((
+                    ov for m in methods_by_type.get(owner_type, ()) if m.name == name
+                    for ov in m.overloads
+                    if not ov.args or ov.owner_py_name in ov.args[0].tapeout_py_names
+                ), None)
+                if scalar is None:
+                    rhs = f" accepting {owner_type} on the right" if name in BINARY_DUNDERS else ""
+                    raise ValueError(
+                        f"MagicSpec.tensors[{owner_type!r}][{name!r}] needs {owner_type}.{name} "
+                        f"in MagicSpec.types{rhs}; it runs when the handler returns NotImplemented"
+                    )
+                if scalar.self_event or scalar.returns_event:
+                    raise ValueError(
+                        f"{owner_type}.{name} must take and return plain scalars "
+                        "to support a tensor override"
+                    )
             resolved_ops.append(
                 ResolvedTensorOp(name, type_py_names[owner_type], *parse_target(target))
             )
@@ -389,14 +407,17 @@ def _render_method(
 
 
 def _render_tensor_hook(op: ResolvedTensorOp) -> str:
-    tensor = f"_to.Tensor[{op.owner_py_name}, _to_b.tuple[_to_b.int, _to_b.int]]"
+    matmul = op.name == "__matmul__"
+    shape = "_to_b.tuple[_to_b.int, _to_b.int]" if matmul else "_to_b.tuple[_to_b.int, ...]"
+    tensor = f"_to.Tensor[{op.owner_py_name}, {shape}]"
+    result = tensor if matmul else "_to_b.object"
+    args = ("lhs",) if op.name in UNARY_DUNDERS else ("lhs", "rhs")
     return "\n".join([
         "    @_to_b.staticmethod",
         f"    def _to_tensor_{op.name.strip('_')}(",
-        f"        lhs: {tensor},",
-        f"        rhs: {tensor},",
-        f"    ) -> {tensor}:",
-        *_render_call(op, ("lhs", "rhs"), "        "),
+        *(f"        {arg}: {tensor}," for arg in args),
+        f"    ) -> {result}:",
+        *_render_call(op, args, "        "),
     ])
 
 

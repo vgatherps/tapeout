@@ -171,9 +171,11 @@ def _endpoint_key(ref: Endpoint) -> tuple[int, str]:
     return (-1, ref.name) if isinstance(ref, ExternalRef) else (ref.node_id, ref.port)
 
 
-def order[S: Scalar[Value]](a: S, b: S) -> tuple[S, S]:
+def order[S: Edge[Value]](a: S, b: S) -> tuple[S, S]:
     """Order commutative operands by payload, keeping ties in caller order."""
-    return (b, a) if _endpoint_key(b._to_data) < _endpoint_key(a._to_data) else (a, b)
+    a_key = _endpoint_key(a._to_data)
+    b_key = _endpoint_key(b._to_data)
+    return (b, a) if b_key < a_key else (a, b)
 
 
 def output_scalar[S: Scalar[Value]](

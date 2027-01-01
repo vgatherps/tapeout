@@ -120,6 +120,7 @@ class Graph:
         self._type_contracts: dict[str, ValueFamilyContract] = {}
         self._node_contracts: dict[str, NodeFamilyContract] = {}
         self._output_types: dict[int, MappingProxyType[str, ValueType]] = {}
+        self._tensor_op_results: dict[tuple[object, ...], tuple[type, ValueType]] = {}
 
     def __enter__(self) -> Graph:
         global _active_graph, _active_graph_depth

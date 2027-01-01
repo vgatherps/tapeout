@@ -5,7 +5,7 @@ from __future__ import annotations
 import operator
 from collections.abc import Callable
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Generic, NamedTuple, Protocol, TypeVar, cast, overload
 
 import numpy as np
 
@@ -19,6 +19,7 @@ from tapeout.types.links import Value
 from tapeout.types.scalar import Scalar, ScalarFactory, _endpoint_key
 
 if TYPE_CHECKING:
+    from tapeout.registry.structural import ValueType
     from tapeout.types.tensor import Tensor
 
     class _Neg[R](Protocol):
@@ -221,6 +222,38 @@ class Elementwise(Generic[E, S]):
         return _matmul(cast("Tensor[Any, Any]", self), rhs)
 
 
+def _checked_tensor_result(
+    symbol: str, lhs: Tensor[Any, Any], out: object, shape: tuple[int, ...],
+    element_type: type, value_type: ValueType, *, matmul_rhs: Tensor[Any, Any] | None = None,
+) -> Tensor[Any, Any]:
+    from tapeout.types.tensor import Tensor
+
+    if (
+        isinstance(out, Tensor) and out.graph is lhs.graph and not out.is_event
+        and out.element_type is element_type and out.element_value_type == value_type
+        and out.shape == shape
+    ):
+        return out
+
+    if isinstance(out, Tensor):
+        actual = f"{out.element_value_type.format_display()} tensor of shape {out.shape}"
+        if out.is_event:
+            actual += " with an event trigger"
+        if out.graph is not lhs.graph:
+            actual += " from another Graph"
+    else:
+        actual = "NotImplemented" if out is NotImplemented else type(out).__name__
+    if matmul_rhs is None:
+        operands, fallback = f"of shape {shape}", " or NotImplemented"
+    else:
+        operands, fallback = f"{lhs.shape} and {matmul_rhs.shape}", ""
+    raise TypeError(
+        f"operator {symbol} on {lhs.element_value_type.format_display()} tensors {operands}: "
+        f"the handler returned {actual}; expected {value_type.format_display()} tensor "
+        f"of shape {shape}{fallback}"
+    )
+
+
 def _matmul(lhs: Tensor[Any, Any], rhs: object) -> Any:
     from tapeout.types.tensor import Tensor
 
@@ -245,24 +278,7 @@ def _matmul(lhs: Tensor[Any, Any], rhs: object) -> Any:
     with lhs.graph:
         out = handler(a, b)
     shape = (a.shape[0], b.shape[1])
-    if (
-        not isinstance(out, Tensor) or out.graph is not lhs.graph or out.is_event
-        or out.element_type is not elem or out.element_value_type != value_type
-        or out.shape != shape
-    ):
-        name = value_type.format_display()
-        if isinstance(out, Tensor):
-            actual = f"{out.element_value_type.format_display()} tensor of shape {out.shape}"
-            if out.is_event:
-                actual += " with an event trigger"
-            if out.graph is not lhs.graph:
-                actual += " from another Graph"
-        else:
-            actual = "NotImplemented" if out is NotImplemented else type(out).__name__
-        raise TypeError(
-            f"operator @ on {name} tensors {lhs.shape} and {rhs.shape}: the handler returned "
-            f"{actual}; expected {name} tensor of shape {shape}"
-        )
+    out = _checked_tensor_result("@", lhs, out, shape, elem, value_type, matmul_rhs=rhs)
     if lhs.ndim == rhs.ndim == 2:
         return out
     result = out[0, 0] if lhs.ndim == rhs.ndim == 1 else out.squeeze()
@@ -285,33 +301,71 @@ def _apply(symbol: str, op: Callable[..., object], *args: object) -> Tensor[Any,
         if isinstance(x, Tensor) and x.shape != shape:
             raise ValueError(f"operator {symbol}: shapes {shape} and {x.shape} must match")
 
-    # Name the stand-ins so refs compare and tapeout.order() sorts like the real payloads.
-    payloads = {i: x._to_data for i, x in edges.items()}
-    refs: dict[Endpoint, ExternalRef] = {}
+    # Scalar operators can compare refs or call tapeout.order(), even on lazy operands.
+    keys = {i: _endpoint_key(x._to_data) for i, x in edges.items()}
+    trace = None
+    lhs, rhs = args[0], args[-1]
+    if (
+        isinstance(lhs, Tensor) and isinstance(rhs, Tensor)
+        and lhs.element_type is rhs.element_type
+        and lhs.element_value_type == rhs.element_value_type
+        and (handler := getattr(
+            lhs.element_type, "_to_tensor_" + op.__name__.rstrip("_"), None
+        )) is not None
+    ):
+        # The stand-ins expose only the operands' relative order and whether they alias.
+        first, last = keys[0], keys[len(args) - 1]
+        key = (
+            handler, lhs.element_type, lhs.element_value_type,
+            first == last, first < last, tuple(graph._namespace_stack),
+        )
+        expected = graph._tensor_op_results.get(key)
+        if expected is None:
+            trace = _trace(symbol, op, args, graph, edges, keys)
+            expected = type(trace.result), trace.result.value_type
+            graph._tensor_op_results[key] = expected
+        with graph:
+            plain: Tensor[Any, Any] = Tensor(_data=lhs._data)
+            replacement = (
+                handler(plain) if len(args) == 1 else handler(plain, Tensor(_data=rhs._data))
+            )
+        if replacement is not NotImplemented:
+            return _checked_tensor_result(symbol, lhs, replacement, shape, *expected)
+
+    if trace is None:
+        trace = _trace(symbol, op, args, graph, edges, keys)
+    return _replay(graph, shape, trace)
+
+
+class _Trace(NamedTuple):
+    result: Scalar[Any]
+    inputs: dict[ExternalRef, Scalar[Any] | Tensor[Any, Any]]
+    nodes: list[tuple[int, NodeCall | FieldAccess]]
+    tensors: set[Endpoint]
+
+
+def _trace(
+    symbol: str, op: Callable[..., object], args: tuple[object, ...], graph: Graph,
+    edges: dict[int, Scalar[Any] | Tensor[Any, Any]], keys: dict[int, tuple[int, str]],
+) -> _Trace:
+    from tapeout.types.tensor import Tensor
+
+    refs: dict[tuple[int, str], ExternalRef] = {}
     inputs: dict[ExternalRef, Scalar[Any] | Tensor[Any, Any]] = {}
     with _scratch_graph() as scratch:
         scratch._namespace_stack = list(graph._namespace_stack)
         values = list(args)
-        for i in sorted(edges, key=lambda i: _endpoint_key(payloads[i])):
+        for i in sorted(edges, key=keys.__getitem__):
             edge = edges[i]
-            ref = refs.setdefault(payloads[i], ExternalRef(f"_to_operand_{len(refs)}"))
-            inputs[ref] = edge
+            standin = refs.setdefault(keys[i], ExternalRef(f"_to_operand_{len(refs)}"))
+            inputs[standin] = edge
             if isinstance(edge, Tensor):
                 cls, vt = edge.element_type, edge.element_value_type
             else:
                 cls, vt = cast(type[ScalarFactory[Any]], type(edge)), edge.value_type
-            scratch.declare_scalar_external(ref.name, vt)
-            values[i] = cls._make_value(ref, scratch)
+            scratch.declare_scalar_external(standin.name, vt)
+            values[i] = cls._make_value(standin, scratch)
         result = op(*values)
-    return _replay(symbol, graph, scratch, inputs, result, shape)
-
-
-def _replay(
-    symbol: str, graph: Graph, scratch: Graph,
-    inputs: dict[ExternalRef, Scalar[Any] | Tensor[Any, Any]],
-    result: object, shape: tuple[int, ...],
-) -> Tensor[Any, Any]:
-    from tapeout.types.tensor import Tensor
 
     def fail(reason: str) -> TypeError:
         return TypeError(f"operator {symbol} cannot run on a tensor: {reason}")
@@ -358,6 +412,14 @@ def _replay(
     if result._to_data not in tensors:
         raise fail("its result doesn't depend on a tensor")
 
+    return _Trace(result, inputs, nodes, tensors)
+
+
+def _replay(graph: Graph, shape: tuple[int, ...], trace: _Trace) -> Tensor[Any, Any]:
+    from tapeout.types.tensor import Tensor
+
+    result, inputs, nodes, tensors = trace
+    scratch = result.graph
     contracts = {
         n.definition: scratch._node_contracts[n.definition]
         for _, n in nodes if isinstance(n, NodeCall)
