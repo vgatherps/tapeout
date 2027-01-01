@@ -6,6 +6,7 @@ with Tapeout on `PYTHONPATH`. From the repo root:
 ```sh
 python -m bench.run
 python -m bench.run tree:4096 tree:16384 --opaque 1
+python -m bench.run streams:32x5 grid:16x12x8 --opaque 0.5
 ```
 
 A bare shape name runs its default sizes. With no cases the runner uses the default list.
@@ -19,8 +20,18 @@ Each board checks its outputs, warms up for 50 ms and runs seven samples of abou
 Each call includes input marks and cleanup. See the [tests](../tests/bench/test_bench.py).
 
 - `tree`: a binary reduction of independent inputs. Use powers of two from 2 up.
+- `fanout`: one input feeds distinct weighted adds and a reduction.
+- `streams:WIDTHxDEPTH`: parallel doubling chains share an input event.
+- `grid:BATCHESxSTREAMSxDEPTH`: batches of streams braid chains of different depths.
+- `hourglass`: four roots feed a wide layer before a reduction.
+- `handlers`: decay reads the reset input but must run before reset.
+- `mapped`: a vector passes through 64 elementwise adds.
+- `events`: nested listeners feed stateful readers at the root of the plan.
+- `pulse`: only calls that mark a counter's trigger should advance it.
 
-`--opaque F` puts a fraction of the adds in `tree` out of line and labels the row, for example
-`tree:1024@0.5`. The sorter still treats them as inline because it checks only whether the
-node has state. Breadboard's cleanup shape is
-absent because native Tapeout boards reject cleanup methods.
+Reduction widths are powers of two, at least 8 for `hourglass` and 2 otherwise.
+
+`--opaque F` puts a fraction of the adds out of line in `tree`, `fanout`, `streams`, `grid` and
+`hourglass`, and labels the row, for example `tree:1024@0.5`. The sorter still treats them as
+inline because it checks only whether the node has state. Breadboard's cleanup shape is absent
+because native Tapeout boards reject cleanup methods.

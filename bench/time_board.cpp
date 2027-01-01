@@ -110,7 +110,13 @@ static json time_calls(Board& board, Board::Group run, const json& script) {
         sample = elapsed.count() / (2 * count);
     }
     std::ranges::sort(samples);
-    return {{"median", samples[3]}, {"min", samples.front()}, {"max", samples.back()}};
+    // The final values show whether the timed calls marked their inputs.
+    json outputs;
+    for (const auto& [name, value] : steps.back().at("outputs").items()) {
+        if (!value.is_array()) outputs[name] = *board.output<double>(name);
+    }
+    return {{"median", samples[3]}, {"min", samples.front()}, {"max", samples.back()},
+            {"calls", 2 * (warmup + samples.size() * count)}, {"outputs", outputs}};
 }
 
 int main(int argc, char** argv) try {
