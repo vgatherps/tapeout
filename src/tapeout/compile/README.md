@@ -45,8 +45,9 @@ same contiguity rules as a single input.
 To run a scalar node on every element of a vector or matrix, set `NodeCall.map_shape`
 to the result shape. Put at least one input in `tensor_inputs` or `tensor_events`.
 Tensor inputs need the same rank. A size-1 axis repeats to match the result;
-all other sizes must match. Elements share scalar inputs, scalar
-events and parameters. Each output is one tensor of the same shape. The compiler
+all other sizes must match. Elements share scalar inputs and scalar events.
+Parameters are shared unless wrapped in [`per_element`](../codegen/README.md#mapping-a-scalar-node).
+Each output is one tensor of the result shape. The compiler
 schedules each method once, regardless of the element count. When any input to
 `compute` changes, it runs for every element. For example, updating only `x` in
 `gather([x, y])` also runs `compute` for `y`. With separate scalar nodes, only the

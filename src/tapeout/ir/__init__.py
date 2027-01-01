@@ -10,6 +10,7 @@ from tapeout.ir.nodes import (
     GraphNode,
     NodeCall,
     OutputDecl,
+    PerElement,
     TensorGather,
     TensorIndex,
     TensorReshape,
@@ -17,6 +18,7 @@ from tapeout.ir.nodes import (
     TensorSpec,
     TensorTranspose,
     canonical_structural_value,
+    per_element,
 )
 from tapeout.ir.refs import (
     Endpoint,
@@ -48,6 +50,7 @@ __all__ = [
     "NodeCall",
     "OutputDecl",
     "OutputRef",
+    "PerElement",
     "TagSet",
     "Tags",
     "TensorGather",
@@ -62,6 +65,7 @@ __all__ = [
     "data_of",
     "encode_wire_json",
     "encode_wire_value",
+    "per_element",
     "resolve_graph",
     "serialize_graph",
 ]

@@ -21,6 +21,7 @@ from tapeout.ir.nodes import (
     FieldAccess,
     GraphNode,
     NodeCall,
+    PerElement,
     TensorGather,
     TensorIndex,
     TensorReshape,
@@ -145,7 +146,9 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             payload["output_shapes"] = {k: list(v) for k, v in node.output_shapes}
         if node.nttp_args:
             payload["nttp_args"] = {k: v.to_wire() for k, v in node.nttp_args}
-        if node.params is not None:
+        if isinstance(node.params, PerElement):
+            payload["per_element_params"] = encode_wire_value(node.params.values)
+        elif node.params is not None:
             payload["params"] = encode_wire_value(node.params)
         if node.map_shape is not None:
             payload["map_shape"] = list(node.map_shape)

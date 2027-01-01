@@ -119,6 +119,9 @@ def _map_block(
     taken.update((p.name for p in ports.outputs), config_args.values())
     if node.params is not None:
         taken.update(s.python_struct_name for s in node.params.param_structs())
+        assert ports.param_port_name is not None
+        param_name = ports.param_port_name
+        config_args = {**config_args, param_name: f"{config_args[param_name]} | _to.PerElement"}
     shape = "D"
     while shape in taken:
         shape += "_"

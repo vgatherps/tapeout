@@ -86,6 +86,19 @@ struct MatVec {
                                              TAPEOUT_METHOD(compute, MatVec, compute)>;
 };
 
+struct SignedValue {
+    bool negate;
+
+    static SignedValue init(tapeout::Param<bool, "negate"> negate) { return {*negate}; }
+
+    void compute(tapeout::In<double, "x"> x, tapeout::Out<double, "y"> y) const {
+        y.set(negate ? -*x : *x);
+    }
+
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, SignedValue, init),
+                                             TAPEOUT_METHOD(compute, SignedValue, compute)>;
+};
+
 }  // namespace tapeout_test
 
 TAPEOUT_TYPE(tapeout_test::Band, "nodes/params.hpp");
@@ -95,3 +108,4 @@ TAPEOUT_TYPE(tapeout_test::Clamp, "nodes/params.hpp");
 TAPEOUT_TYPE(tapeout_test::Segment, "nodes/params.hpp");
 TAPEOUT_TYPE(tapeout_test::Piecewise, "nodes/params.hpp");
 TAPEOUT_TYPE(tapeout_test::MatVec, "nodes/params.hpp");
+TAPEOUT_TYPE(tapeout_test::SignedValue, "nodes/params.hpp");

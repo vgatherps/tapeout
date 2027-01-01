@@ -768,6 +768,10 @@ class Render:
             broadcast_row = False
             if port.is_param:
                 value = f"params.p{i}"
+                if i in self.bound.map_sizes:
+                    index_expr = f"{value}.size() == 1 ? 0 : map_index"
+                    # Even a const vector<bool> can return a proxy instead of a bool.
+                    value = f"static_cast<const Params::P{i}&>({value}[{index_expr}])"
             elif port.access == "write":
                 root = OutputRef(i, port.name)
                 value = self.value(Ref(root), entry, write=True)

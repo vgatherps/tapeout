@@ -14,7 +14,7 @@ from pydantic import AfterValidator, BaseModel, BeforeValidator, TypeAdapter, Va
 
 from tapeout.ir.graph import Graph, resolve_graph
 from tapeout.ir.nodes import EventTensorSpec as EventTensorSpec
-from tapeout.ir.nodes import NodeCall
+from tapeout.ir.nodes import NodeCall, PerElement
 from tapeout.ir.nodes import TensorSpec as TensorSpec
 from tapeout.ir.refs import OutputRef
 from tapeout.registry import (
@@ -127,7 +127,25 @@ def map_call[D: tuple[int, ...]](
         }
         family = resolve_family_call(node, types, args, input_types, {})
         outputs = resolved_output_types(family, outputs)
-    params = validate_param(*param) if param is not None else None
+    params: Hashable | None = None
+    if param is not None:
+        name, raw, expected = param
+        if isinstance(raw, PerElement):
+            def validate_items(path: str, items: Any, rank: int) -> tuple[Hashable, ...]:
+                items = _sequence(items)
+                if not isinstance(items, (list, tuple)):
+                    raise TypeError(f"{node.name}: per_element param {path!r} needs a sequence")
+                return tuple(
+                    validate_param(f"{path}[{i}]", item, expected)
+                    if rank == 1 else validate_items(f"{path}[{i}]", item, rank - 1)
+                    for i, item in enumerate(items)
+                )
+
+            params = PerElement(validate_items(name, raw.values, len(shape)))
+            params.check_shape(node.name, shape)
+        else:
+            params = validate_param(name, raw, expected)
+    # Reading tensor specs and event references below materializes lazy gathers.
     g._record_contracts(type_contracts, node)
     call = NodeCall(
         definition=node.name,
@@ -402,6 +420,8 @@ def validate_param(
     name: str, value: Any, expected: str | type[Any] | TypeAdapter[Hashable]
 ) -> Hashable:
     """Validate a scalar, container or generated model before recording a call."""
+    if isinstance(value, PerElement):
+        raise ValueError(f"param {name!r}: per_element values need .map()")
     if isinstance(expected, TypeAdapter):
         try:
             return expected.validate_python(value, context=name)

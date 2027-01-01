@@ -39,7 +39,7 @@ If you already have a `BoardSpec`, [`emit_board(registry, spec, name="prices")`]
 
 Register `tapeout::RuntimeConstantF32` or `tapeout::RuntimeConstantF64` from `<tapeout/constant.hpp>` for a `value` parameter and an `output` initialized at creation. Register `tapeout::ConstantF32<0.0f>`, `tapeout::ConstantF64<0.0>`, or any templated node declared with `TAPEOUT_TEMPLATE` / `tapeout::Nttp<T, Name>` and `tapeout::ConstOut<T, Name>` to fix values at code generation with no runtime parameter or mutable board storage.
 
-Load a vector parameter as one JSON array in `value`, even for a mapped node. See [parameter loading](../../../cpp/README.md) for optional fields and fixed arrays.
+Use `value` for one shared parameter, even if the value is an array. For a mapped node, use `values` instead to set each element separately. Match the result shape after broadcasting: `{"node_id":9,"values":[[1,2,3],[4,5,6]]}` initializes a 2-by-3 map. You can switch between shared and per-element values without rebuilding. See [parameter loading](../../../cpp/README.md) for optional fields and fixed arrays.
 
 ### Manual builds
 

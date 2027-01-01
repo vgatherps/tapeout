@@ -370,6 +370,11 @@ private:
 class Parameters {
     using Id = std::uint64_t;
 
+    struct Record {
+        const json_dom::Value& value;
+        bool per_element;
+    };
+
 public:
     using Name = std::pair<std::string_view, Id>;
 
@@ -377,12 +382,13 @@ public:
         : records_(json_dom::parse(data, size, "parameter")) {
         if (!records_.is_array()) throw std::invalid_argument("expected parameter array");
         for (const auto& record_val : std::get<json_dom::Array>(records_.data)) {
-            if (!record_val.is_object())
-                throw std::invalid_argument("expected one parameter selector and value");
+            constexpr auto error = "expected one parameter selector and value or values";
+            if (!record_val.is_object()) throw std::invalid_argument(error);
             const auto& record = std::get<json_dom::Object>(record_val.data);
             auto val_it = record.find("value");
-            if (record.size() != 2 || val_it == record.end())
-                throw std::invalid_argument("expected one parameter selector and value");
+            const bool per_element = val_it == record.end();
+            if (per_element) val_it = record.find("values");
+            if (record.size() != 2 || val_it == record.end()) throw std::invalid_argument(error);
             Id id;
             if (auto id_it = record.find("node_id"); id_it != record.end()) {
                 id = ParamReader<Id>::read(id_it->second, "node_id");
@@ -395,9 +401,9 @@ public:
                     throw std::invalid_argument("unknown parameter name: " + name);
                 id = it->second;
             } else {
-                throw std::invalid_argument("expected node_id or unique_name");
+                throw std::invalid_argument(error);
             }
-            if (!values_.emplace(id, &val_it->second).second)
+            if (!values_.emplace(id, Record{val_it->second, per_element}).second)
                 throw std::invalid_argument("duplicate parameter for node " + std::to_string(id));
         }
     }
@@ -408,12 +414,35 @@ public:
 
     template <class T>
     T take(Id id) {
-        auto it = values_.find(id);
-        auto path = "node " + std::to_string(id);
-        if (it == values_.end()) throw std::invalid_argument("missing parameter for " + path);
-        const auto& value = *it->second;
-        values_.erase(it);
+        const auto path = "node " + std::to_string(id);
+        auto [value, per_element] = pop(id, path);
+        if (per_element) throw std::invalid_argument(path + ": per-element values need a mapped node");
         return ParamReader<T>::read(value, path);
+    }
+
+    template <class T>
+    std::vector<T> take_mapped(Id id, std::size_t rows, std::size_t cols = 0) {
+        const auto path = "node " + std::to_string(id);
+        auto [value, per_element] = pop(id, path);
+        if (!per_element) {
+            std::vector<T> shared;
+            shared.push_back(ParamReader<T>::read(value, path));
+            return shared;
+        }
+
+        // Mapped extents are positive. Zero columns denotes a vector.
+        const auto& items = param_array(value, path);
+        if (items.size() != rows) {
+            throw std::invalid_argument(path + ": expected " + std::to_string(rows) +
+                                        (cols ? " rows, got " : " per-element values, got ") +
+                                        std::to_string(items.size()));
+        }
+        if (!cols) return ParamReader<std::vector<T>>::read(value, path);
+        const auto width = param_array(items.front(), path + "[0]").size();
+        if (width != cols)
+            throw std::invalid_argument(path + "[0]: expected " + std::to_string(cols) +
+                                        " per-element values, got " + std::to_string(width));
+        return read_rows<T>(items, cols, path);
     }
 
     void finish(std::span<const Id> eliminated) const {
@@ -424,8 +453,16 @@ public:
     }
 
 private:
+    Record pop(Id id, const std::string& path) {
+        auto it = values_.find(id);
+        if (it == values_.end()) throw std::invalid_argument("missing parameter for " + path);
+        const auto record = it->second;
+        values_.erase(it);
+        return record;
+    }
+
     json_dom::Value records_;
-    std::map<Id, const json_dom::Value*> values_;
+    std::map<Id, Record> values_;
 };
 
 }  // namespace tapeout::detail

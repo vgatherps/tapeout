@@ -7,7 +7,7 @@ from collections.abc import Collection, Mapping
 from typing import Any
 
 from tapeout.gather.graph_adapter import HasNodes
-from tapeout.ir.nodes import GraphNode, NodeCall
+from tapeout.ir.nodes import GraphNode, NodeCall, PerElement
 from tapeout.ir.serialize import encode_wire_value
 
 
@@ -16,7 +16,7 @@ def export_params(
     *,
     exclude_node_ids: Collection[int] = (),
 ) -> list[dict[str, Any]]:
-    """Build the runtime parameter record list ``[{"node_id": id, "value": ...}, ...]``."""
+    """Export one shared value or a set of per-element values for each parameter."""
     nodes = source.nodes if isinstance(source, HasNodes) else source
     excluded = frozenset(exclude_node_ids)
     records: list[dict[str, Any]] = []
@@ -24,7 +24,10 @@ def export_params(
         node = nodes[nid]
         if nid in excluded or not isinstance(node, NodeCall) or node.params is None:
             continue
-        records.append({"node_id": nid, "value": encode_wire_value(node.params)})
+        if isinstance(node.params, PerElement):
+            records.append({"node_id": nid, "values": encode_wire_value(node.params.values)})
+        else:
+            records.append({"node_id": nid, "value": encode_wire_value(node.params)})
     return records
 
 

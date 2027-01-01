@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from tapeout import Graph
+from tapeout import Graph, Tensor, per_element
 from tapeout.codegen import generate_bundle
 from tapeout.compile import compile_board, export_params_json
 from tapeout.prep import load_graph_json
@@ -21,6 +21,7 @@ from tests.test_codegen import _import_module_from_path
 @pytest.fixture(scope="module")
 def registry(tmp_path_factory: pytest.TempPathFactory) -> RegistrySpec:
     path = dump_registry(tmp_path_factory.mktemp("params"), """\
+#include <nodes/basic.hpp>
 #include <nodes/params.hpp>
 #include <tapeout/registry.hpp>
 #include <iostream>
@@ -28,6 +29,8 @@ def registry(tmp_path_factory: pytest.TempPathFactory) -> RegistrySpec:
 tapeout::Register<tapeout_test::Clamp> clamp{};
 tapeout::Register<tapeout_test::Piecewise> piecewise{};
 tapeout::Register<tapeout_test::MatVec> matvec{};
+tapeout::Register<tapeout_test::Counter> counter{};
+tapeout::Register<tapeout_test::SignedValue> signed_value{};
 
 int main() { return tapeout::dump_registry(std::cout, std::cerr); }
 """)
@@ -49,6 +52,13 @@ def _graph(m: Any) -> Graph:
         g.add_output("piecewise", m.Piecewise(x=x, segments=segments))
         v = m.F64.external_tensor("v", (3,))
         g.add_output("product", m.MatVec(x=v, weights=np.array([[1, 2, 3], [4, 5, 6]])))
+        tick = m.Unit.external("tick")
+        counts = m.Counter.map(trigger=tick, new_value=v, initial=per_element([2, 4, 6]))
+        g.add_output("counts", counts)
+        resets = m.F64.external_tensor("resets", (2, 3))
+        initial = per_element(np.array([[1, 2, 3], [4, 5, 6]]))
+        g.add_output("grid", m.Counter.map(trigger=tick, new_value=resets, initial=initial))
+        g.add_output("signed", m.SignedValue.map(x=v, negate=per_element([True, False, True])))
     return g
 
 
@@ -65,7 +75,7 @@ def board(
     graph = _graph(m)
     saved = load_graph_json(graph.to_json())
     server = build_server(directory, compile_board(saved, registry, require_contracts=True))
-    return server, export_params_json(graph)
+    return server, export_params_json(saved)
 
 
 def test_nested_struct_param_reaches_node(board: tuple[Server, str]) -> None:
@@ -148,6 +158,45 @@ def test_matrix_param_is_row_major_on_the_wire(board: tuple[Server, str], m: Any
     with pytest.raises(subprocess.CalledProcessError) as exc:
         server.exchange([], params=json.dumps(records))
     assert "[1]: expected 3 values like row 0, got 2" in exc.value.stderr
+
+
+def test_per_element_initial_values(board: tuple[Server, str]) -> None:
+    server, params = board
+    with server.start(params) as b:
+        assert b.get("counts") == [2, 4, 6]
+        assert b.get("grid") == [1, 4, 2, 5, 3, 6]
+        b.set(v=[1, 2, 3])
+        b.call()
+        assert b.get("signed") == [-1, 2, -3]
+
+
+def test_mapped_board_accepts_shared_or_per_element_file(board: tuple[Server, str]) -> None:
+    server, params = board
+    records = json.loads(params)
+    counts = records[3]
+    del counts["values"]
+    counts["value"] = 10
+    with server.start(json.dumps(records)) as b:
+        assert b.get("counts") == [10, 10, 10]
+    del counts["value"]
+    counts["values"] = [1, 3, 5]
+    with server.start(json.dumps(records)) as b:
+        assert b.get("counts") == [1, 3, 5]
+    counts["values"] = [1, 3]
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        server.exchange([], params=json.dumps(records))
+    assert "expected 3 per-element values, got 2" in exc.value.stderr
+
+
+def test_per_element_shape_mismatch_names_node(m: Any) -> None:
+    with Graph():
+        tick = m.Unit.external("tick")
+        x = m.F64.external("x")
+        reset = Tensor.from_1d([x, x, x]).trigger_like(x)
+        error = r"Counter: per_element params have shape \(2,\), but .* shape \(3,\)"
+        with pytest.raises(ValueError, match=error):
+            m.Counter.map(trigger=tick, new_value=reset, initial=per_element([1, 2]))
+        assert reset.is_lazy
 
 
 def test_stale_nested_field_type_fails_build(tmp_path: Path, registry: RegistrySpec) -> None:
