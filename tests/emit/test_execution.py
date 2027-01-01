@@ -50,7 +50,7 @@ def test_cleanup_preserves_marks_between_consecutive_ranges(tmp_path: Path) -> N
             for (const auto& input : h.api.inputs) h.input(input.name).mark();
             h.run("some");
             h.api.cleanup(h.board);
-            for (std::size_t i = 0; i < h.api.inputs.size(); ++i) {
+            for (std::size_t i = 0; i < h.api.inputs.size; ++i) {
                 bool cleared = i == 2 || i == 3 || (9 <= i && i <= 11);
                 assert(*h.input(h.api.inputs[i].name).flag == !cleared);
             }
@@ -164,8 +164,8 @@ def test_alert_logs_price_and_samples_counter(tmp_path: Path) -> None:
             assert(plain.data == count.data && !plain.fired);
             assert(d.outputs[find_name(d.outputs, "count")].is_event);
             assert(!d.outputs[find_name(d.outputs, "plain count")].is_event);
-            assert(d.input(a.board, d.inputs.size()).data == nullptr);
-            assert(d.output(a.board, d.outputs.size()).data == nullptr);
+            assert(d.input(a.board, d.inputs.size).data == nullptr);
+            assert(d.output(a.board, d.outputs.size).data == nullptr);
             auto missing = d.input(nullptr, 0);
             assert(!missing.data && !missing.flag && !missing.pending);
             assert(!missing.board && !missing.cleanup);

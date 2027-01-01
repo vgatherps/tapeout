@@ -36,9 +36,9 @@ def plan(graph: ExecutionGraph, *items: ExecutionItem) -> ExecutionPlan:
     return schedule
 
 
-def _compiler() -> list[str]:
+def _compiler(cxx: list[str] | None = None) -> list[str]:
     compiler = [
-        *shlex.split(os.environ.get("CXX", "clang++")),
+        *(cxx or shlex.split(os.environ.get("CXX", "clang++"))),
         *shlex.split(os.environ.get("CXXFLAGS", "")),
         "-std=c++20", "-fno-lto",
     ]
@@ -106,10 +106,12 @@ def _compile_init_expect_success(tmp_path: Path, bundle: dict[str, str]) -> None
 
 def compile_cpp(
     tmp_path: Path, source: str, *, shared: bool = False, link_host: bool = False,
+    board_cxx: list[str] | None = None, host_cxx: list[str] | None = None,
     **boards: dict[str, str],
 ) -> None:
     """Compile the host and named bundles. Pass shared library paths to main in order."""
-    compiler = _compiler()
+    compiler = _compiler(board_cxx)
+    host_compiler = _compiler(host_cxx) if host_cxx else compiler
     darwin = sys.platform == "darwin"
     if shared:
         # GCC exports runtime helpers on Darwin and can pin a DSO via unique symbols on ELF.
@@ -125,7 +127,8 @@ def compile_cpp(
     def compile_unit(unit: Path) -> Path:
         obj = (tmp_path / unit.name if unit.parent == _CPP / "src" else unit).with_suffix(".o")
         subprocess.run([
-            *compiler, "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-UNDEBUG",
+            *(host_compiler if obj.parent == tmp_path else compiler),
+            "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-UNDEBUG",
             "-fPIC", "-fvisibility=hidden", "-fvisibility-inlines-hidden",
             "-O0" if unit.name == "create.cpp" else "-O2",
             "-iquote", str(unit.parent), f"-I{tmp_path}", f"-I{Path(__file__).parent}",
@@ -171,5 +174,5 @@ def compile_cpp(
 
     exe = tmp_path / "main"
     libs = ["-ldl"] if shared or link_host else []
-    subprocess.run([*compiler, *objects, *libs, "-o", exe], check=True)
+    subprocess.run([*host_compiler, *objects, *libs, "-o", exe], check=True)
     subprocess.run([exe, *libraries], check=True)

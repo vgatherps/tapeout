@@ -14,7 +14,7 @@
 
 namespace tapeout {
 
-// Handles and spans borrow the instance. Use the same provider types and ABI as the board;
+// Handles and spans borrow the instance. Port values must have the same layout on both sides;
 // matching names, sizes and alignments do not guarantee identical layouts.
 class Board {
 public:
@@ -26,7 +26,7 @@ public:
 
     // Only a caller of linked() needs the generated catalog symbols.
     static Board linked(std::string_view name, std::string_view params = "[]") {
-        return from_catalog(tapeout_boards, name, params);
+        return from_catalog(tapeout_boards_v4, name, params);
     }
 
     std::string_view name() const noexcept { return api().name; }
@@ -137,13 +137,17 @@ public:
 
     class Group {
     public:
-        void operator()() const { run_(board_); }
+        void operator()() const {
+            if (char* error = run_(board_)) throw_error(error, free_error_);
+        }
 
     private:
         friend class Board;
-        Group(void* board, const abi::Group& group) : board_(board), run_(group.run) {}
+        Group(const Board& board, const abi::Group& group)
+            : board_(board.board_.get()), run_(group.run), free_error_(board.api().free_error) {}
         void* board_;
         decltype(abi::Group::run) run_;
+        decltype(abi::Descriptor::free_error) free_error_;
     };
 
     Group group(std::string_view name);
@@ -160,6 +164,7 @@ private:
     const abi::Descriptor& api() const noexcept { return *board_.get_deleter().api; }
     abi::View bind_output(std::size_t index, bool event) const;
     Board(Descriptor descriptor, std::string_view params);
+    [[noreturn]] static void throw_error(char* message, decltype(abi::Descriptor::free_error) free_error);
     static Board from_catalog(std::span<const abi::Descriptor* const> catalog,
                               std::string_view name, std::string_view params);
     template <ValueType T>

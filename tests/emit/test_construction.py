@@ -61,7 +61,7 @@ struct Tick {
 #include <host.hpp>
 #include <tick.hpp>
 int main() {
-    assert(tapeout_boards.size() == 2);
+    assert(tapeout_boards_v4.size == 2);
     assert(lookup("single").board_bytes == lookup("many").board_bytes);
     Host many(lookup("many"));
     assert(Tick::count == 100);

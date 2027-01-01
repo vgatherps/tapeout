@@ -4,13 +4,35 @@
 #include <cstdint>
 #include <span>
 #include <string_view>
+#include <type_traits>
 
 namespace tapeout::abi {
 
+struct String {
+    const char* data;
+    std::size_t size;
+
+    static constexpr String from(std::string_view text) noexcept { return {text.data(), text.size()}; }
+    constexpr operator std::string_view() const noexcept { return {data, size}; }
+    constexpr bool operator==(std::string_view other) const noexcept { return std::string_view(*this) == other; }
+    constexpr bool operator==(String other) const noexcept { return *this == std::string_view(other); }
+};
+
+template <class T>
+struct Array {
+    const T* data;
+    std::size_t size;
+
+    constexpr const T* begin() const noexcept { return data; }
+    constexpr const T* end() const noexcept { return data + size; }
+    constexpr const T& operator[](std::size_t i) const noexcept { return data[i]; }
+    constexpr operator std::span<const T>() const noexcept { return {data, size}; }
+};
+
 struct Port {
-    std::string_view name;
-    std::string_view type;
-    std::string_view cpp_type;
+    String name;
+    String type;
+    String cpp_type;
     std::size_t element_size;
     std::size_t element_alignment;
     std::size_t count;  // Zero for a scalar, otherwise the contiguous element count.
@@ -41,27 +63,39 @@ struct View {
 };
 
 struct Group {
-    std::string_view name;
-    void (*run)(void*);
+    String name;
+    // Returns null on success. Release an error message with the descriptor's free_error.
+    char* (*run)(void*) noexcept;
 };
 
 struct Descriptor {
-    std::string_view name;
+    String name;
     std::size_t board_bytes;
     std::size_t scratch_bytes;
-    std::span<const Port> inputs;
-    std::span<const Port> outputs;
-    std::span<const Group> groups;
-    void* (*create)(std::string_view params);
+    Array<Port> inputs;
+    Array<Port> outputs;
+    Array<Group> groups;
+    // On failure create returns null. If error isn't null, it receives the message.
+    void* (*create)(const char* params, std::size_t size, char** error) noexcept;
+    // Release messages from create and run before unloading the board.
+    void (*free_error)(char*) noexcept;
     void (*destroy)(void*) noexcept;
     Input (*input)(void*, std::size_t) noexcept;
     View (*output)(void*, std::size_t) noexcept;
     void (*cleanup)(void*) noexcept;
 };
 
+static_assert(std::is_standard_layout_v<Port> && std::is_trivially_copyable_v<Port>);
+static_assert(std::is_standard_layout_v<Input> && std::is_trivially_copyable_v<Input>);
+static_assert(std::is_standard_layout_v<View> && std::is_trivially_copyable_v<View>);
+static_assert(std::is_standard_layout_v<Group> && std::is_trivially_copyable_v<Group>);
+static_assert(std::is_standard_layout_v<Descriptor> && std::is_trivially_copyable_v<Descriptor>);
+static_assert(std::is_standard_layout_v<Array<const Descriptor*>> &&
+              std::is_trivially_copyable_v<Array<const Descriptor*>>);
+
 }  // namespace tapeout::abi
 
 extern "C" {
-extern const tapeout::abi::Descriptor tapeout_board_v3;
-extern const std::span<const tapeout::abi::Descriptor* const> tapeout_boards;
+extern const tapeout::abi::Descriptor tapeout_board_v4;
+extern const tapeout::abi::Array<const tapeout::abi::Descriptor*> tapeout_boards_v4;
 }

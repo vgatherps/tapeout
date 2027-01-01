@@ -1,9 +1,14 @@
 """Load boards and value types from independently compiled C++ libraries."""
 
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+from tapeout import Graph
+from tapeout.compile import compile_board
 from tapeout.emit import (
     BoardSpec,
     Buffer,
@@ -17,6 +22,45 @@ from tapeout.ir.refs import ExternalRef, OutputRef
 from tapeout.registry import StructuralScalar, load_registry_schema
 from tapeout.sort import ExecutionGraph, NodeId, NodeItem
 from tests.emit import _CPP, REGISTRY_PATH, compile_cpp, dump_registry, plan
+from tests.prep.builders import import_generated_basic_module
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="mixed C++ runtimes require Linux")
+def test_load_across_libcxx_and_libstdcxx(tmp_path: Path) -> None:
+    clang = shutil.which("clang++-18") or shutil.which("clang++")
+    gcc = shutil.which("g++-13") or shutil.which("g++")
+    if not clang or not gcc:
+        pytest.skip("requires Clang and GCC")
+    libcxx = [clang, "-stdlib=libc++"]
+    if subprocess.run(
+        [*libcxx, "-std=c++20", "-x", "c++", "-", "-o", tmp_path / "probe"],
+        input=b"#include <string_view>\nint main() {}\n", capture_output=True,
+    ).returncode:
+        pytest.skip("requires libc++ headers and runtime")
+
+    m = import_generated_basic_module(tmp_path)
+    with Graph() as graph:
+        x = m.F64.external("x")
+        graph.add_output("sum", m.Add(a=x, b=x))
+    board = compile_board(graph, load_registry_schema(REGISTRY_PATH))
+    for board_cxx, host_cxx in [(libcxx, [gcc]), ([gcc], libcxx)]:
+        directory = tmp_path / Path(board_cxx[0]).name
+        directory.mkdir()
+        compile_cpp(directory, """
+            #include <host.hpp>
+            #include <tapeout/board.hpp>
+
+            int main(int, char** argv) {
+                auto board = tapeout::Board::load(argv[1]);
+                assert(board.inputs()[0].type == board.outputs()[0].type);
+                assert(board.inputs()[0].name != board.outputs()[0].name);
+                board.input<double>("x").set(3);
+                board.group("all")();
+                assert(*board.output<double>("sum") == 6);
+                expect_runtime_error([&] { tapeout::Board::load(argv[1], "{}"); },
+                                     "expected parameter array");
+            }
+        """, shared=True, link_host=True, board_cxx=board_cxx, host_cxx=host_cxx, board=board)
 
 
 def test_load_two_versions_and_reload_while_the_other_is_live(tmp_path: Path) -> None:
@@ -139,7 +183,7 @@ def test_load_two_versions_and_reload_while_the_other_is_live(tmp_path: Path) ->
                     auto probe = dlopen(argv[1], RTLD_NOW | RTLD_NOLOAD);
                     assert(probe);
                     auto d = static_cast<const tapeout::abi::Descriptor*>(
-                        dlsym(probe, "tapeout_board_v3"));
+                        dlsym(probe, "tapeout_board_v4"));
                     assert(d && d->name == "x + Δ");
                     assert(dlclose(probe) == 0);
                     #endif
@@ -169,7 +213,7 @@ def test_load_two_versions_and_reload_while_the_other_is_live(tmp_path: Path) ->
     for directory in ("first", "second"):
         library = tmp_path / directory / "board.so"
         symbols = subprocess.check_output(["nm", *flags, library], text=True)
-        assert symbols.split() == ["_tapeout_board_v3" if darwin else "tapeout_board_v3"]
+        assert symbols.split() == ["_tapeout_board_v4" if darwin else "tapeout_board_v4"]
 
 
 def test_load_by_filename_keeps_other_instance_alive(tmp_path: Path) -> None:
