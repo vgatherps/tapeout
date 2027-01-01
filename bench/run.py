@@ -28,6 +28,8 @@ DEFAULTS = {
     "mapped": ("32", "256"),
     "events": ("256", "1024"),
     "pulse": ("256",),
+    "cleanup": ("256", "4096"),
+    "cleanupall": ("256", "4096"),
     "transpose": ("8", "16", "64"),
     "rowslice": ("4096",),
     "shortruns": ("4096",),
@@ -70,6 +72,8 @@ def _case(name: str, size: str, args: argparse.Namespace) -> Case:
             ))
         case "events", (n,) if n >= 2 and n.bit_count() == 1:
             return Case(label, partial(shapes.events, n=n))
+        case ("cleanup" | "cleanupall"), (n,) if n >= 2:
+            return Case(label, partial(shapes.cleanup, n=n, all_active=name == "cleanupall"))
         case _, (n,) if n >= 2:
             simple = {
                 "mapped": shapes.mapped, "pulse": shapes.pulse, "transpose": shapes.transpose,

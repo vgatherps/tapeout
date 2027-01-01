@@ -104,6 +104,19 @@ struct Reader {
                                              TAPEOUT_METHOD(compute, Reader, compute)>;
 };
 
+struct TickSum {
+    double total = 0.0;
+
+    void on_x(tapeout::EventIn<double, "x"> x, tapeout::Out<double, "sum"> sum) {
+        total += *x;
+        sum.set(total);
+    }
+    void cleanup() noexcept { total = 0.0; }
+
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, TickSum, on_x),
+                                             TAPEOUT_METHOD(cleanup, TickSum, cleanup)>;
+};
+
 struct PulseEmitter {
     static void on_z(tapeout::EventIn<double, "z"> z, tapeout::EventOut<double, "pulse"> pulse) {
         *pulse = *z;
@@ -151,6 +164,7 @@ TAPEOUT_TYPE(bench::Emit, "nodes.hpp");
 TAPEOUT_TYPE(bench::Listen, "nodes.hpp");
 TAPEOUT_TYPE(bench::RootOne, "nodes.hpp");
 TAPEOUT_TYPE(bench::Reader, "nodes.hpp");
+TAPEOUT_TYPE(bench::TickSum, "nodes.hpp");
 TAPEOUT_TYPE(bench::PulseEmitter, "nodes.hpp");
 TAPEOUT_TYPE(bench::PulseReader, "nodes.hpp");
 TAPEOUT_TYPE(bench::RunCounter, "nodes.hpp");

@@ -10,6 +10,7 @@ static const tapeout::Register<bench::Emit> emit{};
 static const tapeout::Register<bench::Listen> listen{};
 static const tapeout::Register<bench::RootOne> root_one{};
 static const tapeout::Register<bench::Reader> reader{};
+static const tapeout::Register<bench::TickSum> tick_sum{};
 static const tapeout::Register<bench::PulseEmitter> pulse_emitter{};
 static const tapeout::Register<bench::PulseReader> pulse_reader{};
 static const tapeout::Register<bench::RunCounter> run_counter{};
