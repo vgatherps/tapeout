@@ -297,6 +297,25 @@ def _rich_registry_dict() -> dict[str, Any]:
                 ],
             },
             {
+                "name": "MatMul",
+                "cpp_type": "tapeout_test::MatMul",
+                "has_state": False,
+                "nttp_params": [
+                    {"name": dim, "cpp_type": "std::size_t", "type": "u64", "source": "inferred"}
+                    for dim in ("M", "K", "N")
+                ],
+                "methods": [{
+                    "kind": "compute",
+                    "name": "compute",
+                    "is_static": True,
+                    "ports": [
+                        {**_port("a", "read", "tensor", "F64"), "ndim": 2, "dims": ["M", "K"]},
+                        {**_port("b", "read", "tensor", "F64"), "ndim": 2, "dims": ["K", "N"]},
+                        {**_port("out", "write", "tensor", "F64"), "ndim": 2, "dims": ["M", "N"]},
+                    ],
+                }],
+            },
+            {
                 "name": "PriceDiff",
                 "cpp_type": "trading::PriceDiff",
                 "has_state": False,
@@ -375,6 +394,7 @@ from {pkg_import} import (
     EventLogger,
     FancyBool,
     Less,
+    MatMul,
     Neg,
     Price,
     PriceDiff,
@@ -387,7 +407,11 @@ from {pkg_import} import (
     Sub,
     Unit,
 )
-from tapeout import Event, Graph, order
+from tapeout import Event, Graph, Tensor2D, order
+
+
+def matmul_f64(a: Tensor2D[F64], b: Tensor2D[F64]) -> Tensor2D[F64]:
+    return MatMul(a=a, b=b)
 
 
 def _as_f64(val: F64 | float | int, graph: Graph) -> F64:
@@ -473,6 +497,7 @@ def _write_spec_files(tmp_path: Path, prefix: str, ops_mod: str) -> list[str]:
 from tapeout.codegen import MagicSpec, OpMethod, OpOverload, binary_op, unary_op
 
 SPEC = MagicSpec(
+    tensors={{"F64": {{"__matmul__": "{ops_mod}:matmul_f64"}}}},
     types={{
         "F64": (
             binary_op(
@@ -616,6 +641,13 @@ def tensor_types() -> None:
         matrix = F64.external_tensor("m", (2, 2))
         prices = Price.external_tensor("prices", (2,))
         scalar = F64.external("offset")
+        f32s = F32.external_tensor("f32s", (2,))
+        assert_type(matrix @ matrix, Tensor[F64, tuple[int, int]])
+        assert_type(matrix @ vector, Tensor[F64, tuple[int]])
+        assert_type(vector @ matrix, Tensor[F64, tuple[int]])
+        assert_type(vector @ vector, F64[Value])
+        vector @ f32s  # type: ignore[operator]
+        prices @ prices  # type: ignore[misc, operator]
         assert_type(vector + vector, Tensor[F64, tuple[int]])
         assert_type(-matrix, Tensor[F64, tuple[int, int]])
         assert_type(prices - prices, Tensor[Spread, tuple[int]])
@@ -822,3 +854,12 @@ def test_magic_spec_validation_forbids_eq_ne_bool_and_collisions() -> None:
     s2 = MagicSpec(types={"F64": (unary_op("__neg__", "user_ops:neg2"),)})
     with pytest.raises(ValueError, match="MagicSpec.merge collision"):
         MagicSpec.merge(s1, s2)
+
+    matmul = {"__matmul__": "user_ops:matmul"}
+    with pytest.raises(ValueError, match="MagicSpec.tensors references unknown type 'Missing'"):
+        resolve_magic_spec(reg, MagicSpec(tensors={"Missing": matmul}))
+    with pytest.raises(ValueError, match="'__add__' is not supported; use '__matmul__'"):
+        resolve_magic_spec(reg, MagicSpec(tensors={"F64": {"__add__": "user_ops:add"}}))
+    spec = MagicSpec(tensors={"F64": matmul})
+    with pytest.raises(ValueError, match="tensor F64.__matmul__ defined twice"):
+        MagicSpec.merge(spec, spec)

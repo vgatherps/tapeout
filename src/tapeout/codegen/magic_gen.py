@@ -60,8 +60,17 @@ class ResolvedOpMethod:
 
 
 @dataclass(frozen=True)
+class ResolvedTensorOp:
+    name: str
+    owner_py_name: str
+    target_module: str
+    target_function: str
+
+
+@dataclass(frozen=True)
 class ResolvedMagicSpec:
     methods_by_type: dict[str, tuple[ResolvedOpMethod, ...]]
+    tensor_ops_by_type: dict[str, tuple[ResolvedTensorOp, ...]]
 
 
 def _unique_ordered(items: list[str]) -> list[str]:
@@ -170,7 +179,23 @@ def resolve_magic_spec(registry: RegistrySpec, magic: MagicSpec) -> ResolvedMagi
         if resolved_methods:
             methods_by_type[owner_type] = tuple(resolved_methods)
 
-    return ResolvedMagicSpec(methods_by_type=methods_by_type)
+    tensor_ops_by_type: dict[str, tuple[ResolvedTensorOp, ...]] = {}
+    for owner_type, ops in magic.tensors.items():
+        if owner_type not in type_map:
+            raise ValueError(f"MagicSpec.tensors references unknown type {owner_type!r}")
+        resolved_ops = []
+        for name, target in ops.items():
+            if name != "__matmul__":
+                raise ValueError(
+                    f"MagicSpec.tensors[{owner_type!r}]: {name!r} is not supported; "
+                    "use '__matmul__'"
+                )
+            resolved_ops.append(
+                ResolvedTensorOp(name, type_py_names[owner_type], *parse_target(target))
+            )
+        tensor_ops_by_type[owner_type] = tuple(resolved_ops)
+
+    return ResolvedMagicSpec(methods_by_type, tensor_ops_by_type)
 
 
 def _validate_method_names(
@@ -204,7 +229,7 @@ def _self_sig(ov: ResolvedOverload) -> str:
 
 
 def _render_call(
-    ov: ResolvedOverload,
+    ov: ResolvedOverload | ResolvedTensorOp,
     arg_exprs: tuple[str, ...],
     indent: str,
     *,
@@ -363,14 +388,22 @@ def _render_method(
     return "\n".join(lines)
 
 
+def _render_tensor_hook(op: ResolvedTensorOp) -> str:
+    tensor = f"_to.Tensor[{op.owner_py_name}, _to_b.tuple[_to_b.int, _to_b.int]]"
+    return "\n".join([
+        "    @_to_b.staticmethod",
+        f"    def _to_tensor_{op.name.strip('_')}(",
+        f"        lhs: {tensor},",
+        f"        rhs: {tensor},",
+        f"    ) -> {tensor}:",
+        *_render_call(op, ("lhs", "rhs"), "        "),
+    ])
+
+
 def render_type_methods(type_name: str, resolved: ResolvedMagicSpec) -> str:
     """Render all magic and fluent methods for ``type_name`` (indented for a class body)."""
-    methods = resolved.methods_by_type.get(type_name)
-    if not methods:
-        return ""
-
     blocks: list[str] = []
-    for method in methods:
+    for method in resolved.methods_by_type.get(type_name, ()):
         blocks.append(
             _render_method(
                 method.name,
@@ -415,4 +448,5 @@ def render_type_methods(type_name: str, resolved: ResolvedMagicSpec) -> str:
                     )
                 )
 
+    blocks.extend(_render_tensor_hook(op) for op in resolved.tensor_ops_by_type.get(type_name, ()))
     return "\n\n".join(blocks)

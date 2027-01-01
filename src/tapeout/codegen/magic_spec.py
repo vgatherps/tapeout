@@ -198,11 +198,13 @@ class MagicSpec:
     """Top-level declarative magic/fluent method specification for codegen."""
 
     types: Mapping[str, tuple[OpMethod, ...]] = field(default_factory=dict)
+    tensors: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
     @classmethod
     def merge(cls, *specs: MagicSpec) -> MagicSpec:
         """Merge multiple ``MagicSpec`` objects, rejecting duplicate method names on a type."""
         merged: dict[str, list[OpMethod]] = {}
+        tensors: dict[str, dict[str, str]] = {}
         seen_by_type: dict[str, set[str]] = {}
         for spec in specs:
             for type_name, methods in spec.types.items():
@@ -216,7 +218,15 @@ class MagicSpec:
                             )
                         seen.add(mname)
                     dest.append(m)
-        return cls(types={k: tuple(v) for k, v in merged.items()})
+            for type_name, ops in spec.tensors.items():
+                targets = tensors.setdefault(type_name, {})
+                for name, target in ops.items():
+                    if name in targets:
+                        raise ValueError(
+                            f"MagicSpec.merge collision: tensor {type_name}.{name} defined twice"
+                        )
+                    targets[name] = target
+        return cls(types={k: tuple(v) for k, v in merged.items()}, tensors=tensors)
 
 
 def unary_op(
