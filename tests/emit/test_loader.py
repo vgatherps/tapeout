@@ -16,7 +16,7 @@ from tapeout.emit import (
 from tapeout.ir.refs import ExternalRef, OutputRef
 from tapeout.registry import StructuralScalar, load_registry_schema
 from tapeout.sort import ExecutionGraph, NodeId, NodeItem
-from tests.emit import REGISTRY_PATH, compile_cpp, dump_registry, plan
+from tests.emit import _CPP, REGISTRY_PATH, compile_cpp, dump_registry, plan
 
 
 def test_load_two_versions_and_reload_while_the_other_is_live(tmp_path: Path) -> None:
@@ -139,7 +139,7 @@ def test_load_two_versions_and_reload_while_the_other_is_live(tmp_path: Path) ->
                     auto probe = dlopen(argv[1], RTLD_NOW | RTLD_NOLOAD);
                     assert(probe);
                     auto d = static_cast<const tapeout::abi::Descriptor*>(
-                        dlsym(probe, "tapeout_board_v2"));
+                        dlsym(probe, "tapeout_board_v3"));
                     assert(d && d->name == "x + Δ");
                     assert(dlclose(probe) == 0);
                     #endif
@@ -169,7 +169,53 @@ def test_load_two_versions_and_reload_while_the_other_is_live(tmp_path: Path) ->
     for directory in ("first", "second"):
         library = tmp_path / directory / "board.so"
         symbols = subprocess.check_output(["nm", *flags, library], text=True)
-        assert symbols.split() == ["_tapeout_board_v2" if darwin else "tapeout_board_v2"]
+        assert symbols.split() == ["_tapeout_board_v3" if darwin else "tapeout_board_v3"]
+
+
+def test_bind_rejects_same_name_with_different_size_or_alignment(tmp_path: Path) -> None:
+    empty = plan(ExecutionGraph())
+    spec = BoardSpec(
+        instances={}, externals={"origin": "Point2D", "bids": Buffer("Level", 3)},
+        buffers={}, calls={}, events={}, outputs={"prices": Ref(ExternalRef("bids"))},
+        entries={"all": Entry(empty, ("origin", "bids"))}, propagation=empty,
+    )
+    board = emit_board(load_registry_schema(REGISTRY_PATH), spec)
+    original = (_CPP / "tests/nodes/structs.hpp").read_text()
+    (tmp_path / "host_types.hpp").write_text(
+        original.replace("double y;", "double y; double z = 0;")
+        .replace("struct Level {", "struct alignas(16) Level {")
+    )
+    compile_cpp(tmp_path, """
+        #include <tapeout/board.hpp>
+        #include "host_types.hpp"
+        #include <cassert>
+        #include <stdexcept>
+        #include <string_view>
+
+        int main(int, char** argv) {
+            auto board = tapeout::Board::load(argv[1]);
+            try {
+                board.input<tapeout_test::Point2D>("origin");
+                assert(false);
+            } catch (const std::invalid_argument& error) {
+                std::string_view message = error.what();
+                assert(message.find("origin") != message.npos);
+                assert(message.find("Point2D") != message.npos);
+                assert(message.find("board size 16") != message.npos);
+                assert(message.find("host size 24") != message.npos);
+            }
+            try {
+                board.output_buffer<tapeout_test::Level>("prices");
+                assert(false);
+            } catch (const std::invalid_argument& error) {
+                std::string_view message = error.what();
+                assert(message.find("prices") != message.npos);
+                assert(message.find("Level") != message.npos);
+                assert(message.find("alignment 8") != message.npos);
+                assert(message.find("alignment 16") != message.npos);
+            }
+        }
+    """, shared=True, link_host=True, board=board)
 
 
 def test_borrowing_input_buffer_clears_last_event_before_mark(tmp_path: Path) -> None:

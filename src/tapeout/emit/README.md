@@ -47,7 +47,7 @@ Every node, graph value type and parameter struct used by the board needs a `cpp
 
 Generated boards do not need reflect-cpp. Tests that dump a registry do: [configure CMake](../../../CONTRIBUTING.md#build-and-test) or set `TAPEOUT_REFLECTCPP_INCLUDE` to the directory containing `rfl/field_names_t.hpp`.
 
-- For a shared library, use `-Wl,-exported_symbols_list,exports.list` on macOS or `-Wl,--version-script=exports.map` on ELF. With GCC 15 or 16 on macOS, also pass `-nodefaultexport` when linking to avoid exporting GCC runtime helpers. When supported, compile with `-fno-gnu-unique` so a library can unload. Look up `tapeout_board_v2` after loading.
+- For a shared library, use `-Wl,-exported_symbols_list,exports.list` on macOS or `-Wl,--version-script=exports.map` on ELF. With GCC 15 or 16 on macOS, also pass `-nodefaultexport` when linking to avoid exporting GCC runtime helpers. When supported, compile with `-fno-gnu-unique` so a library can unload. Look up `tapeout_board_v3` after loading.
 - For an ordinary link, pass `shared=False` and distinct board names. Compile the source from `emit_catalog(names)` once and link it with the boards. Find each descriptor by name in `tapeout_boards`.
 
 With Apple Clang and AddressSanitizer, compile shared objects with `-fsanitize-address-use-odr-indicator`. This lets ASan distinguish identically named descriptors in separate `RTLD_LOCAL` libraries.

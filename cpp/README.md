@@ -21,7 +21,7 @@ Bind once. Handles borrow the board and refer to live storage. Never run an inst
 
 A group propagates its selected inputs, not every pending mark. For example, running `{x, a}` leaves a mark on `b` pending. Writes change input storage immediately, so groups don't provide snapshot isolation. Include all inputs whose updates you need for a consistent result, or run `all`.
 
-The host checks scalar versus buffer and compares C++ RTTI names, so `Vec<5>` cannot bind a `Vec<3>` port. Names do not verify layout or guarantee compatibility across builds. Use the same value definitions and a compatible compiler ABI on both sides. Regenerate and rebuild boards and catalogs for `tapeout_board_v2`.
+The host checks scalar versus buffer and compares the element's C++ RTTI name, size and alignment. It rejects `Vec<5>` for a `Vec<3>` port and catches an added field if it changes the size. It can't detect reordered fields with the same size and alignment. Use the same value definitions and a compatible compiler ABI on both sides. Regenerate and rebuild boards and catalogs for `tapeout_board_v3`.
 
 - Use `input<tapeout::Unit>("tick").mark()` for a pulse. For each buffer update, call `values()` again on the input handle, fill the span and call `mark()`.
 - Read a scalar with `valid_ref()` (null when invalid), or `*output` for always-loadable types. `output_buffer<T>(name).values()` returns a read-only flat span.
@@ -52,6 +52,6 @@ List each such output once. On a template node the function supplies every dimen
 
 Native boards pass whole external tensors, gathers and node outputs directly to tensor inputs. `Out` keeps its own buffer. For trivially constructible, copyable and assignable elements, use `EphemeralOut` to let Tapeout reuse the buffer. One method must fill it or invalidate it on every call. See the [native tensor tests](../tests/emit/test_tensor_board.py) and [storage examples](../tests/emit/test_ephemeral_tensor.py).
 
-`board.name()`, `inputs()`, `outputs()` and `groups()` borrow the [C++20 descriptor](include/tapeout/board_abi.hpp). A port lists its registry type, C++ RTTI name, element count (zero for scalars) and whether the output is an event. Type arguments follow declaration order: a `Grid<Rows, Cols>` with three rows and five columns reports `Grid<3,5>` for both scalars and buffers. Creation and group errors throw `std::runtime_error`. Only the exported symbol names use C linkage.
+`board.name()`, `inputs()`, `outputs()` and `groups()` borrow the [C++20 descriptor](include/tapeout/board_abi.hpp). A port lists its registry type, C++ RTTI name, element size and alignment, element count (zero for scalars) and whether the output is an event. Type arguments follow declaration order: a `Grid<Rows, Cols>` with three rows and five columns reports `Grid<3,5>` for both scalars and buffers. Creation and group errors throw `std::runtime_error`. Only the exported symbol names use C linkage.
 
 See the [downstream CMake application](../tests/emit/test_cmake.py) and [library lifetime tests](../tests/emit/test_loader.py).

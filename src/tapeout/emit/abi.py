@@ -19,7 +19,7 @@ def _literal(text: str) -> str:
 
 
 def _symbol(name: str) -> str:
-    return f"tapeout_board_v2_{name.encode().hex()}"
+    return f"tapeout_board_v3_{name.encode().hex()}"
 
 
 def emit_catalog(names: Sequence[str]) -> str:
@@ -200,9 +200,10 @@ def _ports(render: Render, inputs: bool) -> list[str]:
         abi_type = format_abi_type(vt, render.types_by_name[vt.family])
         event = None if inputs else spec.output_events.get(key)
         is_event = "true" if event is not None else "false"
+        element = render.types[vt]
         table.append(
-            f"    {{{_literal(key)}, {_literal(abi_type)}, "
-            f"typeid({render.types[vt]}).name(), {count}, {is_event}}},"
+            f"    {{{_literal(key)}, {_literal(abi_type)}, typeid({element}).name(), "
+            f"sizeof({element}), alignof({element}), {count}, {is_event}}},"
         )
         value = render.value(ref) + ("[0]" if count and resolved.index is None else "")
         if inputs:
@@ -263,7 +264,7 @@ def _groups(render: Render) -> list[str]:
 def abi_files(render: Render, name: str, ns: str, shared: bool) -> dict[str, str]:
     spec = render.spec
     files = _configuration(render, ns)
-    symbol = "tapeout_board_v2" if shared else _symbol(name)
+    symbol = "tapeout_board_v3" if shared else _symbol(name)
     export = '[[gnu::visibility("default")]] ' if shared else ""
     lines = [
         '#include "board_layout.hpp"',

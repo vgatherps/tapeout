@@ -15,7 +15,7 @@
 namespace tapeout {
 
 // Handles and spans borrow the instance. Use the same provider types and ABI as the board;
-// matching RTTI names cannot check the layout of a C++ value.
+// matching names, sizes and alignments do not guarantee identical layouts.
 class Board {
 public:
     static Board load(const std::filesystem::path& path, std::string_view params = "[]");
@@ -104,33 +104,33 @@ public:
 
     template <ValueType T>
     Input<T> input(std::string_view name) {
-        auto i = port_index(inputs(), name, typeid(T).name(), false);
+        auto i = port_index<T>(inputs(), name, false);
         return Input<T>(api().input(board_.get(), i));
     }
     template <ValueType T>
     Output<T> output(std::string_view name) const {
-        auto i = port_index(outputs(), name, typeid(T).name(), false);
+        auto i = port_index<T>(outputs(), name, false);
         return Output<T>(bind_output(i, false).data);
     }
     template <ValueType T>
     EventView<Output<T>> event(std::string_view name) const {
-        auto i = port_index(outputs(), name, typeid(T).name(), false);
+        auto i = port_index<T>(outputs(), name, false);
         auto view = bind_output(i, true);
         return {Output<T>(view.data), view.fired};
     }
     template <ValueType T>
     InputBuffer<T> input_buffer(std::string_view name) {
-        auto i = port_index(inputs(), name, typeid(T).name(), true);
+        auto i = port_index<T>(inputs(), name, true);
         return {api().input(board_.get(), i), inputs()[i].count};
     }
     template <ValueType T>
     OutputBuffer<T> output_buffer(std::string_view name) const {
-        auto i = port_index(outputs(), name, typeid(T).name(), true);
+        auto i = port_index<T>(outputs(), name, true);
         return {bind_output(i, false).data, outputs()[i].count};
     }
     template <ValueType T>
     EventView<OutputBuffer<T>> event_buffer(std::string_view name) const {
-        auto i = port_index(outputs(), name, typeid(T).name(), true);
+        auto i = port_index<T>(outputs(), name, true);
         auto view = bind_output(i, true);
         return {OutputBuffer<T>(view.data, outputs()[i].count), view.fired};
     }
@@ -162,8 +162,12 @@ private:
     Board(Descriptor descriptor, std::string_view params);
     static Board from_catalog(std::span<const abi::Descriptor* const> catalog,
                               std::string_view name, std::string_view params);
+    template <ValueType T>
+    static std::size_t port_index(std::span<const abi::Port> ports, std::string_view name, bool buffer) {
+        return port_index(ports, name, typeid(T).name(), sizeof(T), alignof(T), buffer);
+    }
     static std::size_t port_index(std::span<const abi::Port> ports, std::string_view name,
-                                  std::string_view type, bool buffer);
+                                  std::string_view type, std::size_t size, std::size_t alignment, bool buffer);
 };
 
 }  // namespace tapeout
