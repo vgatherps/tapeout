@@ -7,7 +7,6 @@ from tapeout.sort.engine import (
     topological_sort_with_scheduler,
     validate_graph,
 )
-from tapeout.sort.guards import EventChains, PlanGuards
 from tapeout.sort.live_tracker import LiveVariableTracker
 from tapeout.sort.reachability import ReachabilityIndex, forward_closure, restrict_to
 from tapeout.sort.scheduler import (
@@ -42,7 +41,6 @@ __all__ = [
     "CutConfig",
     "CutContinuation",
     "EdgeId",
-    "EventChains",
     "EventHandler",
     "EventId",
     "ExecutionClass",
@@ -56,7 +54,6 @@ __all__ = [
     "NodeId",
     "NodeItem",
     "NodeType",
-    "PlanGuards",
     "PlanValidationError",
     "PlainNode",
     "ReachabilityIndex",

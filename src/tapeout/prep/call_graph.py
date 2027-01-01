@@ -25,16 +25,12 @@ class PreparedGraph:
     call_deps: Mapping[CallId, tuple[CallId, ...]]
     event_producers: Mapping[OutputRef, CallId]
     external_events: frozenset[ExternalRef]
-    trigger_group_seeds: Mapping[str, tuple[ExternalRef, ...]]
     external_handler_calls: Mapping[ExternalRef, CallId]
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "call_deps", MappingProxyType(dict(self.call_deps)))
         object.__setattr__(
             self, "event_producers", MappingProxyType(dict(self.event_producers))
-        )
-        object.__setattr__(
-            self, "trigger_group_seeds", MappingProxyType(dict(self.trigger_group_seeds))
         )
         object.__setattr__(
             self,
@@ -479,8 +475,8 @@ def _collect_external_events(
     validated: ValidatedGraph,
     access_table: AccessTable,
     external_handler_calls: Mapping[ExternalRef, CallId],
-) -> tuple[frozenset[ExternalRef], dict[str, tuple[ExternalRef, ...]]]:
-    """Phase 5: Collect all referenced external events and trigger-group seeds."""
+) -> frozenset[ExternalRef]:
+    """Phase 5: Collect all referenced external events."""
     external_events: set[ExternalRef] = set(external_handler_calls)
     for call in access_table:
         if isinstance(call.trigger_event, ExternalRef):
@@ -489,13 +485,10 @@ def _collect_external_events(
         if isinstance(out_decl.ref, EventRef) and isinstance(out_decl.ref.trigger, ExternalRef):
             external_events.add(out_decl.ref.trigger)
 
-    trigger_group_seeds: dict[str, tuple[ExternalRef, ...]] = {}
-    for group_name, ext_names in validated.snapshot.trigger_groups:
-        seeds = tuple(ExternalRef(ext_name) for ext_name in ext_names)
-        trigger_group_seeds[group_name] = seeds
-        external_events.update(seeds)
+    for _, ext_names in validated.snapshot.trigger_groups:
+        external_events.update(ExternalRef(name) for name in ext_names)
 
-    return frozenset(external_events), trigger_group_seeds
+    return frozenset(external_events)
 
 
 def build_access_table_and_call_graph(validated: ValidatedGraph) -> PreparedGraph:
@@ -515,16 +508,12 @@ def build_access_table_and_call_graph(validated: ValidatedGraph) -> PreparedGrap
         external_handler_calls,
         ext_decl_order,
     )
-    external_events, trigger_group_seeds = _collect_external_events(
-        validated, access_table, external_handler_calls
-    )
 
     return PreparedGraph(
         validated=validated,
         access_table=access_table,
         call_deps=call_deps,
         event_producers=event_producers,
-        external_events=external_events,
-        trigger_group_seeds=trigger_group_seeds,
+        external_events=_collect_external_events(validated, access_table, external_handler_calls),
         external_handler_calls=external_handler_calls,
     )

@@ -10,14 +10,6 @@ from tapeout.types.edge import (
 )
 from tapeout.types.lazy_bag import LazyBag
 from tapeout.types.links import Event, External, Value
-from tapeout.types.params import (
-    check_bounds,
-    check_non_empty,
-    coerce_tensor_param,
-    float_to_wire,
-    validate_nested_lengths,
-    wire_to_float,
-)
 from tapeout.types.scalar import (
     EventScalarFactory,
     ExternalFactory,
@@ -55,16 +47,10 @@ __all__ = [
     "Tensor2D",
     "Value",
     "ViewAccessor",
-    "check_bounds",
-    "check_non_empty",
-    "coerce_tensor_param",
     "compute_output_shape",
     "ensure_same_graph",
     "event_scalar",
-    "float_to_wire",
     "normalize_indices",
     "order",
     "output_scalar",
-    "validate_nested_lengths",
-    "wire_to_float",
 ]

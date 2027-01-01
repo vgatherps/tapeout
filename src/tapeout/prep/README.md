@@ -77,6 +77,9 @@ then records the [mapped ports](../registry/mapping.py) in `ValidatedGraph.node_
 Two calls of the same node can map different inputs or use different shapes.
 See the [mapping errors](../../../tests/prep/test_mapping.py).
 
+`PreparedGraph.external_events` includes inputs named only in a trigger group.
+Read the group names and members from `prepared.validated.snapshot.trigger_groups`.
+
 `NodeCall.output_shapes` records the result for every output with a
 [shape function](../codegen/README.md#tensor-output-shapes). Prep checks those shapes
 without importing the functions. It rejects missing entries and entries for other ports.

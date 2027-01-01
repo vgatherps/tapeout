@@ -109,7 +109,16 @@ def test_real_generated_pipeline_and_no_legacy_edge_aliases(tmp_path: Path) -> N
     assert dict(live_prep.call_deps) == dict(wire_prep.call_deps)
     assert dict(live_prep.event_producers) == dict(wire_prep.event_producers)
     assert live_prep.external_events == wire_prep.external_events
-    assert live_prep.trigger_group_seeds == {"ticks": (ExternalRef("tick"),)}
+
+
+def test_trigger_group_keeps_an_external_with_no_handler(tmp_path: Path) -> None:
+    m = import_generated_basic_module(tmp_path)
+    with Graph() as g:
+        tick = m.Unit.external("tick")
+        g.add_trigger_group("ticks", [tick])
+
+    prepared = prepare_graph(g, load_registry(BASIC_REGISTRY_PATH))
+    assert ExternalRef("tick") in prepared.external_events
 
 
 def test_vecsum_gather_duplicate_x_upstream_reads_vs_pruned_ir() -> None:

@@ -199,7 +199,6 @@ register pressure, opaque clobbers, and clean zero-spill cut boundaries in stric
 | --- | --- |
 | `types.py` | Immutable plan items (`slots=True`), `ExecutionGraph`, `ExecutionHints`, `ExecutionPlan` |
 | `validation.py` | Independent single-pass R1–R5 plan verifier (`validate_plan`) |
-| `guards.py` | Event-chain lineage (`EventChains`) and guard bitset computation (`PlanGuards`) |
 | `reachability.py` | Reachability queries (`ReachabilityIndex`, `forward_closure`, `restrict_to`) |
 | `_event_index.py` | `sortedcontainers`-backed `_FramePathIndex` (frame tree, path trie, closed-path cache) |
 | `live_tracker.py` | Single-writer refcounted `LiveVariableTracker` (register-live vs. storage-frontier + O(1) dirty notifications) |

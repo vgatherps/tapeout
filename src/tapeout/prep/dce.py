@@ -101,8 +101,5 @@ def eliminate_dead_nodes(
         resolved_nttp_args={
             nid: args for nid, args in validated.resolved_nttp_args.items() if nid in live
         },
-        resolved_port_types={
-            key: vt for key, vt in validated.resolved_port_types.items() if key[0] in live
-        },
         external_types=validated.external_types,
     )

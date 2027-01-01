@@ -163,8 +163,6 @@ using nttp_params_of = typename CppType<T>::nttp_params;
               Header, \
               ::std::tuple<::std::remove_cv_t<decltype(TapeoutArgs)>...> \
               __VA_OPT__(,) __VA_ARGS__> { \
-        template <auto... _ToArgs> \
-        using rebind = Template<_ToArgs...>; \
         static constexpr auto nttp_values = ::std::tuple{TapeoutArgs...}; \
     }
 
