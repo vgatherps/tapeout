@@ -93,7 +93,7 @@ orders the copies after the writer of `x`. See the
 [allocation tests](../../../tests/gather/test_gather_plan.py).
 
 The planner still lists one copy per slot. The [compiler](../compile/README.md)
-combines consecutive copies from one input or node output before sorting.
+combines copies at fixed steps from one input or node output before sorting.
 
 ## Post-DCE Graph Adapter (`HasNodes`, Zero `prep` Coupling)
 

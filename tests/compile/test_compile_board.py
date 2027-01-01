@@ -232,6 +232,44 @@ def test_hstack_slice_only_fires_for_its_input(tmp_path: Path) -> None:
         assert board.event("alert") == (12, True)
 
 
+def test_vstack_rows_and_transposed_gather_copy_with_steps(tmp_path: Path) -> None:
+    m = import_generated_basic_module(tmp_path)
+    with Graph() as g:
+        rows = [m.F64.external_tensor(f"r{i}", (4,)) for i in range(3)]
+        x = m.F64.external_tensor("x", (2, 3))
+        g.add_output("rows", Tensor.vstack(rows))
+        g.add_output("transpose", Tensor.from_2d([[x[c, r] for c in range(2)] for r in range(3)]))
+        g.add_output("reverse", Tensor.from_1d([rows[1][i] for i in reversed(range(4))]))
+        g.add_trigger_group("middle", [rows[1]])
+
+    with run_board(tmp_path, g, load_registry_schema(REGISTRY_PATH)) as board:
+        board.set(r0=[1, 2, 3, 4], r1=[5, 6, 7, 8], r2=[9, 10, 11, 12], x=[1, 2, 3, 4, 5, 6])
+        board.call()
+        assert board.get("rows") == [1, 5, 9, 2, 6, 10, 3, 7, 11, 4, 8, 12]
+        assert board.get("transpose") == [1, 3, 5, 2, 4, 6]
+        assert board.get("reverse") == [8, 7, 6, 5]
+        board.set(r0=[0, 0, 0, 0], r1=[13, 14, 15, 16], x=[6, 5, 4, 3, 2, 1])
+        board.call("middle")
+        assert board.get("rows") == [1, 13, 9, 2, 14, 10, 3, 15, 11, 4, 16, 12]
+        assert board.get("reverse") == [16, 15, 14, 13]
+        board.call()
+        assert board.get("transpose") == [6, 4, 2, 5, 3, 1]
+
+
+def test_vstack_rows_lower_to_one_copy_each(tmp_path: Path) -> None:
+    m = import_generated_basic_module(tmp_path)
+    with Graph() as g:
+        rows = [m.F64.external_tensor(f"r{i}", (4,)) for i in range(3)]
+        g.add_output("rows", Tensor.vstack(rows))
+
+    spec = lower_board(g, load_registry_schema(REGISTRY_PATH))
+    dest = spec.outputs["rows"].base
+    copies = [call for call in spec.calls.values() if isinstance(call, Copy)]
+    assert len(copies) == 3
+    for i in range(3):
+        assert Copy(Ref(ExternalRef(f"r{i}"), 0), Ref(dest, i), count=4, target_stride=3) in copies
+
+
 def test_gather_keeps_placed_output_between_adjacent_source_elements(tmp_path: Path) -> None:
     m = import_generated_basic_module(tmp_path)
     with Graph() as g:
