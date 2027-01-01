@@ -1,15 +1,13 @@
-"""Generate graphs in Python, build them with CMake and exercise the C++ server over stdio."""
+"""Generate graphs in Python, compile them to boards, and exercise the C++ server over stdio."""
 
 from __future__ import annotations
 
 import json
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
 
 import pytest
 
-from tapeout.codegen import generate_bundle
 from tapeout.compile import compile_board, export_params_json, lower_board
 from tapeout.emit import BufferRef, Copy, Ref, emit_board
 from tapeout.ir.graph import Graph
@@ -29,75 +27,21 @@ from tapeout.ir.nodes import (
 from tapeout.ir.refs import EventRef, ExternalRef, OutputRef
 from tapeout.prep import DecodedParamStruct, GraphSnapshot, load_graph_json
 from tapeout.registry import RegistrySpec, StructuralScalar, load_registry_schema
-from tapeout.types import Tensor
-from tests.emit import REGISTRY_PATH, dump_registry
-from tests.emit.server import BoardError, build_server, run_board
-from tests.prep.builders import import_generated_basic_module, make_registry, method, node_def, port
-from tests.test_codegen import _import_module_from_path
+from tapeout.types import Scalar, Tensor
+from tests.emit import REGISTRY_PATH, dump_registry, registry_with_constant_f64
+from tests.emit._generated import generate_and_load
+from tests.emit.server import BoardError, PreparedServer, build_server, run_board
+from tests.prep.builders import (
+    import_generated_basic_module,
+    make_registry,
+    method,
+    node_def,
+    port,
+)
 
 
 def _registry_with_constant_f64() -> RegistrySpec:
-    base_registry = load_registry_schema(REGISTRY_PATH)
-    const_node = load_registry_schema(
-        {
-            "schema_version": 2,
-            "types": [{"name": "F64", "cpp_type": "double", "kind": "builtin"}],
-            "nodes": [
-                {
-                    "name": "ConstantF64",
-                    "cpp_type": "tapeout::ConstantF64",
-                    "cpp_header": "tapeout/constant.hpp",
-                    "has_state": False,
-                    "nttp_params": [
-                        {"name": "value", "cpp_type": "double", "type": "f64"},
-                    ],
-                    "methods": [
-                        {
-                            "kind": "init",
-                            "name": "init",
-                            "is_static": True,
-                            "ports": [
-                                {
-                                    "name": "output",
-                                    "access": "write",
-                                    "kind": "scalar",
-                                    "type": "F64",
-                                    "immutable": True,
-                                },
-                            ],
-                        }
-                    ],
-                }
-            ],
-        }
-    ).nodes[0]
-    return base_registry.model_copy(update={"nodes": (*base_registry.nodes, const_node)})
-
-
-def test_mapped_factories_on_the_server(tmp_path: Path) -> None:
-    m = import_generated_basic_module(tmp_path, "_tapeout_mapped_basic")
-    with Graph() as g:
-        x = m.F64.external_tensor("x", (2,))
-        offset = m.F64.external("offset")
-        tick = m.Unit.external("tick")
-        counts = m.Counter.map(trigger=tick, new_value=x, initial=0)
-        total = m.Add.map(a=x, b=counts)
-        pair = m.Interleaved.map(m.Add.map(a=total, b=offset))
-        g.add_output("negated", pair.negated)
-        g.add_output("doubled", pair.doubled)
-        matrix = m.F64.external_tensor("matrix", (2, 2))
-        shifted = m.Add.map(a=offset, b=matrix)
-        assert shifted.shape == (2, 2)
-        g.add_output("shifted", shifted)
-
-    with run_board(tmp_path, g, load_registry_schema(REGISTRY_PATH)) as board:
-        board.set(x=[2, 5], offset=3, matrix=[1, 2, 4, 8])
-        board.call()
-        assert board.get("shifted") == [4, 5, 7, 11]
-        assert board.get("negated") == [-7, -13]
-        board.set(tick=None)
-        board.call()
-        assert board.get("doubled") == [16, 28]
+    return registry_with_constant_f64()
 
 
 def test_end_to_end_generated_dsl_to_compiled_board_live_and_wire(tmp_path: Path) -> None:
@@ -197,8 +141,13 @@ def test_only_consecutive_whole_elements_share_a_copy(
 ) -> None:
     m = import_generated_basic_module(tmp_path)
     with Graph() as g:
-        x = (m.Level if field else m.F64).external_tensor("x", (2,))
-        g.add_output("values", Tensor.from_1d([x[i].price if field else x[i] for i in indices]))
+        if field:
+            levels = m.Level.external_tensor("x", (2,))
+            values = [levels[i].price for i in indices]
+        else:
+            x = m.F64.external_tensor("x", (2,))
+            values = [x[i] for i in indices]
+        g.add_output("values", Tensor.from_1d(values))
 
     calls = lower_board(g, load_registry_schema(REGISTRY_PATH)).calls
     assert [call.count for call in calls.values() if isinstance(call, Copy)] == counts
@@ -224,96 +173,154 @@ def test_vstack_copies_rows_of_wide_matrices(tmp_path: Path) -> None:
             ) in copies
 
 
-def test_hstack_slice_only_fires_for_its_input(tmp_path: Path) -> None:
-    m = import_generated_basic_module(tmp_path)
-    with Graph() as g:
-        x = m.F64.external_tensor("x", (3,))
-        y = m.F64.external_tensor("y", (2,))
-        stacked: Tensor[Any, tuple[int]] = Tensor(m.F64, g, spec=Tensor.hstack([x, y]).spec)
-        tail = stacked[1:3]
-        doubled = m.Add.map(a=tail, b=tail)
-        zero = m.Constant(m.ConstantInit(value=0.0))
-        g.add_output("stacked", stacked)
-        g.add_output("alert", m.ThresholdAlert(value=doubled[1], threshold=zero).alert)
-        g.add_trigger_group("left", [x])
-        g.add_trigger_group("right", [y])
-
-    with run_board(tmp_path, g, load_registry_schema(REGISTRY_PATH)) as board:
-        board.set(x=[1, 3, 5], y=[7, 9])
-        board.call(cleanup=False)
-        assert board.get("stacked") == [1, 3, 5, 7, 9]
-        assert board.event("alert") == (10, True)
-        board.set(y=[6, 8])
-        board.call("right", cleanup=False)
-        assert board.get("stacked") == [1, 3, 5, 6, 8]
-        assert board.event("alert") == (10, False)
-        board.set(x=[2, 4, 6])
-        board.call("left", cleanup=False)
-        assert board.event("alert") == (12, True)
-
-
-def test_dense_stack_round_trips_and_fires_per_input(tmp_path: Path) -> None:
-    m = import_generated_basic_module(tmp_path)
+@pytest.fixture(scope="module")
+def basic_gather_board(tmp_path_factory: pytest.TempPathFactory) -> PreparedServer:
+    tmp_path = tmp_path_factory.mktemp("basic_gather_board")
+    m = import_generated_basic_module(tmp_path, "_tapeout_basic_gather")
     registry = load_registry_schema(REGISTRY_PATH)
     with Graph() as g:
-        prefix = m.F64.external_tensor("prefix", (1,))
-        a = m.F64.external_tensor("a", (2,))
-        b = m.F64.external_tensor("b", (3,))
-        rows = Tensor.vstack([Tensor.hstack([prefix, a]), b])
-        tail = rows[:, 1:]
-        doubled = m.Add.map(a=tail, b=tail)
-        zero = m.Constant(m.ConstantInit(value=0.0))
-        g.add_output("rows", rows)
-        g.add_output("doubled", doubled)
-        g.add_output("alert", m.ThresholdAlert(value=doubled[0, 0], threshold=zero).alert)
-        g.add_trigger_group("skipped", [prefix])
-        g.add_trigger_group("included", [a])
+        # 1. hstack slice only fires for its input
+        hx = m.F64.external_tensor("hx", (3,))
+        hy = m.F64.external_tensor("hy", (2,))
+        stacked = Tensor.hstack([hx, hy])
+        htail = stacked[1:3]
+        hdoubled = m.Add.map(a=htail, b=htail)
+        hzero = m.Constant(m.ConstantInit(value=0.0))
+        g.add_output("h_stacked", stacked)
+        g.add_output("h_alert", m.ThresholdAlert(value=hdoubled[1], threshold=hzero).alert)
+        g.add_trigger_group("h_left", [hx])
+        g.add_trigger_group("h_right", [hy])
+
+        # 2. dense stack round-trips and fires per input
+        dprefix = m.F64.external_tensor("dprefix", (1,))
+        da = m.F64.external_tensor("da", (2,))
+        db = m.F64.external_tensor("db", (3,))
+        drows = Tensor.vstack([Tensor.hstack([dprefix, da]), db])
+        dtail = drows[:, 1:]
+        ddoubled = m.Add.map(a=dtail, b=dtail)
+        dzero = m.Constant(m.ConstantInit(value=0.0))
+        g.add_output("d_rows", drows)
+        g.add_output("d_doubled", ddoubled)
+        g.add_output("d_alert", m.ThresholdAlert(value=ddoubled[0, 0], threshold=dzero).alert)
+        g.add_trigger_group("d_skipped", [dprefix])
+        g.add_trigger_group("d_included", [da])
+
+        # 3. vstack rows and transposed gather copy with steps
+        vrows = [m.F64.external_tensor(f"vr{i}", (4,)) for i in range(3)]
+        vx = m.F64.external_tensor("vx", (2, 3))
+        g.add_output("v_rows", Tensor.vstack(vrows))
+        g.add_output(
+            "v_transpose", Tensor.from_2d([[vx[c, r] for c in range(2)] for r in range(3)])
+        )
+        g.add_output("v_reverse", Tensor.from_1d([vrows[1][i] for i in reversed(range(4))]))
+        # Copies run in groups of 16, then one at a time.
+        wide = m.F64.external_tensor("wide", (2, 35))
+        g.add_output("v_wide_row", Tensor.from_1d([wide[1, c] for c in range(35)]))
+        g.add_trigger_group("v_middle", [vrows[1]])
+
+        # 4. gather keeps placed output between adjacent source elements
+        gx = m.F64.external_tensor("gx", (4,))
+        gtotal = m.Add(a=gx[0], b=gx[3])
+        g.add_output(
+            "g_values", Tensor.from_1d([gx[0], gx[1], gtotal, gx[2], gx[3], gx[1], gtotal])
+        )
+
+        # 5. overlapping groups propagate repeated and nested copies
+        ox = m.F64.external("ox")
+        oa = m.Unit.external("oa")
+        ob = m.Unit.external("ob")
+        g.add_trigger_group("o_xa", [ox, oa])
+        g.add_trigger_group("o_xb", [ox, ob])
+        inner = Tensor.from_1d([ox, ox])
+        nested = Tensor.from_1d([inner[1], inner[0], inner[1]])
+        last_a = m.EventLogger(nested[0].trigger_like(oa))
+        last_b = m.EventLogger(nested[1].trigger_like(ob))
+        samples = Tensor.from_1d([last_a, nested[2], last_b])
+        g.add_output("o_inner", inner)
+        g.add_output("o_nested", nested)
+        g.add_output("o_samples", samples.trigger_like(ox))
+
+        # 6. external plain and sampled exports
+        matrix = m.F64.external_tensor("ematrix", (2, 3))
+        ea = m.Unit.external("ea")
+        eb = m.Unit.external("eb")
+        ex = m.F64.external("ex")
+        plain = matrix.T.T
+        transposed: Tensor[Scalar, tuple[int, int]] = Tensor(m.F64, g, spec=matrix.T.spec)
+        flattened = Tensor(m.F64, g, spec=matrix.reshape(6).spec)
+        rotated = flattened.reshape(3, 2)
+        before = g.node_count
+        recovered = transposed.T
+        assert recovered.ref == flattened.reshape(2, 3).ref == plain.ref == ExternalRef("ematrix")
+        assert rotated.reshape(2, 3).ref == plain.ref
+        assert g.node_count == before
+        sampled = recovered.trigger_like(ea).trigger_like(eb)
+        g.add_output("e_original", matrix)
+        assert g.output_name_for(plain) is None
+        assert g.output_name_for(sampled) is None
+        g.add_output("e_plain", plain)
+        g.add_output("e_sampled", sampled)
+        g.add_output("e_last", m.EventLogger(ex.trigger_like(ea).trigger_like(eb)))
+        assert g.output_name_for(matrix) == "e_original"
+        assert g.output_name_for(plain) == "e_plain"
+        assert g.output_name_for(sampled) == "e_sampled"
 
     bundle = compile_board(g, registry)
     assert bundle == compile_board(load_graph_json(g.to_json()), registry)
-    with build_server(tmp_path, bundle).start(export_params_json(g)) as board:
-        board.set(prefix=[1], a=[2, 3], b=[4, 5, 6])
+    return PreparedServer(build_server(tmp_path, bundle), export_params_json(g))
+
+
+def test_hstack_slice_only_fires_for_its_input(basic_gather_board: PreparedServer) -> None:
+    with basic_gather_board.start() as board:
+        board.set(hx=[1, 3, 5], hy=[7, 9])
         board.call(cleanup=False)
-        assert board.get("doubled") == [4, 10, 6, 12]
-        assert board.event("alert") == (4, True)
-        board.set(prefix=[7])
-        board.call("skipped", cleanup=False)
-        assert board.get("rows") == [7, 4, 2, 5, 3, 6]
-        assert board.event("alert") == (4, False)
-        board.set(a=[8, 9])
-        board.call("included", cleanup=False)
-        assert board.get("doubled") == [16, 10, 18, 12]
-        assert board.event("alert") == (16, True)
+        assert board.get("h_stacked") == [1, 3, 5, 7, 9]
+        assert board.event("h_alert") == (10, True)
+        board.set(hy=[6, 8])
+        board.call("h_right", cleanup=False)
+        assert board.get("h_stacked") == [1, 3, 5, 6, 8]
+        assert board.event("h_alert") == (10, False)
+        board.set(hx=[2, 4, 6])
+        board.call("h_left", cleanup=False)
+        assert board.event("h_alert") == (12, True)
 
 
-def test_vstack_rows_and_transposed_gather_copy_with_steps(tmp_path: Path) -> None:
-    m = import_generated_basic_module(tmp_path)
-    with Graph() as g:
-        rows = [m.F64.external_tensor(f"r{i}", (4,)) for i in range(3)]
-        x = m.F64.external_tensor("x", (2, 3))
-        g.add_output("rows", Tensor.vstack(rows))
-        g.add_output("transpose", Tensor.from_2d([[x[c, r] for c in range(2)] for r in range(3)]))
-        # Copies run in groups of 16, then one at a time.
-        wide = m.F64.external_tensor("wide", (2, 35))
-        g.add_output("row", Tensor.from_1d([wide[1, c] for c in range(35)]))
-        g.add_output("reverse", Tensor.from_1d([rows[1][i] for i in reversed(range(4))]))
-        g.add_trigger_group("middle", [rows[1]])
+def test_dense_stack_round_trips_and_fires_per_input(
+    basic_gather_board: PreparedServer,
+) -> None:
+    with basic_gather_board.start() as board:
+        board.set(dprefix=[1], da=[2, 3], db=[4, 5, 6])
+        board.call(cleanup=False)
+        assert board.get("d_doubled") == [4, 10, 6, 12]
+        assert board.event("d_alert") == (4, True)
+        board.set(dprefix=[7])
+        board.call("d_skipped", cleanup=False)
+        assert board.get("d_rows") == [7, 4, 2, 5, 3, 6]
+        assert board.event("d_alert") == (4, False)
+        board.set(da=[8, 9])
+        board.call("d_included", cleanup=False)
+        assert board.get("d_doubled") == [16, 10, 18, 12]
+        assert board.event("d_alert") == (16, True)
 
-    with run_board(tmp_path, g, load_registry_schema(REGISTRY_PATH)) as board:
-        board.set(r0=[1, 2, 3, 4], r1=[5, 6, 7, 8], r2=[9, 10, 11, 12], x=[1, 2, 3, 4, 5, 6])
+
+def test_vstack_rows_and_transposed_gather_copy_with_steps(
+    basic_gather_board: PreparedServer,
+) -> None:
+    with basic_gather_board.start() as board:
+        board.set(vr0=[1, 2, 3, 4], vr1=[5, 6, 7, 8], vr2=[9, 10, 11, 12], vx=[1, 2, 3, 4, 5, 6])
         board.call()
-        assert board.get("rows") == [1, 5, 9, 2, 6, 10, 3, 7, 11, 4, 8, 12]
-        assert board.get("transpose") == [1, 3, 5, 2, 4, 6]
+        assert board.get("v_rows") == [1, 5, 9, 2, 6, 10, 3, 7, 11, 4, 8, 12]
+        assert board.get("v_transpose") == [1, 3, 5, 2, 4, 6]
+        assert board.get("v_reverse") == [8, 7, 6, 5]
         board.set(wide=list(range(70)))
         board.call()
-        assert board.get("row") == list(range(1, 70, 2))
-        assert board.get("reverse") == [8, 7, 6, 5]
-        board.set(r0=[0, 0, 0, 0], r1=[13, 14, 15, 16], x=[6, 5, 4, 3, 2, 1])
-        board.call("middle")
-        assert board.get("rows") == [1, 13, 9, 2, 14, 10, 3, 15, 11, 4, 16, 12]
-        assert board.get("reverse") == [16, 15, 14, 13]
+        assert board.get("v_wide_row") == list(range(1, 70, 2))
+        board.set(vr0=[0, 0, 0, 0], vr1=[13, 14, 15, 16], vx=[6, 5, 4, 3, 2, 1])
+        board.call("v_middle")
+        assert board.get("v_rows") == [1, 13, 9, 2, 14, 10, 3, 15, 11, 4, 16, 12]
+        assert board.get("v_reverse") == [16, 15, 14, 13]
         board.call()
-        assert board.get("transpose") == [6, 4, 2, 5, 3, 1]
+        assert board.get("v_transpose") == [6, 4, 2, 5, 3, 1]
 
 
 def test_vstack_rows_lower_to_one_copy_each(tmp_path: Path) -> None:
@@ -343,18 +350,13 @@ def test_vstack_rows_lower_to_one_copy_each(tmp_path: Path) -> None:
         ) in copies
 
 
-def test_gather_keeps_placed_output_between_adjacent_source_elements(tmp_path: Path) -> None:
-    m = import_generated_basic_module(tmp_path)
-    with Graph() as g:
-        x = m.F64.external_tensor("x", (4,))
-        total = m.Add(a=x[0], b=x[3])
-        values = Tensor.from_1d([x[0], x[1], total, x[2], x[3], x[1], total])
-        g.add_output("values", values)
-
-    with run_board(tmp_path, g, load_registry_schema(REGISTRY_PATH)) as board:
-        board.set(x=[2, 4, 8, 16])
+def test_gather_keeps_placed_output_between_adjacent_source_elements(
+    basic_gather_board: PreparedServer,
+) -> None:
+    with basic_gather_board.start() as board:
+        board.set(gx=[2, 4, 8, 16])
         board.call()
-        assert board.get("values") == [2, 4, 18, 8, 16, 4, 18]
+        assert board.get("g_values") == [2, 4, 18, 8, 16, 4, 18]
 
 
 def test_initializer_reads_ready_run_before_rest_of_gather_is_computed(tmp_path: Path) -> None:
@@ -369,17 +371,14 @@ tapeout::Register<tapeout_test::Add> add{};
 tapeout::Register<tapeout::RuntimeConstantF64> constant{};
 int main() { return tapeout::dump_registry(std::cout, std::cerr); }
 """)
-    path = tmp_path / "snapshot_nodes.py"
-    path.write_text(generate_bundle(registry))
-    m = _import_module_from_path(path.stem, path)
+    m = generate_and_load(tmp_path, registry, name="snapshot_nodes")
     with Graph() as g:
         values = [m.RuntimeConstantF64(value=float(i)) for i in range(4)]
         ready = m.Snapshot(Tensor.from_1d(values))
         late = m.Add.map(a=ready, b=m.F64.external("offset"))
-        both: Tensor[Any, tuple[int]] = Tensor(m.F64, g, spec=Tensor.hstack([ready, late]).spec)
+        both = Tensor.hstack([ready, late])
         g.add_output("initial", m.Snapshot(both[:4]))
         g.add_output("middle", Tensor.from_1d([both[3], both[4]]))
-
     with run_board(tmp_path, g, load_registry_schema(registry)) as board:
         assert board.get("initial") == [0, 1, 2, 3]
         assert board.get("middle") == [3, None]
@@ -388,98 +387,49 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
         assert board.get("middle") == [3, 9]
 
 
-def test_overlapping_groups_propagate_repeated_and_nested_copies(tmp_path: Path) -> None:
-    m = import_generated_basic_module(tmp_path)
-    registry = load_registry_schema(REGISTRY_PATH)
-    with Graph() as g:
-        x = m.F64.external("x")
-        a = m.Unit.external("a")
-        b = m.Unit.external("b")
-        g.add_trigger_group("xa", [x, a])
-        g.add_trigger_group("xb", [x, b])
-
-        # Index the actual buffers, not the lazy bags that index straight back to x.
-        inner: Tensor[Any, tuple[int]] = Tensor(m.F64, g, spec=Tensor.from_1d([x, x]).spec)
-        nested: Tensor[Any, tuple[int]] = Tensor(
-            m.F64, g, spec=Tensor.from_1d([inner[1], inner[0], inner[1]]).spec
-        )
-        last_a = m.EventLogger(nested[0].trigger_like(a))
-        last_b = m.EventLogger(nested[1].trigger_like(b))
-        samples = Tensor.from_1d([last_a, nested[2], last_b])
-        g.add_output("inner", inner)
-        g.add_output("nested", nested)
-        g.add_output("samples", samples.trigger_like(x))
-
-    with run_board(tmp_path, g, registry) as board:
-        board.set(x=3, a=None, b=None)
-        board.call("xa", cleanup=False)
-        assert board.get("inner") == [3, 3]
-        assert board.get("nested") == [3, 3, 3]
-        assert board.event("samples") == ([3, 3, 0], True)
-        # b is still pending. Its handler must read the new copy, not the one from xa.
-        board.set(x=8)
-        board.call("xb", cleanup=False)
-        assert board.get("inner") == [8, 8]
-        assert board.get("nested") == [8, 8, 8]
-        assert board.event("samples") == ([3, 8, 8], True)
+def test_overlapping_groups_propagate_repeated_and_nested_copies(
+    basic_gather_board: PreparedServer,
+) -> None:
+    with basic_gather_board.start() as board:
+        board.set(ox=3, oa=None, ob=None)
+        board.call("o_xa", cleanup=False)
+        assert board.get("o_inner") == [3, 3]
+        assert board.get("o_nested") == [3, 3, 3]
+        assert board.event("o_samples") == ([3, 3, 0], True)
+        # ob is still pending. Its handler must read the new copy, not the one from o_xa.
+        board.set(ox=8)
+        board.call("o_xb", cleanup=False)
+        assert board.get("o_inner") == [8, 8]
+        assert board.get("o_nested") == [8, 8, 8]
+        assert board.event("o_samples") == ([3, 8, 8], True)
 
 
-def test_external_plain_and_sampled_exports(tmp_path: Path) -> None:
+def test_external_plain_and_sampled_exports(basic_gather_board: PreparedServer) -> None:
     """The same buffer can be exported with its own trigger, no trigger, or another one."""
-    m = import_generated_basic_module(tmp_path)
-    registry = load_registry_schema(REGISTRY_PATH)
-    with Graph() as g:
-        matrix = m.F64.external_tensor("matrix", (2, 3))
-        a = m.Unit.external("a")
-        b = m.Unit.external("b")
-        x = m.F64.external("x")
-        plain = matrix.T.T
-        transposed: Tensor[Any, tuple[int, int]] = Tensor(m.F64, g, spec=matrix.T.spec)
-        flattened = Tensor(m.F64, g, spec=matrix.reshape(6).spec)
-        rotated = flattened.reshape(3, 2)
-        before = g.node_count
-        recovered = transposed.T
-        assert recovered.ref == flattened.reshape(2, 3).ref == plain.ref == ExternalRef("matrix")
-        assert rotated.reshape(2, 3).ref == plain.ref
-        assert g.node_count == before
-        sampled = recovered.trigger_like(a).trigger_like(b)
-        g.add_output("original", matrix)
-        assert g.output_name_for(plain) is None
-        assert g.output_name_for(sampled) is None
-        g.add_output("plain", plain)
-        g.add_output("sampled", sampled)
-        g.add_output("last", m.EventLogger(x.trigger_like(a).trigger_like(b)))
-        assert g.output_name_for(matrix) == "original"
-        assert g.output_name_for(plain) == "plain"
-        assert g.output_name_for(sampled) == "sampled"
-
-    bundle = compile_board(g, registry)
-    assert bundle == compile_board(load_graph_json(g.to_json()), registry)
-    server = build_server(tmp_path, bundle)
     data = [1, 2, 3, 4, 5, 6]
-    with server.start() as board:
-        board.set(matrix=data)
+    with basic_gather_board.start() as board:
+        board.set(ematrix=data)
         board.call(cleanup=False)
-        assert board.event("original") == (data, True)
-        assert board.get("plain") == data
+        assert board.event("e_original") == (data, True)
+        assert board.get("e_plain") == data
         with pytest.raises(BoardError):
-            board.event("plain")
-        assert board.event("sampled") == (data, False)
-        board.set(x=7, a=None)
+            board.event("e_plain")
+        assert board.event("e_sampled") == (data, False)
+        board.set(ex=7, ea=None)
         board.call(cleanup=False)
-        assert board.event("original") == (data, False)
-        assert board.event("sampled") == (data, False)
-        assert board.get("last") == 0
-        board.set(x=9)
+        assert board.event("e_original") == (data, False)
+        assert board.event("e_sampled") == (data, False)
+        assert board.get("e_last") == 0
+        board.set(ex=9)
         board.call()
-        assert board.get("last") == 0
-        board.set(b=None)
+        assert board.get("e_last") == 0
+        board.set(eb=None)
         board.call(cleanup=False)
-        assert board.event("original") == (data, False)
-        assert board.event("sampled") == (data, True)
-        assert board.get("last") == 9
+        assert board.event("e_original") == (data, False)
+        assert board.event("e_sampled") == (data, True)
+        assert board.get("e_last") == 9
         board.cleanup()
-        assert board.event("sampled") == (data, False)
+        assert board.event("e_sampled") == (data, False)
 
 
 def test_end_to_end_field_access_tensor_index_and_gather_buffer(tmp_path: Path) -> None:

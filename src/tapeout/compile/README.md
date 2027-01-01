@@ -41,7 +41,7 @@ Registered `ConstOut` nodes (such as `tapeout::ConstantF64` and `tapeout::Consta
 Use `ListIn<double, "values">` to read unrelated scalars without gathering them into a vector. For example, `ListSum(values=[a, x[1], book.price, a])` reads `a` twice. The [list tests](../../../tests/emit/test_list_board.py) also cover empty lists and event handlers.
 
 `ConcatTensors(tensors=[x, m[:, 1]])` reads a vector and a matrix column in place.
-Each member of a [tensor list](../../../tests/emit/test_tensor_lists.py) follows the
+Each member of a [tensor list](../../../tests/emit/test_list_board.py) follows the
 same contiguity rules as a single input.
 
 To run a scalar node on every element of a vector or matrix, set `NodeCall.map_shape`

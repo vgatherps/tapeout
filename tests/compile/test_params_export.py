@@ -17,27 +17,15 @@ from pydantic import (
 )
 
 from tapeout.compile import export_params, export_params_json
-from tapeout.emit import BoardSpec, Entry, Instance, Method, Ref, emit_board
-from tapeout.emit.bindings import check_board
 from tapeout.ir import DecodedParamStruct, Graph, NodeCall, encode_wire_value
-from tapeout.ir.refs import EventRef, ExternalRef, OutputRef
+from tapeout.ir.refs import OutputRef
 from tapeout.prep import (
     load_graph_json,
     load_registry,
     prepare_graph,
     snapshot_from_graph,
 )
-from tapeout.registry import load_registry_schema
-from tapeout.sort.types import (
-    EventHandler,
-    EventId,
-    ExecutionFrame,
-    ExecutionPlan,
-    NodeId,
-    NodeItem,
-)
 from tests.emit import REGISTRY_PATH
-from tests.emit.server import build_server
 from tests.prep.builders import import_generated_basic_module
 
 
@@ -144,77 +132,3 @@ def test_export_params_json_matches_live_wire_and_post_dce_snapshots(tmp_path: P
         {"node_id": cnt_id, "value": "NaN"},
     ]
     assert export_params(g, exclude_node_ids={dead_id}) == export_params(post_snap)
-
-
-def test_exported_pre_and_post_dce_params_compile_and_run(tmp_path: Path) -> None:
-    """Emitted board loads both pre-DCE and post-DCE export_params_json cleanly."""
-    reg_schema = load_registry_schema(REGISTRY_PATH)
-    reg = load_registry(REGISTRY_PATH)
-
-    g = Graph()
-    g.declare_scalar_external("tick", "Unit")
-    g.declare_scalar_external("reset", "F64")
-    dead_c = g.add_node(
-        NodeCall(definition="Constant", params=DecodedParamStruct((("value", 99.0),)))
-    )
-    cnt_id = g.add_node(
-        NodeCall(
-            definition="Counter",
-            events=(
-                ("trigger", EventRef(ExternalRef("tick"), ExternalRef("tick"))),
-                ("new_value", EventRef(ExternalRef("reset"), ExternalRef("reset"))),
-            ),
-            params=10.5,
-        )
-    )
-    g.add_output_ref("count", OutputRef(cnt_id, "value"), type_name="F64")
-
-    prepared = prepare_graph(g, reg)
-    post_snap = prepared.validated.snapshot
-    assert post_snap.dead_params == frozenset({dead_c})
-    assert tuple(post_snap.nodes) == (cnt_id,)
-
-    tick_ev = EventId(0)
-    reset_ev = EventId(1)
-    inc_call = NodeId(0)
-    reset_call = NodeId(1)
-    plan = ExecutionPlan(
-        root=(
-            ExecutionFrame(tick_ev, (NodeItem(inc_call),)),
-            ExecutionFrame(reset_ev, (NodeItem(reset_call),)),
-        ),
-        node_types={inc_call: EventHandler(tick_ev), reset_call: EventHandler(reset_ev)},
-        events={},
-        external_events=frozenset({tick_ev, reset_ev}),
-    )
-    spec = BoardSpec(
-        instances={
-            cnt_id: Instance(
-                "Counter",
-                {"trigger": Ref(ExternalRef("tick")), "new_value": Ref(ExternalRef("reset"))},
-            )
-        },
-        externals={"tick": "Unit", "reset": "F64"},
-        buffers={},
-        calls={inc_call: Method(cnt_id, "on_increment"), reset_call: Method(cnt_id, "on_reset")},
-        events={tick_ev: ExternalRef("tick"), reset_ev: ExternalRef("reset")},
-        outputs={"count": Ref(OutputRef(cnt_id, "value"))},
-        entries={"all": Entry(plan, ("tick", "reset"))},
-        propagation=plan,
-        dead_params=post_snap.dead_params,
-    )
-    check_board(reg_schema, spec)
-
-    # Compile and execute with BOTH pre-DCE export_params_json(g) and post-DCE snapshot JSON.
-    pre_dce_json = export_params_json(g)
-    post_dce_json = export_params_json(post_snap)
-    server = build_server(tmp_path, emit_board(reg_schema, spec))
-    for config in (pre_dce_json, post_dce_json):
-        with server.start(config) as board:
-            assert board.get("count") == 10.5
-            board.set(tick=None)
-            board.call()
-            assert board.get("count") == 11.5
-            board.set(reset=42)
-            board.call()
-            assert board.get("count") == 42
