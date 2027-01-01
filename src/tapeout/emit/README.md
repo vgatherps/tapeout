@@ -56,7 +56,7 @@ With Apple Clang and AddressSanitizer, compile shared objects with `-fsanitize-a
 
 Bind handles once. `input` and `output` return all-null handles for a null board or an out-of-range index. `run` and `cleanup` require a live board.
 
-Write the input, call `input.mark()`, then run a group. Read outputs and event flags before cleanup. The next mark or group also finishes pending cleanup. If a group throws, its flags are still pending and state changes are not rolled back. Do not run an instance concurrently or retain its handles after destruction. Destroy all instances before unloading.
+Call `input.finish_cleanup()` before writing to `input.data`, then call `input.mark()` and run a group. Read outputs and event flags before cleanup. The next mark or group also finishes pending cleanup. If a group throws, its flags are still pending and state changes are not rolled back. Do not run an instance concurrently or retain its handles after destruction. Destroy all instances before unloading.
 
 Use `board.output_buffer<double>("square").values()` to read an `F64` tensor or contiguous slice in column-major order. A one-element slice still uses `output_buffer`; `output<double>` reads a scalar element. For a tensor event, bind `auto bar = board.event_buffer<double>("bar")`. Read `bar.fired()` before cleanup. `bar.values()` keeps the latest values after cleanup. The [tensor board tests](../../../tests/emit/test_tensor_board.py) also show how to sample a slice on a separate trigger.
 

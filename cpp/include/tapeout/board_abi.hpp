@@ -23,8 +23,12 @@ struct Input {
     void* board;
     void (*cleanup)(void*) noexcept;
 
-    void mark() const noexcept {
+    void finish_cleanup() const noexcept {
         if (*pending >= 0) cleanup(board);
+    }
+
+    void mark() const noexcept {
+        finish_cleanup();
         *flag = true;
     }
 };
