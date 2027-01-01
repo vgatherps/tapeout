@@ -311,6 +311,7 @@ class NodeCall:
     params: Hashable | None = None
     map_shape: tuple[int, ...] | None = None
     output_shapes: tuple[tuple[str, tuple[int, ...]], ...] = ()
+    map_expr: int | None = None
 
     def __post_init__(self) -> None:
         for name, ref in self.inputs:
@@ -335,6 +336,8 @@ class NodeCall:
             if not isinstance(self.map_shape, tuple):
                 raise TypeError(f"{self.definition} map_shape must be a tuple")
             _validate_positive_shape(self.map_shape, context=f"{self.definition} map_shape")
+        if self.map_expr is not None and (type(self.map_expr) is not int or self.map_expr < 0):
+            raise TypeError(f"{self.definition} map_expr must be a non-negative int")
         if isinstance(self.params, PerElement):
             self.params.check_shape(self.definition, self.map_shape)
         if self.params is not None:
@@ -385,6 +388,7 @@ class NodeCall:
             self.nttp_args,
             canonical_structural_value(self.params) if self.params is not None else None,
             self.map_shape,
+            self.map_expr,
         )
 
     def __eq__(self, other: object) -> bool:

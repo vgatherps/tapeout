@@ -58,6 +58,10 @@ def _scratch_graph() -> Iterator[Graph]:
         _active_graph, _active_graph_depth = previous
 
 
+class _GraphMismatch(ValueError):
+    """A graph operation uses an edge from another graph."""
+
+
 def resolve_graph(graph: Graph | None = None) -> Graph:
     """Return ``graph`` (validated against any active ambient graph) or the active graph."""
     match (graph, _active_graph):
@@ -68,7 +72,7 @@ def resolve_graph(graph: Graph | None = None) -> Graph:
         case (Graph() as g1, Graph() as g2) if g1 is g2:
             return g1
         case _:
-            raise ValueError(
+            raise _GraphMismatch(
                 "cannot use a different Graph while an ambient `with Graph() as g:` "
                 "context is active"
             )
@@ -110,6 +114,8 @@ class Graph:
         self._nodes: dict[int, GraphNode] = {}
         self._node_states: dict[int, MutableNodeState] = {}
         self._next_node_id: int = 0
+        self._next_map_expr = 0
+        self._map_expr_groups: dict[tuple[object, ...], int] = {}
         self._dedup: dict[GraphNode, int] = {}
         self._unique_names: dict[str, int] = {}
         self._unique_name_handles: dict[str, Any] = {}
@@ -138,7 +144,7 @@ class Graph:
 
     def _check_ambient(self) -> None:
         if _active_graph is not None and _active_graph is not self:
-            raise ValueError(
+            raise _GraphMismatch(
                 "cannot operate on a different Graph while an ambient `with Graph() as g:` "
                 "context is active"
             )
@@ -357,6 +363,8 @@ class Graph:
         self._next_node_id += 1
         self._nodes[node_id] = node
         self._node_states[node_id] = MutableNodeState()
+        if isinstance(node, NodeCall) and node.map_expr is not None:
+            self._next_map_expr = max(self._next_map_expr, node.map_expr + 1)
         if dedup:
             self._dedup[node] = node_id
         return node_id

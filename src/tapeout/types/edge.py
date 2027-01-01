@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Final, Generic, NoReturn, Self, overload
 
 from typing_extensions import TypeVar
 
-from tapeout.ir.graph import resolve_graph
+from tapeout.ir.graph import _GraphMismatch, resolve_graph
 from tapeout.ir.refs import Endpoint, EventRef, Link, data_node_id
 from tapeout.ir.tags import Tags, TagSet
 from tapeout.registry.structural import ValueType
@@ -40,7 +40,7 @@ def ensure_same_graph(*edges: Edge[Value]) -> Graph:
     g = resolve_graph(edges[0].graph)
     for edge in edges[1:]:
         if edge.graph is not g:
-            raise ValueError("cannot combine edges from different Graph instances")
+            raise _GraphMismatch("cannot combine edges from different Graph instances")
     return g
 
 

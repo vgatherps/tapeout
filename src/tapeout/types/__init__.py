@@ -8,6 +8,7 @@ from tapeout.types.edge import (
     NodeOutputs,
     ensure_same_graph,
 )
+from tapeout.types.elementwise import map_expr
 from tapeout.types.lazy_bag import LazyBag
 from tapeout.types.links import Event, External, Value
 from tapeout.types.scalar import (
@@ -50,6 +51,7 @@ __all__ = [
     "compute_output_shape",
     "ensure_same_graph",
     "event_scalar",
+    "map_expr",
     "normalize_indices",
     "order",
     "output_scalar",

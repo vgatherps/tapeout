@@ -3,9 +3,11 @@
 import json
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from tapeout import map_expr
 from tapeout.compile import compile_board, export_params_json, lower_board
 from tapeout.emit import Ref
 from tapeout.emit.bindings import check_board
@@ -31,6 +33,7 @@ from tapeout.registry import RegistrySpec, StructuralScalar, load_registry_schem
 from tests.emit import compile_cpp, dump_registry
 from tests.emit.server import Server, build_server, run_board
 from tests.emit.test_ephemeral_tensor import run
+from tests.emit.test_output_shapes import bindings
 
 
 @pytest.fixture(scope="module")
@@ -68,6 +71,39 @@ def add(g: Graph, a: TensorSpec, b: TensorSpec | ExternalRef) -> TensorSpec:
         inputs=(("b", b),) if isinstance(b, ExternalRef) else (),
     )
     return TensorSpec(OutputRef(g.add_node(call), "output"), a.shape)
+
+
+def test_map_expr_returns_each_result(tmp_path: Path, registry: RegistrySpec) -> None:
+    m = bindings(tmp_path, registry)
+
+    def signal(a: Any, off: Any) -> tuple[Any, Any]:
+        return m.Add(a=a, b=off), m.Add(a=m.Add(a=a, b=off), b=a)
+
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (3,))
+        first, second = map_expr(signal, x, m.F64.external("offset"))
+        g.add_output("first", first)
+        g.add_output("second", second)
+    with run_board(tmp_path, g, registry) as board:
+        board.set(x=[2, 5, 7], offset=3)
+        board.call()
+        assert board.get("first") == [5, 8, 10]
+        assert board.get("second") == [7, 13, 17]
+        board.set(offset=-1)
+        board.call()
+        assert board.get("first") == [1, 4, 6]
+        assert board.get("second") == [3, 9, 13]
+
+
+def test_map_expr_rejects_state_without_adding_nodes(
+    tmp_path: Path, registry: RegistrySpec,
+) -> None:
+    m = bindings(tmp_path, registry)
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (3,))
+        with pytest.raises(TypeError, match=r"map_expr\(.*\).*CountComputes keeps state"):
+            map_expr(lambda a: m.CountComputes(x=m.Add(a=a, b=a)), x)
+        assert g.node_count == 0
 
 
 def test_shared_scalar_preserves_per_element_validity(

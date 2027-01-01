@@ -29,6 +29,21 @@ def map_error(node: NodeSpec) -> str | None:
     return None
 
 
+def map_expr_error(node: NodeSpec) -> str | None:
+    """A shared loop can run even when this node's own inputs have not changed."""
+    if node.params is not None:
+        return (
+            "has runtime parameters, which map_expr cannot use in the loop; "
+            "pass a RuntimeConstant as an argument or call .map() outside map_expr"
+        )
+    if node.has_state:
+        return "keeps state"
+    for method in node.methods:
+        if method.kind != "compute":
+            return f"has a {method.kind} method"
+    return None
+
+
 def mapped_node_spec(
     node: NodeSpec, shape: tuple[int, ...], tensor_ports: Collection[str]
 ) -> NodeSpec:
