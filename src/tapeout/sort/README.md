@@ -108,27 +108,12 @@ excessive candidate state if cached independently for every suspended stack fram
   paths remain active at depth ≥ `open_depth`, each cache replacement rebuilds over the
   currently active closed paths (up to O(P · depth) trie walks per replacement).
 
-## Frame-Entry Cut Policy & AOT `CutContinuation` Semantics
+## Continuation cuts
 
-To prevent generated AOT functions from growing unboundedly large, `_CutTracker` inserts
-`CutContinuation` split markers between weight-bearing nodes:
-
-- **Weight-0 free queue**: Nodes with `weight == 0` bypass the scheduler (draining FIFO
-  before weighted nodes) and never trigger cuts.
-- **Frame-entry accounting**: Entering a frame saves the parent's `weight_since_last_cut`
-  and resets the counter to `0` so a child frame never starts with a spurious leading cut
-  inherited from its parent.
-- **Frame-exit classification**:
-  - A **legitimate** frame (`has_materializing == True`) resets the parent's cut weight to
-    `0` and increments `cut_epoch` (it already forms a natural codegen boundary).
-  - A **trivial** frame (containing only `materializes=False` synthetic nodes) restores the
-    parent's saved weight and does not bump `cut_epoch`, so parent accumulation continues
-    uninterrupted.
-
-- **Continuation cut register clearing (Tapeout AOT policy)**: Whenever a `CutContinuation`
-  is emitted or a legitimate frame exits, register-live edges are cleared (`clear_all()`)
-  because AOT chunk boundaries spill values to storage; `storage_frontier_edges` is
-  preserved until each edge's last consumer runs.
+`_CutTracker` counts weight across event frames in execution order. A short handler can
+share a function with its neighbors. Only a `CutContinuation` resets the count and
+clears the register-live edges. Weight-zero nodes run first in FIFO order and never
+trigger a cut.
 
 ## Live-Variable & Storage-Frontier Tracking (`LiveVariableTracker`)
 
@@ -138,8 +123,7 @@ one `NodeId`, verified in both `validate_graph` and `LiveVariableTracker.__init_
 distinguishes two lifetimes for every data edge that has at least one consumer:
 
 1. **Register-live edges (`live_edges`)**: Produced edges currently hot in registers.
-   Cleared on every `OPAQUE_CALL` (register clobber), every `CutContinuation`, and every
-   legitimate frame exit.
+   Cleared on every `OPAQUE_CALL` (register clobber) and `CutContinuation`.
 2. **Storage-frontier edges (`storage_frontier_edges`)**: Produced edges that still have
    at least one unscheduled consumer. Never cleared by opaque calls, cuts, or frame exits;
    an edge retires only when its final consumer executes.

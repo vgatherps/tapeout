@@ -85,17 +85,14 @@ def test_execution_hints_defaults_and_constructors() -> None:
     default = ExecutionHints()
     assert default.execution_class == ExecutionClass.OPAQUE_CALL
     assert default.weight == 1
-    assert default.materializes is True
 
     inline = ExecutionHints.inline()
     assert inline.execution_class == ExecutionClass.INLINE
     assert inline.weight == 1
-    assert inline.materializes is True
 
     synth = ExecutionHints.synthetic()
     assert synth.execution_class == ExecutionClass.INLINE
     assert synth.weight == 0
-    assert synth.materializes is False
 
 
 def test_graph_builder_helpers_and_plan_queries() -> None:

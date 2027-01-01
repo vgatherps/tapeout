@@ -36,7 +36,7 @@ from tapeout.registry import (
     ValueType,
     format_abi_type,
 )
-from tapeout.sort.types import NodeId
+from tapeout.sort.types import NodeId, NodeItem
 
 type Root = ExternalRef | OutputRef | BufferRef
 
@@ -577,8 +577,10 @@ class Render:
     def locals(self, chunk: Chunk, entry: int) -> list[str]:
         slots = self.layout.entries[entry].slots
         locals_: list[str] = []
-        for call in chunk.calls:
-            access = self.bound.access[call]
+        for item in chunk.body:
+            if not isinstance(item, NodeItem):
+                continue
+            access = self.bound.access[item.node_id]
             assert access is not None
             for root in access.writes:
                 if root in self._temps and root not in slots:

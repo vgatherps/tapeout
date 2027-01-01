@@ -36,16 +36,12 @@ class SortView(Protocol):
         """Return the continuation-cut weight of `node`."""
         ...
 
-    def materializes(self, node: NodeId) -> bool:
-        """Return whether `node` emits real work that keeps its frame legitimate."""
-        ...
-
     def cut_epoch(self) -> int:
-        """Return the chunk-boundary epoch (cuts + legitimate frame exits seen so far)."""
+        """Return the number of cuts so far."""
         ...
 
     def weight_since_last_cut(self) -> int:
-        """Return accumulated node weight since the previous cut or frame entry."""
+        """Return accumulated node weight since the previous cut."""
         ...
 
     def live_count(self) -> int:
