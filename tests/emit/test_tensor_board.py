@@ -820,10 +820,19 @@ def test_init_rejects_tensor_without_init_writer(registry: RegistrySpec, m: Any)
 
 def test_external_accepts_int_enum_dimension(registry: RegistrySpec, m: Any) -> None:
     class Width(IntEnum):
+        ONE = 1
         FOUR = 4
 
     with Graph() as g:
         g.add_output("copy", m.Snapshot(m.F64.external_tensor("x", (Width.FOUR,))))
-    x = lower_board(g, registry).externals["x"]
+        matrix = m.F64.external_tensor("matrix", (2, 3))
+        row = m.F64.external_tensor("row", (Width.ONE, 3))
+        total = m.Add.map(a=matrix, b=row)
+        g.add_output("total", total)
+    board = lower_board(g, registry)
+    assert board.instances[total.ref.node_id].reads["b"] == Ref(
+        ExternalRef("row"), 0, shape=(2, 3), strides=(0, 1)
+    )
+    x = board.externals["x"]
     assert isinstance(x, Buffer)
     assert x.shape == (4,) and type(x.shape[0]) is int

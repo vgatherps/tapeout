@@ -6,6 +6,7 @@ from itertools import batched, chain
 from tapeout.emit._cpp import (
     cpp_type,
     field_name,
+    is_arithmetic_cpp_type,
     is_builtin_cpp_type,
     node_header,
     require_header,
@@ -699,7 +700,7 @@ class Render:
             expr += "." + field_name(name, f"type {self.bound.types[ref.base]!r}")
         return expr
 
-    def _loop(self, i: int, pointers: str, statement: str) -> str:
+    def _loop(self, i: int, pointers: str, column: str, statement: str) -> str:
         if i not in self.bound.map_sizes:
             return statement
         instance = self.spec.instances[i]
@@ -712,9 +713,9 @@ class Render:
             rows, cols = shape
             return (
                 f"{{ {pointers}for (std::size_t map_c = 0; map_c < {cols}; ++map_c) "
-                f"for (std::size_t map_r = 0; map_r < {rows}; ++map_r) "
+                f"{{ {column}for (std::size_t map_r = 0; map_r < {rows}; ++map_r) "
                 f"{{ [[maybe_unused]] const std::size_t map_index = map_c * {rows} + map_r; "
-                f"{statement} }} }}"
+                f"{statement} }} }} }}"
             )
         size = self.bound.map_sizes[i]
         return (
@@ -722,14 +723,17 @@ class Render:
             f"{{ {statement} }} }}"
         )
 
-    def _call(self, i: int, method: MethodSpec, entry: int | None) -> tuple[str, str]:
+    def _call(self, i: int, method: MethodSpec, entry: int | None) -> tuple[str, str, str]:
         instance = self.spec.instances[i]
         assert isinstance(instance, Instance)
         node = self.bound.nodes[i]
-        pointers = ""
+        bindings: list[str] = []
+        sliced = False
+        column = ""
         args: list[str] = []
         for port in method.ports:
             offset = "map_index"
+            broadcast_row = False
             if port.is_param:
                 value = f"params.p{i}"
             elif port.access == "write":
@@ -747,11 +751,19 @@ class Render:
                 if port.is_tensor and ref.index is not None:
                     value = f"std::addressof({value})"
                     offset = _map_offset(ref)
+                    broadcast_row = (
+                        ref.strides is not None and len(ref.strides) == 2
+                        and ref.strides[0] == 0 and is_arithmetic_cpp_type(self.cpp[ref.base])
+                    )
+                    sliced |= not broadcast_row
             if port.is_tensor and i in self.bound.map_sizes:
                 # A scratch write starts the whole array's lifetime, exactly once.
                 name = f"map_arg{len(args)}"
-                pointers += f"auto* const {name} = {value}; "
+                bindings.append(f"{name} = {value}; ")
                 value = f"{name}[{offset}]"
+                if broadcast_row:
+                    column += f"const auto {name}_col = {value}; "
+                    value = f"{name}_col"
             args.append(f"{self._port_wrapper_type(i, port)}{{{value}}}")
         index = node.methods.index(method)
         pointer = f"{self.node_cpp_type(i)}::tapeout_methods::pointer<{index}>"
@@ -761,13 +773,16 @@ class Render:
             if i in self.bound.map_sizes:
                 state += "[map_index]"
             target = f"({state}.*{pointer})"
-        return pointers, f"{target}({', '.join(args)})"
+        # Keep arrays intact for GCC unless the inner loop also reads a slice.
+        binding = "auto* const " if sliced else "auto&& "
+        pointers = "".join(binding + declaration for declaration in bindings)
+        return pointers, column, f"{target}({', '.join(args)})"
 
     def initialize(self, i: int) -> str:
         node = self.bound.nodes[i]
         t = self.node_cpp_type(i)
         init = next((m for m in node.methods if m.kind == "init"), None)
-        pointers, value = self._call(i, init, None) if init else ("", None)
+        pointers, column, value = self._call(i, init, None) if init else ("", "", None)
         if node.has_state:
             # Construct directly from the init result: even a move may be unavailable.
             expr = f"({value})" if value else "{}"
@@ -781,11 +796,11 @@ class Render:
                 f"if constexpr (!std::is_trivially_default_constructible_v<{t}> || "
                 f"!std::is_trivially_destructible_v<{t}>) (void){t}{{}};"
             )
-        return self._loop(i, pointers, stmt)
+        return self._loop(i, pointers, column, stmt)
 
     def cleanup(self, i: int) -> str:
-        pointers, expr = self._call(i, self.cleanups[i], None)
-        return self._loop(i, pointers, expr + ";")
+        pointers, column, expr = self._call(i, self.cleanups[i], None)
+        return self._loop(i, pointers, column, expr + ";")
 
     def invoke(self, call: NodeId, entry: int | None) -> str:
         op = self.spec.calls[call]
@@ -795,8 +810,8 @@ class Render:
             method = self.bound.methods[call]
             if entry is None and method.kind == "event":
                 return ""
-            pointers, expr = self._call(op.instance, method, entry)
-            stmt = self._loop(op.instance, pointers, expr + ";")
+            pointers, column, expr = self._call(op.instance, method, entry)
+            stmt = self._loop(op.instance, pointers, column, expr + ";")
             if entry is not None and op.instance in self.cleanup_slots:
                 # Set before the call so a method that throws is still cleaned up.
                 word, bit = self.cleanup_slots[op.instance]

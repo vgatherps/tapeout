@@ -529,7 +529,7 @@ def test_map_builds_one_call_for_a_thousand_elements(tmp_path: Path) -> None:
     assert "Add" in g.contracts.nodes
 
 
-def test_map_requires_a_tensor_and_equal_shapes(tmp_path: Path) -> None:
+def test_map_requires_a_tensor_and_compatible_shapes(tmp_path: Path) -> None:
     m = import_generated_basic_module(tmp_path)
     with Graph():
         scalar = m.F64.external("s")
@@ -539,7 +539,7 @@ def test_map_requires_a_tensor_and_equal_shapes(tmp_path: Path) -> None:
             m.Add.map(a=scalar, b=scalar)
         with pytest.raises(TypeError, match=r"^Add\.map\(\) missing .*'b'"):
             m.Add.map(a=v)
-        with pytest.raises(ValueError, match=r"'a'.*\(6,\).*'b'.*\(2, 3\)"):
+        with pytest.raises(ValueError, match=r"'a'.*\(6,\).*'b'.*\(2, 3\).*use v\[None, :\]"):
             m.Add.map(a=v, b=matrix)
 
 

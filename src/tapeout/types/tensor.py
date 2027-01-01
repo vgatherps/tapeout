@@ -61,6 +61,11 @@ class ViewAccessor(Generic[Elem, Shape]):
 
     @overload
     def __getitem__(
+        self: ViewAccessor[Elem, tuple[int]], index: tuple[slice, None] | tuple[None, slice] | None,
+    ) -> Tensor[Elem, tuple[int, int], Value]: ...
+
+    @overload
+    def __getitem__(
         self: ViewAccessor[Elem, tuple[int, int]], index: tuple[SupportsIndex, SupportsIndex]
     ) -> Elem: ...
 
@@ -79,7 +84,7 @@ class ViewAccessor(Generic[Elem, Shape]):
     @overload
     def __getitem__(
         self,
-        index: SupportsIndex | slice | tuple[SupportsIndex | slice, ...],
+        index: SupportsIndex | slice | tuple[SupportsIndex | slice | None, ...],
     ) -> Elem | Tensor[Elem, tuple[int, ...], Value]: ...
 
     def __getitem__(self, index: Any) -> Any:
@@ -377,13 +382,30 @@ class Tensor(Edge[L], Elementwise[Elem, Shape], Generic[Elem, Shape, L]):
     # ------------------------------------------------------------------
 
     def _slice(self, index: Any, *, require_contiguous: bool) -> Any:
-        dims = normalize_indices(index, self.shape)
-        if isinstance(self._data, LazyBag):
+        raw = index if isinstance(index, tuple) else (index,)
+        insert = sum(item is None for item in raw)
+        selection = index
+        if insert:
+            selection = tuple(item for item in raw if item is not None) or (slice(None),)
+        dims = normalize_indices(selection, self.shape)
+        out_shape = compute_output_shape(dims)
+        if insert:
+            if not out_shape:
+                raise IndexError(f"None needs a tensor result, got a scalar from {index!r}")
+            rank = len(out_shape) + insert
+            if rank > 2:
+                label = repr(index).replace("slice(None, None, None)", "slice(None)")
+                raise IndexError(
+                    f"index {label} gives {rank} dimensions; tensors have at most 2"
+                )
+        if insert and out_shape == self.shape and not require_contiguous:
+            sliced: Any = self
+        elif isinstance(self._data, LazyBag):
             result = self._data.slice_by_dims(dims)
-            if isinstance(result, LazyBag):
-                return Tensor(_data=result)
-            return result
-        if out_shape := compute_output_shape(dims):
+            if not isinstance(result, LazyBag):
+                return result
+            sliced = Tensor(_data=result)
+        elif out_shape:
             node = TensorSlice(
                 source=self.spec, dims=dims, output_shape=out_shape,
                 element_type=self.element_value_type,
@@ -396,13 +418,19 @@ class Tensor(Edge[L], Elementwise[Elem, Shape], Generic[Elem, Shape, L]):
                     f"non-contiguous slice {index!r} on shape {self.shape} cannot be a "
                     f"zero-copy view; use tensor[...] instead of tensor.view[...]"
                 )
-            return Tensor(_data=self._view_data(node, out_shape))
-        indices = tuple(d.index for d in dims if isinstance(d, DimIndex))
-        index_node = TensorIndex(self.spec, indices, self.element_value_type)
-        endpoint = OutputRef(self._graph.add_node(index_node), "element")
-        return self.element_type._make_value(
-            endpoint, self._graph, value_type=self.element_value_type
-        )
+            sliced = Tensor(_data=self._view_data(node, out_shape))
+        else:
+            indices = tuple(d.index for d in dims if isinstance(d, DimIndex))
+            index_node = TensorIndex(self.spec, indices, self.element_value_type)
+            endpoint = OutputRef(self._graph.add_node(index_node), "element")
+            return self.element_type._make_value(
+                endpoint, self._graph, value_type=self.element_value_type
+            )
+        if insert:
+            # Only a vector and one new axis can fit. Integer indices drop their axes.
+            first = next(item for item in raw if item is None or isinstance(item, slice))
+            return sliced.unsqueeze(0 if first is None else 1)
+        return sliced
 
     def _dense_data(self, spec: TensorSpec) -> _TensorData[Elem]:
         return _TensorData(
@@ -425,6 +453,11 @@ class Tensor(Edge[L], Elementwise[Elem, Shape], Generic[Elem, Shape, L]):
 
     @overload
     def __getitem__(
+        self: Tensor[Elem, tuple[int], Any], index: tuple[slice, None] | tuple[None, slice] | None,
+    ) -> Tensor[Elem, tuple[int, int], Value]: ...
+
+    @overload
+    def __getitem__(
         self: Tensor[Elem, tuple[int, int], Any], index: tuple[SupportsIndex, SupportsIndex]
     ) -> Elem: ...
 
@@ -443,7 +476,7 @@ class Tensor(Edge[L], Elementwise[Elem, Shape], Generic[Elem, Shape, L]):
     @overload
     def __getitem__(
         self,
-        index: SupportsIndex | slice | tuple[SupportsIndex | slice, ...],
+        index: SupportsIndex | slice | tuple[SupportsIndex | slice | None, ...],
     ) -> Elem | Tensor[Elem, tuple[int, ...], Value]: ...
 
     def __getitem__(self, index: Any) -> Any:

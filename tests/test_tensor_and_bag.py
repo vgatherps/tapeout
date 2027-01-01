@@ -616,6 +616,30 @@ def test_numpy_slice_coordinates_round_trip_as_integers() -> None:
     ]
 
 
+def test_none_index_adds_axis() -> None:
+    g = Graph()
+    v = g.add_external_tensor("v", Price, (4,))
+    m = g.add_external_tensor("m", Price, (4, 3))
+    col = v[:, None]
+    row = v.view[None, :]
+    assert_type(col, Tensor2D[Price[Value], Value])
+    assert_type(row, Tensor2D[Price[Value], Value])
+    assert col.shape == (4, 1)
+    assert v[None].shape == row.shape == (1, 4)
+    tail = v[None, 1:]
+    assert tail.shape == (1, 3)
+    assert tensor_view(g.nodes, tail.spec.ref).contiguous_offset() == 1
+    first = m[:, 0, None]
+    assert isinstance(first, Tensor) and first.shape == (4, 1)
+    assert tensor_view(g.nodes, first.spec.ref).contiguous_offset() == 0
+    with pytest.raises(ValueError, match="non-contiguous"):
+        _ = v.view[None, ::2]
+    with pytest.raises(IndexError, match="gives 3 dimensions; tensors have at most 2"):
+        _ = m[None, :, :]
+    with pytest.raises(IndexError, match=r"None needs a tensor result.*scalar from \(0, None\)"):
+        _ = v[0, None]
+
+
 def test_tensor_validation_rejections() -> None:
     g = Graph()
     v = g.add_external_tensor("v", Price, (4,))
@@ -628,8 +652,6 @@ def test_tensor_validation_rejections() -> None:
         _ = v[np.bool_(False)]  # type: ignore[call-overload]
     with pytest.raises(TypeError, match="unsupported"):
         _ = v[...]  # type: ignore[call-overload]
-    with pytest.raises(TypeError, match="unsupported"):
-        _ = v[None]  # type: ignore[call-overload]
     with pytest.raises(TypeError, match="fancy list"):
         _ = v[[0, 1]]  # type: ignore[call-overload]
     with pytest.raises(ValueError, match="positive"):

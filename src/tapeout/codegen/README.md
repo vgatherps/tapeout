@@ -47,7 +47,7 @@ with Graph() as g:
     g.add_output("doubled", pair.doubled)
 ```
 
-All tensor inputs must have exactly the same shape. Each output is a tensor of that shape. A node with several outputs returns a handle you can import for annotations, here `InterleavedMappedOutputs`. Scalar inputs, runtime parameters and template arguments are shared. In the example, every price gets the same offset.
+Tensor inputs must have the same rank. Each axis needs the same size or size 1. A size-1 axis repeats without copying data. For example, shapes `(3, 1)` and `(1, 4)` give a `(3, 4)` output. A node with several outputs returns a handle you can import for annotations, here `InterleavedMappedOutputs`. Scalar inputs, runtime parameters and template arguments are shared. In the example, every price gets the same offset.
 
 Each element has its own state. A tensor event fires once for the whole tensor and runs the handler for each element in order. A scalar event runs every handler instance with the same payload. The graph still contains just one node per `.map()` call. See the [board test](../../../tests/compile/test_compile_board.py).
 
@@ -66,7 +66,9 @@ with Graph() as g:
     g.add_output("adjusted", -(prices + offset) + 1.0)
 ```
 
-Tensor shapes must match. A scalar or literal is shared by all elements. Tapeout runs the handwritten operator function once on a stand-in for one element. Each node it builds from that element gets its own loop. The function can use nodes that have only plain scalar inputs, and can read fields of a shared struct. Anything else, including an operator that returns an event, raises `TypeError` without adding the operator's nodes.
+Operators broadcast like `.map()`. For a matrix `m` and vector `v`, `m - v` raises `ValueError` because the ranks differ. Use `m - v[:, None]` to subtract the vector from every column or `m - v[None, :]` to subtract it from every row.
+
+A scalar or literal is shared by all elements. Tapeout runs the handwritten operator function once on a stand-in for one element. Each node it builds from that element gets its own loop. The function can use nodes that have only plain scalar inputs, and can read fields of a shared struct. Anything else, including an operator that returns an event, raises `TypeError` without adding the operator's nodes.
 
 With a scalar on the left, Python and type checkers look at the tensor's reflected operator. Give an operator `reflected=` in the `MagicSpec` so that mypy accepts `price - prices`. A comparison has no separate reflection. `s < t` runs the element's `>` function, or its `<` if it has no `>`. mypy accepts `s < t` only if the element has `__gt__`. For an overloaded operator, type checkers use only the first signature. Named methods such as `.clamp()` aren't included. See the [operator tests](../../../tests/test_elementwise.py) and [type checks](../../../tests/test_magic_spec.py).
 

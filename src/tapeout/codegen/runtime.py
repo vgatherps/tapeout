@@ -45,6 +45,7 @@ from tapeout.registry.family import check_output_shape
 from tapeout.types.edge import Edge, NodeOutputs, ensure_same_graph
 from tapeout.types.links import Value
 from tapeout.types.scalar import Scalar, ScalarFactory
+from tapeout.types.slice_utils import AXIS_HINT, RANK_HINT, broadcast_shape, conflicting_operands
 from tapeout.types.tensor import Tensor
 from tapeout.types.tensor import event_tensor as event_tensor
 
@@ -101,14 +102,16 @@ def map_call[D: tuple[int, ...]](
     g = validate_and_resolve_graph(graph, *scalars, tensor_ports=tensors)
     if not tensors:
         raise TypeError(f"{node.name}.map requires at least one tensor input")
-    first, tensor, _, _ = tensors[0]
-    shape = cast(D, tensor.shape)
-    for name, value, _, _ in tensors:
-        if value.shape != shape:
-            raise ValueError(
-                f"{node.name}.map: port {first!r} has shape {shape}, "
-                f"but port {name!r} has shape {value.shape}"
-            )
+    shapes = [value.shape for _, value, _, _ in tensors]
+    common = broadcast_shape(shapes)
+    if common is None:
+        i, j = conflicting_operands(shapes)
+        hint = RANK_HINT if len(shapes[i]) != len(shapes[j]) else AXIS_HINT
+        raise ValueError(
+            f"{node.name}.map: port {tensors[i][0]!r} has shape {shapes[i]}, "
+            f"but port {tensors[j][0]!r} has shape {shapes[j]}; {hint}"
+        )
+    shape = cast(D, common)
 
     nttp_args: tuple[tuple[str, StructuralValue], ...] = ()
     if isinstance(outputs, tuple):
@@ -132,7 +135,7 @@ def map_call[D: tuple[int, ...]](
         events=tuple((n, v._to_event_ref()) for n, v, _, event in scalars if event),
         tensor_inputs=tuple((n, v.spec) for n, v, _, event in tensors if not event),
         tensor_events=tuple(
-            (n, EventTensorSpec(v._to_event_ref(), shape)) for n, v, _, event in tensors if event
+            (n, EventTensorSpec(v._to_event_ref(), v.shape)) for n, v, _, event in tensors if event
         ),
         nttp_args=nttp_args,
         params=params,

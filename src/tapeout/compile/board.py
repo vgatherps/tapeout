@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection
+from itertools import chain
 
 from tapeout.compile.schedule import ScheduledCopy, lower_schedule
 from tapeout.emit import (
@@ -19,12 +20,14 @@ from tapeout.emit.bindings import check_board
 from tapeout.ir.graph import Graph
 from tapeout.ir.nodes import (
     DimIndex,
+    EventTensorSpec,
     FieldAccess,
     GatherSource,
     NodeCall,
     TensorGather,
     TensorIndex,
     TensorReshape,
+    TensorSpec,
     TensorTranspose,
 )
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, OutputRef, data_of
@@ -125,16 +128,19 @@ def _build_instance(
         reads[port_name] = _resolve_ref(validated, link, views, port_name)
     for port_name, ev_link in node.events:
         reads[port_name] = _resolve_ref(validated, ev_link.data, views, port_name)
-    for port_name, tensor in node.tensor_inputs:
-        reads[port_name] = _resolve_ref(
-            validated, tensor.ref, views, f"{node.definition}.{port_name}",
+    for port_name, payload in chain[tuple[str, TensorSpec | EventTensorSpec]](
+        node.tensor_inputs, node.tensor_events,
+    ):
+        ref = _resolve_ref(
+            validated, data_of(payload.ref), views, f"{node.definition}.{port_name}",
             strided=node.map_shape is not None,
         )
-    for port_name, event in node.tensor_events:
-        reads[port_name] = _resolve_ref(
-            validated, event.ref.data, views, f"{node.definition}.{port_name}",
-            strided=node.map_shape is not None,
-        )
+        shape = payload.shape
+        if node.map_shape is not None and shape != node.map_shape:
+            steps = ref.strides or ((1,) if len(shape) == 1 else (1, int(shape[0])))
+            strides = tuple(0 if n == 1 else s for n, s in zip(shape, steps, strict=True))
+            ref = Ref(ref.base, ref.index or 0, shape=node.map_shape, strides=strides)
+        reads[port_name] = ref
     resolved = dict(validated.resolved_nttp_args.get(nid, {}))
     if node.map_shape is None:
         return Instance(node.definition, reads, resolved, node.output_shapes)

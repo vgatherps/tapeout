@@ -32,6 +32,7 @@ DEFAULTS = {
     "cleanupall": ("256", "4096"),
     "transpose": ("8", "16", "64"),
     "transposemap": ("8", "16", "64"),
+    "rowbroadcast": ("16", "64"),
     "rowslice": ("4096",),
     "shortruns": ("4096",),
     "gather": ("1024",),
@@ -78,7 +79,7 @@ def _case(name: str, size: str, args: argparse.Namespace) -> Case:
         case _, (n,) if n >= 2:
             simple = {
                 "mapped": shapes.mapped, "pulse": shapes.pulse, "transpose": shapes.transpose,
-                "transposemap": shapes.transposemap,
+                "transposemap": shapes.transposemap, "rowbroadcast": shapes.rowbroadcast,
                 "rowslice": shapes.rowslice, "shortruns": shapes.shortruns,
                 "gather": shapes.gather, "gatherrep": shapes.gatherrep,
             }
