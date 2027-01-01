@@ -3,36 +3,41 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Collection, Mapping
+from collections.abc import Collection
 from typing import Any
 
-from tapeout.gather.graph_adapter import HasNodes
-from tapeout.ir.nodes import GraphNode, NodeCall, PerElement
-from tapeout.ir.serialize import encode_wire_value
+from tapeout.ir import Graph, NodeCall, PerElement, encode_wire_value
+from tapeout.prep import GraphSnapshot
 
 
 def export_params(
-    source: HasNodes | Mapping[int, GraphNode],
+    source: Graph | GraphSnapshot,
     *,
     exclude_node_ids: Collection[int] = (),
 ) -> list[dict[str, Any]]:
     """Export one shared value or a set of per-element values for each parameter."""
-    nodes = source.nodes if isinstance(source, HasNodes) else source
+    nodes = source.nodes
     excluded = frozenset(exclude_node_ids)
     records: list[dict[str, Any]] = []
     for nid in sorted(nodes):
         node = nodes[nid]
         if nid in excluded or not isinstance(node, NodeCall) or node.params is None:
             continue
+        names = (
+            source.node_state(nid).unique_names
+            if isinstance(source, Graph) else source.unique_names.get(nid, ())
+        )
+        record: dict[str, Any] = {"unique_name": min(names)} if names else {"node_id": nid}
         if isinstance(node.params, PerElement):
-            records.append({"node_id": nid, "values": encode_wire_value(node.params.values)})
+            record["values"] = encode_wire_value(node.params.values)
         else:
-            records.append({"node_id": nid, "value": encode_wire_value(node.params)})
+            record["value"] = encode_wire_value(node.params)
+        records.append(record)
     return records
 
 
 def export_params_json(
-    source: HasNodes | Mapping[int, GraphNode],
+    source: Graph | GraphSnapshot,
     *,
     exclude_node_ids: Collection[int] = (),
 ) -> str:

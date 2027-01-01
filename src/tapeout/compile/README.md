@@ -27,6 +27,8 @@ LoweredSchedule  (construction order, init_copies, full + per-trigger-group Exec
 - **`lower_board(graph, registry, ...)`**: Stops at a `check_board`-validated `BoardSpec`.
 - **`lower_schedule(prepared, gather_plan=None, ...)`**: Lowers a `PreparedGraph` into an
   `ExecutionGraph`, construction order, `init_copies`, and sorted entry plans.
+- **`export_params(source, ...)`** returns a list of records you can
+  [edit by name](../prep/README.md#runtime-parameter-identity) before loading a board.
 - **`export_params_json(source, ...)`**: Serializes bound `NodeCall.params` from a live `Graph`
   or `GraphSnapshot` (pre- or post-DCE) into the RFC-8259 JSON array expected by
   `tapeout::abi::Descriptor::create` in `<tapeout/board_abi.hpp>`. `tapeout.ir.encode_wire_value` converts one parameter value

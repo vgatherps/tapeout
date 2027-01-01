@@ -191,6 +191,7 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
             const auto both = "[" + cfg + "," + qty;
             reject({}, "invalid parameter JSON");
             reject("[]", "missing parameter for node 9");
+            reject("[" + cfg + "]", "missing parameter \"9\" (node 38)");
             reject("{}", "expected parameter array");
             reject(both + R"(,{"node_id":38,"value":1}])", "duplicate parameter for node 38");
             reject(both + R"(,{"node_id":51,"value":2}])", "unexpected parameter for node 51");
@@ -220,16 +221,16 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
             invalid("1.25", "true", "node 9.scale: expected a number");
             invalid("1.25", "1,\"scale\":2", "duplicate parameter field: scale");
             invalid("scale", "unexpected", "node 9: unknown field unexpected");
-            invalid("-Infinity", "inf", "node 38.value");
+            invalid("-Infinity", "inf", "9.value");
             invalid("\"-Infinity\"", "9007199254740993",
-                    "node 38.value: 9007199254740993 cannot be represented exactly as f64");
+                    "9.value: 9007199254740993 cannot be represented exactly as f64");
             invalid("\"-Infinity\"", "-9007199254740993",
-                    "node 38.value: -9007199254740993 cannot be represented exactly as f64");
+                    "9.value: -9007199254740993 cannot be represented exactly as f64");
             // Raw JSON integers outside [INT64_MIN, UINT64_MAX] must never silently round.
             invalid("\"-Infinity\"", "18446744073709551617",
-                    "node 38.value: 18446744073709551617 cannot be represented exactly as f64");
+                    "9.value: 18446744073709551617 cannot be represented exactly as f64");
             invalid("\"-Infinity\"", "-9223372036854775809",
-                    "node 38.value: -9223372036854775809 cannot be represented exactly as f64");
+                    "9.value: -9223372036854775809 cannot be represented exactly as f64");
             invalid("1.25", "18446744073709551617",
                     "node 9.scale: 18446744073709551617 cannot be represented exactly as f32");
             invalid("1.25", "-9223372036854775809",

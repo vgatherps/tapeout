@@ -296,5 +296,5 @@ def test_shared_fixed_literal_with_different_runtime_params(ops: Any) -> None:
     # Identical compiled BoardSpec (same structural literal), distinct runtime parameter JSONs.
     assert lower_board(g_a, reg) == lower_board(g_b, reg)
     assert export_params(g_a) != export_params(g_b)
-    assert export_params(g_a) == [{"node_id": 1, "value": {"value": 10.0}}]
-    assert export_params(g_b) == [{"node_id": 1, "value": {"value": -4.5}}]
+    assert export_params(g_a) == [{"unique_name": "offset", "value": {"value": 10.0}}]
+    assert export_params(g_b) == [{"unique_name": "offset", "value": {"value": -4.5}}]

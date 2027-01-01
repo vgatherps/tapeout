@@ -62,11 +62,7 @@ def encode_wire_value(value: Any) -> Any:
             return "Infinity" if f > 0 else "-Infinity"
         return f
     if isinstance(value, np.ndarray):
-        arr = np.asfortranarray(value)
-        return {
-            "shape": [int(d) for d in arr.shape],
-            "data": [encode_wire_value(x) for x in arr.ravel(order="F")],
-        }
+        return encode_wire_value(value.tolist())
     if isinstance(value, Mapping):
         out: dict[str, Any] = {}
         for k, v in value.items():

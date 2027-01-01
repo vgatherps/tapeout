@@ -275,9 +275,8 @@ def test_trigger_group_outputs_and_strict_json() -> None:
             "type": {"family": "F64", "args": {}},
         }
     ]
-    assert json.loads(encode_wire_json({"w": np.array([[1.0, 2.0]])})) == {
-        "w": {"shape": [1, 2], "data": [1.0, 2.0]}
-    }
+    weights = np.array([[1.0, 2.0], [3.0, np.inf]])
+    assert json.loads(encode_wire_json({"w": weights})) == {"w": [[1.0, 2.0], [3.0, "Infinity"]]}
 
 
 def test_endpoint_alias_and_data_of() -> None:
