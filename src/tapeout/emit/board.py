@@ -55,6 +55,9 @@ def _initializers(render: Render) -> Iterator[str]:
     for call in spec.propagation.all_nodes():
         if stmt := render.invoke(call, None):
             yield stmt
+    for i in render.cleanups:
+        if any(m.kind == "compute" for m in render.bound.nodes[i].methods):
+            yield render.cleanup(i)
 
 
 def _init(render: Render, namespace: str) -> str:
@@ -176,6 +179,27 @@ def _chunk_file(
     ])
 
 
+def _cleanup_file(
+    render: Render, namespace: str, batch: tuple[tuple[int, tuple[int, ...]], ...]
+) -> str:
+    lines = [
+        '#include "board_layout.hpp"',
+        "#include <utility>",
+        "#include <tapeout/detail/chunk.hpp>",
+        "",
+        f"namespace {namespace} {{",
+    ]
+    for word, instances in batch:
+        lines.extend([
+            f"TAPEOUT_CHUNK void cleanup_{word}(Board* b) noexcept {{",
+            f"    const auto ran = std::exchange(b->ran[{word}], 0);",
+            *(f"    if (ran >> {bit} & 1) {render.cleanup(i)}"
+              for bit, i in enumerate(instances)),
+            "}",
+        ])
+    return "\n".join([*lines, f"}}  // namespace {namespace}", ""])
+
+
 def emit_board(
     registry: RegistrySpec,
     spec: BoardSpec,
@@ -193,6 +217,8 @@ def emit_board(
     files = {"board_layout.hpp": _layout(render, namespace), "init.cpp": _init(render, namespace)}
     for i, batch in enumerate(batched(_chunks(render), chunks_per_tu)):
         files[f"chunks_{i:02}.cpp"] = _chunk_file(render, namespace, batch)
+    for i, words in enumerate(batched(enumerate(render.cleanup_words), chunks_per_tu)):
+        files[f"cleanup_{i:02}.cpp"] = _cleanup_file(render, namespace, words)
     files.update(abi_files(render, name, namespace, shared))
     mode = "SHARED" if shared else "STATIC"
     files["board.cmake"] = "\n".join([
