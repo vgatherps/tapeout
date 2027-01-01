@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from tapeout import Graph
-from tapeout.codegen import generate_bundle
+from tapeout.codegen import MagicSpec, generate_bundle
 from tapeout.compile import compile_board, export_params_json, lower_board
 from tapeout.emit import Buffer, Ref, emit_board
 from tapeout.ir.nodes import TensorGather
@@ -27,6 +27,7 @@ from tests.emit import (
 )
 from tests.emit.server import Board, Server, build_server, run_board
 from tests.test_codegen import _import_module_from_path
+from tests.test_elementwise import _bindings
 
 
 @pytest.fixture(scope="module")
@@ -428,6 +429,35 @@ def test_output_buffer_is_column_major_and_separate_from_inputs(
         board.call()
         assert board.get("square") == [7, 10, 15, 22]
         assert board.get("rows") == [31, 44]
+
+
+def test_matmul_operator_on_every_rank_pair(
+    tmp_path: Path, registry_path: Path, registry: RegistrySpec, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = MagicSpec(tensors={"F64": {"__matmul__": "element_ops:matmul"}})
+    m = _bindings(registry_path, spec, monkeypatch)
+    m.matmul = lambda a, b: m.MatMul(a=a, b=b).tag("product")
+    with Graph() as g:
+        a = m.F64.external_tensor("a", (2, 3))
+        b = m.F64.external_tensor("b", (3, 2))
+        v = m.F64.external_tensor("v", (3,))
+        u = m.F64.external_tensor("u", (2,))
+        mv, dot = a @ v, v @ v
+        assert mv.shape == (2,) and type(dot) is m.F64
+        assert mv.get_tags() == dot.get_tags() == {"product"}
+        g.add_output("mm", a @ b)
+        g.add_output("mv", mv)
+        g.add_output("vm", u @ a)
+        g.add_output("dot", dot)
+
+    with run_board(tmp_path, g, registry) as board:
+        values = [1, 2, 3, 4, 5, 6]
+        board.set(a=values, b=values, v=[1, 2, 3], u=[1, 10])
+        board.call()
+        assert board.get("mm") == [22, 28, 49, 64]
+        assert board.get("mv") == [22, 28]
+        assert board.get("vm") == [21, 43, 65]
+        assert board.get("dot") == 14
 
 
 def test_matmul_elements_columns_and_reshape(

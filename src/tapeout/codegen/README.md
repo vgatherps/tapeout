@@ -68,7 +68,21 @@ with Graph() as g:
 
 Tensor shapes must match. A scalar or literal is shared by all elements. Tapeout runs the handwritten operator function once on a stand-in for one element. Each node it builds from that element gets its own loop. The function can use nodes that have only plain scalar inputs, and can read fields of a shared struct. Anything else, including an operator that returns an event, raises `TypeError` without adding the operator's nodes.
 
-With a scalar on the left, Python and type checkers look at the tensor's reflected operator. Give an operator `reflected=` in the `MagicSpec` so that mypy accepts `price - prices`. A comparison has no separate reflection. `s < t` runs the element's `>` function, or its `<` if it has no `>`. mypy accepts `s < t` only if the element has `__gt__`. For an overloaded operator, type checkers use only the first signature. Matrix multiplication (`@`) and named methods such as `.clamp()` aren't included. See the [operator tests](../../../tests/test_elementwise.py) and [type checks](../../../tests/test_magic_spec.py).
+With a scalar on the left, Python and type checkers look at the tensor's reflected operator. Give an operator `reflected=` in the `MagicSpec` so that mypy accepts `price - prices`. A comparison has no separate reflection. `s < t` runs the element's `>` function, or its `<` if it has no `>`. mypy accepts `s < t` only if the element has `__gt__`. For an overloaded operator, type checkers use only the first signature. Named methods such as `.clamp()` aren't included. See the [operator tests](../../../tests/test_elementwise.py) and [type checks](../../../tests/test_magic_spec.py).
+
+To support `@`, register one function that multiplies two matrices of the same element type:
+
+```python
+MAGIC_SPEC = MagicSpec(tensors={"F64": {"__matmul__": "my_ops:matmul"}})
+
+# my_ops.py
+def matmul(a: Tensor2D[F64], b: Tensor2D[F64]) -> Tensor2D[F64]:
+    return MatMul(a=a, b=b)
+```
+
+Tapeout calls the handler with the operands’ graph active. Return a plain matrix, without an event trigger, even when one or both operands are vectors.
+
+As in NumPy, `@` treats a vector on the left as a row and one on the right as a column. It removes those extra dimensions from the result, so `x @ x` for a vector `x` gives a scalar. Type checkers need to know each operand's rank (`Tensor1D` or `Tensor2D`). Node inputs must be contiguous. For example, `m.T @ x` fails when lowering the graph if the transpose reorders elements. See the [board test](../../../tests/emit/test_tensor_board.py).
 
 ## Tensor output shapes
 
