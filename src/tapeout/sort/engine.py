@@ -12,7 +12,6 @@ from tapeout.sort.scheduler import (
     _DEFAULT_WAVEFRONT_CONFIG,
     Scheduler,
     SchedulerFactory,
-    SortView,
     WavefrontConfig,
     WavefrontScheduler,
 )
@@ -51,18 +50,6 @@ class CutConfig:
 
 _DEFAULT_CUT_CONFIG = CutConfig()
 _CUT = CutContinuation()
-
-
-@dataclass(frozen=True)
-class SortStats:
-    """Internal instrumentation counters captured by `_sort_with_stats`."""
-
-    eligibility_checks: int
-    frame_parent_visits: int
-    peak_retained_heap_entries: int
-    final_retained_heap_entries: int
-    peak_tracked_event_entries: int = 0
-    maintenance_edge_ops: int = 0
 
 
 def _validate_nodes_and_deps(graph: ExecutionGraph) -> None:
@@ -301,12 +288,6 @@ class _SortView:
 
     def storage_frontier_delta(self, node: NodeId) -> int:
         return self._live_tracker.storage_frontier_delta(node)
-
-    def consumes_live(self, node: NodeId) -> bool:
-        return self._live_tracker.consumes_live(node)
-
-    def is_retiring_or_consumes_live(self, node: NodeId) -> bool:
-        return self._live_tracker.is_retiring_or_consumes_live(node)
 
     def drain_dirty_nodes(self) -> tuple[NodeId, ...]:
         return self._live_tracker.drain_dirty_nodes()
@@ -719,75 +700,3 @@ def topological_sort_with_scheduler(
         cut_config=cut_config,
         validate=validate,
     )
-
-
-class _StatsProbeScheduler:
-    """Internal wrapper sampling peak heap retention during `_sort_with_stats`."""
-
-    def __init__(
-        self,
-        inner: Scheduler,
-        event_index: _FramePathIndex,
-        tracked_ev_idx: int,
-    ) -> None:
-        self._inner = inner
-        self._event_index = event_index
-        self._tracked_ev_idx = tracked_ev_idx
-        self.peak_retained: int = 0
-        self.peak_tracked_event: int = 0
-
-    @property
-    def name(self) -> str:
-        return self._inner.name
-
-    def _sample(self) -> None:
-        retained = self._event_index.retained_internal_heap_entries()
-        if retained > self.peak_retained:
-            self.peak_retained = retained
-        if self._tracked_ev_idx >= 0:
-            ev_entries = self._event_index.count_event_heap_entries(self._tracked_ev_idx)
-            if ev_entries > self.peak_tracked_event:
-                self.peak_tracked_event = ev_entries
-
-    def add_ready(self, nodes: list[NodeId], view: SortView) -> None:
-        self._sample()
-        self._inner.add_ready(nodes, view)
-
-    def next_node(self, view: SortView) -> NodeId | None:
-        self._sample()
-        return self._inner.next_node(view)
-
-
-def _sort_with_stats(
-    graph: ExecutionGraph,
-    *,
-    scheduler: Scheduler | SchedulerFactory | None = None,
-    cut_config: CutConfig = _DEFAULT_CUT_CONFIG,
-    wavefront_config: WavefrontConfig = _DEFAULT_WAVEFRONT_CONFIG,
-    validate: bool = True,
-    track_event: EventId | None = None,
-) -> tuple[ExecutionPlan, SortStats]:
-    """Internal helper returning `(ExecutionPlan, SortStats)` for scaling tests."""
-    validate_graph(graph)
-    engine = _SortEngine(graph, cut_config=cut_config)
-    tracked_idx = (
-        engine._indexed.event_to_idx.get(track_event, -1)
-        if track_event is not None
-        else -1
-    )
-    probe = _StatsProbeScheduler(
-        _resolve_scheduler(scheduler, wavefront_config), engine._event_index, tracked_idx
-    )
-    root = engine.run(probe)
-    plan = _build_plan(graph, root)
-    if validate:
-        validate_plan(plan, graph)
-    stats = SortStats(
-        eligibility_checks=engine._event_index.eligibility_checks,
-        frame_parent_visits=engine._event_index.frame_parent_visits,
-        peak_retained_heap_entries=probe.peak_retained,
-        final_retained_heap_entries=engine._event_index.retained_internal_heap_entries(),
-        peak_tracked_event_entries=probe.peak_tracked_event,
-        maintenance_edge_ops=engine._live_tracker._maintenance_edge_ops,
-    )
-    return plan, stats

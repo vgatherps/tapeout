@@ -56,13 +56,9 @@ class LiveVariableTracker:
         self._live_edges: set[int] = set()
         self._storage_frontier_edges: set[int] = set()
 
-        self._live_input_count: list[int] = [0] * num_nodes
         self._retiring_frontier: list[int] = [0] * num_nodes
         self._retiring_live: list[int] = [0] * num_nodes
         self._dirty_nodes: set[int] = set()
-
-        self._cut_epoch: int = 0
-        self._maintenance_edge_ops: int = 0
 
     def _init_consumer_tables(
         self,
@@ -71,7 +67,6 @@ class LiveVariableTracker:
     ) -> dict[EdgeId, int]:
         edge_to_idx: dict[EdgeId, int] = {}
         idx_to_edge: list[EdgeId] = []
-        consumers_lists: list[list[int]] = []
         remaining: list[int] = []
         remaining_xor: list[int] = []
         node_consumed: list[tuple[int, ...]] = [()] * num_nodes
@@ -87,11 +82,9 @@ class LiveVariableTracker:
                     e_idx = len(idx_to_edge)
                     edge_to_idx[ed] = e_idx
                     idx_to_edge.append(ed)
-                    consumers_lists.append([n_idx])
                     remaining.append(1)
                     remaining_xor.append(n_idx)
                 else:
-                    consumers_lists[e_idx].append(n_idx)
                     remaining[e_idx] += 1
                     remaining_xor[e_idx] ^= n_idx
                 consumed_ids.append(e_idx)
@@ -99,7 +92,6 @@ class LiveVariableTracker:
 
         self._idx_to_edge = idx_to_edge
         self._node_consumed = node_consumed
-        self._edge_consumers: list[tuple[int, ...]] = [tuple(cs) for cs in consumers_lists]
         self._remaining = remaining
         self._remaining_xor = remaining_xor
         return edge_to_idx
@@ -159,7 +151,6 @@ class LiveVariableTracker:
         if not consumed or self._consumer_marked[n_idx]:
             return
         self._consumer_marked[n_idx] = True
-        self._maintenance_edge_ops += len(consumed)
 
         remaining = self._remaining
         remaining_xor = self._remaining_xor
@@ -196,7 +187,6 @@ class LiveVariableTracker:
         outputs = self._node_outputs[n_idx]
         if not outputs:
             return
-        self._maintenance_edge_ops += len(outputs)
 
         remaining = self._remaining
         remaining_xor = self._remaining_xor
@@ -218,10 +208,6 @@ class LiveVariableTracker:
             if not in_live[e_idx]:
                 in_live[e_idx] = True
                 self._live_edges.add(e_idx)
-                consumers = self._edge_consumers[e_idx]
-                self._maintenance_edge_ops += len(consumers)
-                for c_idx in consumers:
-                    self._live_input_count[c_idx] += 1
                 if rem == 1:
                     sole_c = remaining_xor[e_idx]
                     self._retiring_live[sole_c] += 1
@@ -231,7 +217,6 @@ class LiveVariableTracker:
         consumed = self._node_consumed[n_idx]
         if not consumed:
             return
-        self._maintenance_edge_ops += len(consumed)
 
         remaining = self._remaining
         in_live = self._in_live
@@ -246,10 +231,6 @@ class LiveVariableTracker:
             if in_live[e_idx]:
                 in_live[e_idx] = False
                 self._live_edges.discard(e_idx)
-                consumers = self._edge_consumers[e_idx]
-                self._maintenance_edge_ops += len(consumers)
-                for c_idx in consumers:
-                    self._live_input_count[c_idx] -= 1
 
     def clear_all(self) -> None:
         """Clear register-live state (preserving storage frontier and consumer counts)."""
@@ -258,19 +239,11 @@ class LiveVariableTracker:
         dirty = self._dirty_nodes
         for e_idx in self._live_edges:
             self._in_live[e_idx] = False
-            consumers = self._edge_consumers[e_idx]
-            self._maintenance_edge_ops += 1 + len(consumers)
-            for c_idx in consumers:
-                self._live_input_count[c_idx] -= 1
             if self._remaining[e_idx] == 1:
                 sole_c = self._remaining_xor[e_idx]
                 self._retiring_live[sole_c] -= 1
                 dirty.add(sole_c)
         self._live_edges.clear()
-
-    def notify_cut(self) -> None:
-        """Advance the chunk-boundary epoch counter."""
-        self._cut_epoch += 1
 
     def drain_dirty_nodes(self) -> tuple[NodeId, ...]:
         """Return and clear nodes whose retiring live/frontier counts changed."""
@@ -283,10 +256,6 @@ class LiveVariableTracker:
 
     # ===== O(1) / O(out_degree) Queries =====
 
-    def cut_epoch(self) -> int:
-        """Return the number of chunk boundaries seen so far."""
-        return self._cut_epoch
-
     def count_live(self) -> int:
         """Return the number of currently register-live edges."""
         return len(self._live_edges)
@@ -294,18 +263,6 @@ class LiveVariableTracker:
     def count_storage_frontier(self) -> int:
         """Return the number of produced edges still awaiting unscheduled consumers."""
         return len(self._storage_frontier_edges)
-
-    def consumes_live(self, node_id: NodeId) -> bool:
-        """Return whether `node_id` consumes any currently register-live edge (O(1))."""
-        idx = self._node_to_idx.get(node_id)
-        return idx is not None and self._live_input_count[idx] > 0
-
-    def is_retiring_or_consumes_live(self, node_id: NodeId) -> bool:
-        """Return whether `node_id` consumes any live edge or retires a frontier edge (O(1))."""
-        idx = self._node_to_idx.get(node_id)
-        if idx is None:
-            return False
-        return self._live_input_count[idx] > 0 or self._retiring_frontier[idx] > 0
 
     def _created_count(self, idx: int, active_flags: list[bool]) -> int:
         outputs = self._node_outputs[idx]

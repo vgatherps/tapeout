@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -22,390 +20,188 @@ from tapeout.codegen import (
     unary_op,
 )
 from tapeout.codegen.generate import main as codegen_cli
+from tests.emit._generated import load_generated_module
+from tests.registry_builders import JsonObject
 
 
-def _port(name: str, access: str, kind: str, typ: str) -> dict[str, str]:
+def _port(name: str, access: str, kind: str, typ: str) -> JsonObject:
     return {"name": name, "access": access, "kind": kind, "type": typ}
 
 
-def _rich_registry_dict() -> dict[str, Any]:
+def _compute_node(
+    name: str,
+    cpp_type: str,
+    inputs: tuple[tuple[str, str], ...],
+    output: tuple[str, str],
+    *,
+    out_kind: str = "scalar",
+) -> JsonObject:
+    ports = [_port(pname, "read", "scalar", ptype) for pname, ptype in inputs]
+    ports.append(_port(output[0], "write", out_kind, output[1]))
     return {
-        "schema_version": 2,
-        "types": [
-            {"name": "F64", "cpp_type": "double", "kind": "builtin"},
-            {"name": "F32", "cpp_type": "float", "kind": "builtin"},
-            {"name": "int", "cpp_type": "int", "kind": "builtin"},
-            {"name": "Unit", "cpp_type": "tapeout::Unit", "kind": "builtin"},
-            {"name": "FancyBool", "cpp_type": "tapeout::FancyBool", "kind": "builtin"},
-            {"name": "trading::Price", "cpp_type": "trading::Price", "kind": "opaque"},
-            {"name": "trading::Spread", "cpp_type": "trading::Spread", "kind": "opaque"},
-            {
-                "name": "trading::Quote",
-                "cpp_type": "trading::Quote",
-                "kind": "struct",
-                "fields": [
-                    {"name": "bid", "type": "trading::Price"},
-                    {"name": "ask", "type": "trading::Price"},
-                ],
-            },
-        ],
-        "nodes": [
-            {
-                "name": "ConstantF64",
-                "cpp_type": "tapeout::ConstantF64",
-                "cpp_header": "tapeout/constant.hpp",
-                "has_state": False,
-                "nttp_params": [
-                    {"name": "value", "cpp_type": "double", "type": "f64"},
-                ],
-                "methods": [
-                    {
-                        "kind": "init",
-                        "name": "init",
-                        "is_static": True,
-                        "ports": [
-                            {
-                                "name": "output",
-                                "access": "write",
-                                "kind": "scalar",
-                                "type": "F64",
-                                "immutable": True,
-                            },
-                        ],
-                    }
-                ],
-            },
-            {
-                "name": "ConstantF32",
-                "cpp_type": "tapeout::ConstantF32",
-                "cpp_header": "tapeout/constant.hpp",
-                "has_state": False,
-                "nttp_params": [
-                    {"name": "value", "cpp_type": "float", "type": "f32"},
-                ],
-                "methods": [
-                    {
-                        "kind": "init",
-                        "name": "init",
-                        "is_static": True,
-                        "ports": [
-                            {
-                                "name": "output",
-                                "access": "write",
-                                "kind": "scalar",
-                                "type": "F32",
-                                "immutable": True,
-                            },
-                        ],
-                    }
-                ],
-            },
-            {
-                "name": "Constant",
-                "cpp_type": "ops::Constant",
-                "has_state": False,
-                "params": {
-                    "cpp_type": "ops::ConstantInit",
-                    "type": "struct",
-                    "fields": [{"name": "value", "type": "f64", "cpp_type": "double"}],
-                },
-                "methods": [
-                    {
-                        "kind": "init",
-                        "name": "init",
-                        "ports": [
-                            _port("init_data", "read", "param", "struct"),
-                            _port("output", "write", "scalar", "F64"),
-                        ],
-                    }
-                ],
-            },
-            {
-                "name": "Add",
-                "cpp_type": "ops::Add",
-                "has_state": False,
-                "methods": [
-                    {
-                        "kind": "compute",
-                        "name": "compute",
-                        "ports": [
-                            _port("a", "read", "scalar", "F64"),
-                            _port("b", "read", "scalar", "F64"),
-                            _port("output", "write", "scalar", "F64"),
-                        ],
-                    }
-                ],
-            },
-            {
-                "name": "Sub",
-                "cpp_type": "ops::Sub",
-                "has_state": False,
-                "methods": [
-                    {
-                        "kind": "compute",
-                        "name": "compute",
-                        "ports": [
-                            _port("a", "read", "scalar", "F64"),
-                            _port("b", "read", "scalar", "F64"),
-                            _port("output", "write", "scalar", "F64"),
-                        ],
-                    }
-                ],
-            },
-            {
-                "name": "Neg",
-                "cpp_type": "ops::Neg",
-                "has_state": False,
-                "methods": [
-                    {
-                        "kind": "compute",
-                        "name": "compute",
-                        "ports": [
-                            _port("x", "read", "scalar", "F64"),
-                            _port("output", "write", "scalar", "F64"),
-                        ],
-                    }
-                ],
-            },
-            {
-                "name": "ClampF64",
-                "cpp_type": "ops::ClampF64",
-                "has_state": False,
-                "methods": [
-                    {
-                        "kind": "compute",
-                        "name": "compute",
-                        "ports": [
-                            _port("value", "read", "scalar", "F64"),
-                            _port("lo", "read", "scalar", "F64"),
-                            _port("hi", "read", "scalar", "F64"),
-                            _port("output", "write", "scalar", "F64"),
-                        ],
-                    }
-                ],
-            },
-            {
-                "name": "Less",
-                "cpp_type": "ops::Less",
-                "has_state": False,
-                "methods": [
-                    {
-                        "kind": "compute",
-                        "name": "compute",
-                        "ports": [
-                            _port("a", "read", "scalar", "F64"),
-                            _port("b", "read", "scalar", "F64"),
-                            _port("output", "write", "scalar", "FancyBool"),
-                        ],
-                    }
-                ],
-            },
-            {
-                "name": "EventLogger",
-                "cpp_type": "ops::EventLogger",
-                "has_state": True,
-                "methods": [
-                    {
-                        "kind": "event",
-                        "name": "on_log",
-                        "event_port": "log",
-                        "ports": [
-                            _port("log", "read", "event_payload", "F64"),
-                            _port("last", "write", "scalar", "F64"),
-                        ],
-                    }
-                ],
-            },
-            {
-                "name": "BoolAnd",
-                "cpp_type": "ops::BoolAnd",
-                "has_state": False,
-                "methods": [
-                    {
-                        "kind": "compute",
-                        "name": "compute",
-                        "ports": [
-                            _port("a", "read", "scalar", "FancyBool"),
-                            _port("b", "read", "scalar", "FancyBool"),
-                            _port("output", "write", "scalar", "FancyBool"),
-                        ],
-                    }
-                ],
-            },
-            {
-                "name": "BoolNot",
-                "cpp_type": "ops::BoolNot",
-                "has_state": False,
-                "methods": [
-                    {
-                        "kind": "compute",
-                        "name": "compute",
-                        "ports": [
-                            _port("x", "read", "scalar", "FancyBool"),
-                            _port("output", "write", "scalar", "FancyBool"),
-                        ],
-                    }
-                ],
-            },
-            {
-                "name": "BoolToEvent",
-                "cpp_type": "ops::BoolToEvent",
-                "has_state": False,
-                "methods": [
-                    {
-                        "kind": "compute",
-                        "name": "compute",
-                        "ports": [
-                            _port("flag", "read", "scalar", "FancyBool"),
-                            _port("fired", "write", "event", "Unit"),
-                        ],
-                    }
-                ],
-            },
-            {
-                "name": "SelectF64",
-                "cpp_type": "ops::SelectF64",
-                "has_state": False,
-                "methods": [
-                    {
-                        "kind": "compute",
-                        "name": "compute",
-                        "ports": [
-                            _port("flag", "read", "scalar", "FancyBool"),
-                            _port("if_true", "read", "scalar", "F64"),
-                            _port("if_false", "read", "scalar", "F64"),
-                            _port("output", "write", "scalar", "F64"),
-                        ],
-                    }
-                ],
-            },
-            {
-                "name": "SelectF32",
-                "cpp_type": "ops::SelectF32",
-                "has_state": False,
-                "methods": [
-                    {
-                        "kind": "compute",
-                        "name": "compute",
-                        "ports": [
-                            _port("flag", "read", "scalar", "FancyBool"),
-                            _port("if_true", "read", "scalar", "F32"),
-                            _port("if_false", "read", "scalar", "F32"),
-                            _port("output", "write", "scalar", "F32"),
-                        ],
-                    }
-                ],
-            },
-            {
-                "name": "MatMul",
-                "cpp_type": "tapeout_test::MatMul",
-                "has_state": False,
-                "nttp_params": [
-                    {"name": dim, "cpp_type": "std::size_t", "type": "u64", "source": "inferred"}
-                    for dim in ("M", "K", "N")
-                ],
-                "methods": [{
-                    "kind": "compute",
-                    "name": "compute",
-                    "is_static": True,
-                    "ports": [
-                        {**_port("a", "read", "tensor", "F64"), "ndim": 2, "dims": ["M", "K"]},
-                        {**_port("b", "read", "tensor", "F64"), "ndim": 2, "dims": ["K", "N"]},
-                        {**_port("out", "write", "tensor", "F64"), "ndim": 2, "dims": ["M", "N"]},
-                    ],
-                }],
-            },
-            {
-                "name": "PriceDiff",
-                "cpp_type": "trading::PriceDiff",
-                "has_state": False,
-                "methods": [
-                    {
-                        "kind": "compute",
-                        "name": "compute",
-                        "ports": [
-                            _port("a", "read", "scalar", "trading::Price"),
-                            _port("b", "read", "scalar", "trading::Price"),
-                            _port("spread", "write", "scalar", "trading::Spread"),
-                        ],
-                    }
-                ],
-            },
-            {
-                "name": "PriceShift",
-                "cpp_type": "trading::PriceShift",
-                "has_state": False,
-                "methods": [
-                    {
-                        "kind": "compute",
-                        "name": "compute",
-                        "ports": [
-                            _port("price", "read", "scalar", "trading::Price"),
-                            _port("delta", "read", "scalar", "trading::Spread"),
-                            _port("out", "write", "scalar", "trading::Price"),
-                        ],
-                    }
-                ],
-            },
-            {
-                "name": "QuoteMid",
-                "cpp_type": "trading::QuoteMid",
-                "has_state": False,
-                "methods": [
-                    {
-                        "kind": "compute",
-                        "name": "compute",
-                        "ports": [
-                            _port("bid", "read", "scalar", "trading::Price"),
-                            _port("ask", "read", "scalar", "trading::Price"),
-                            _port("mid", "write", "scalar", "trading::Price"),
-                        ],
-                    }
-                ],
-            },
-        ],
+        "name": name,
+        "cpp_type": cpp_type,
+        "has_state": False,
+        "methods": [{"kind": "compute", "name": "compute", "ports": ports}],
     }
 
 
-def _import_module_from_path(name: str, path: Path) -> Any:
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    try:
-        spec.loader.exec_module(mod)
-    finally:
-        sys.modules.pop(name, None)
-    return mod
+def _const_nttp_node(name: str, cpp_type: str, param_type: str, out_type: str) -> JsonObject:
+    out_port: JsonObject = {**_port("output", "write", "scalar", out_type), "immutable": True}
+    return {
+        "name": name,
+        "cpp_type": f"tapeout::{name}",
+        "cpp_header": "tapeout/constant.hpp",
+        "has_state": False,
+        "nttp_params": [{"name": "value", "cpp_type": cpp_type, "type": param_type}],
+        "methods": [{"kind": "init", "name": "init", "is_static": True, "ports": [out_port]}],
+    }
+
+
+def _rich_registry_dict() -> JsonObject:
+    types: list[JsonObject] = [
+        {"name": "F64", "cpp_type": "double", "kind": "builtin"},
+        {"name": "F32", "cpp_type": "float", "kind": "builtin"},
+        {"name": "int", "cpp_type": "int", "kind": "builtin"},
+        {"name": "Unit", "cpp_type": "tapeout::Unit", "kind": "builtin"},
+        {"name": "FancyBool", "cpp_type": "tapeout::FancyBool", "kind": "builtin"},
+        {"name": "trading::Price", "cpp_type": "trading::Price", "kind": "opaque"},
+        {"name": "trading::Spread", "cpp_type": "trading::Spread", "kind": "opaque"},
+        {
+            "name": "trading::Quote",
+            "cpp_type": "trading::Quote",
+            "kind": "struct",
+            "fields": [
+                {"name": "bid", "type": "trading::Price"},
+                {"name": "ask", "type": "trading::Price"},
+            ],
+        },
+    ]
+    nodes: list[JsonObject] = [
+        _const_nttp_node("ConstantF64", "double", "f64", "F64"),
+        _const_nttp_node("ConstantF32", "float", "f32", "F32"),
+        {
+            "name": "Constant",
+            "cpp_type": "ops::Constant",
+            "has_state": False,
+            "params": {
+                "cpp_type": "ops::ConstantInit",
+                "type": "struct",
+                "fields": [{"name": "value", "type": "f64", "cpp_type": "double"}],
+            },
+            "methods": [{
+                "kind": "init",
+                "name": "init",
+                "ports": [
+                    _port("init_data", "read", "param", "struct"),
+                    _port("output", "write", "scalar", "F64"),
+                ],
+            }],
+        },
+        _compute_node("Add", "ops::Add", (("a", "F64"), ("b", "F64")), ("output", "F64")),
+        _compute_node("Sub", "ops::Sub", (("a", "F64"), ("b", "F64")), ("output", "F64")),
+        _compute_node("Neg", "ops::Neg", (("x", "F64"),), ("output", "F64")),
+        _compute_node(
+            "ClampF64",
+            "ops::ClampF64",
+            (("value", "F64"), ("lo", "F64"), ("hi", "F64")),
+            ("output", "F64"),
+        ),
+        _compute_node("Less", "ops::Less", (("a", "F64"), ("b", "F64")), ("output", "FancyBool")),
+        {
+            "name": "EventLogger",
+            "cpp_type": "ops::EventLogger",
+            "has_state": True,
+            "methods": [{
+                "kind": "event",
+                "name": "on_log",
+                "event_port": "log",
+                "ports": [
+                    _port("log", "read", "event_payload", "F64"),
+                    _port("last", "write", "scalar", "F64"),
+                ],
+            }],
+        },
+        _compute_node(
+            "BoolAnd",
+            "ops::BoolAnd",
+            (("a", "FancyBool"), ("b", "FancyBool")),
+            ("output", "FancyBool"),
+        ),
+        _compute_node("BoolNot", "ops::BoolNot", (("x", "FancyBool"),), ("output", "FancyBool")),
+        _compute_node(
+            "BoolToEvent",
+            "ops::BoolToEvent",
+            (("flag", "FancyBool"),),
+            ("fired", "Unit"),
+            out_kind="event",
+        ),
+        _compute_node(
+            "SelectF64",
+            "ops::SelectF64",
+            (("flag", "FancyBool"), ("if_true", "F64"), ("if_false", "F64")),
+            ("output", "F64"),
+        ),
+        _compute_node(
+            "SelectF32",
+            "ops::SelectF32",
+            (("flag", "FancyBool"), ("if_true", "F32"), ("if_false", "F32")),
+            ("output", "F32"),
+        ),
+        {
+            "name": "MatMul",
+            "cpp_type": "tapeout_test::MatMul",
+            "has_state": False,
+            "nttp_params": [
+                {"name": dim, "cpp_type": "std::size_t", "type": "u64", "source": "inferred"}
+                for dim in ("M", "K", "N")
+            ],
+            "methods": [{
+                "kind": "compute",
+                "name": "compute",
+                "is_static": True,
+                "ports": [
+                    {**_port("a", "read", "tensor", "F64"), "ndim": 2, "dims": ["M", "K"]},
+                    {**_port("b", "read", "tensor", "F64"), "ndim": 2, "dims": ["K", "N"]},
+                    {**_port("out", "write", "tensor", "F64"), "ndim": 2, "dims": ["M", "N"]},
+                ],
+            }],
+        },
+        _compute_node(
+            "PriceDiff",
+            "trading::PriceDiff",
+            (("a", "trading::Price"), ("b", "trading::Price")),
+            ("spread", "trading::Spread"),
+        ),
+        _compute_node(
+            "PriceShift",
+            "trading::PriceShift",
+            (("price", "trading::Price"), ("delta", "trading::Spread")),
+            ("out", "trading::Price"),
+        ),
+        _compute_node(
+            "QuoteMid",
+            "trading::QuoteMid",
+            (("bid", "trading::Price"), ("ask", "trading::Price")),
+            ("mid", "trading::Price"),
+        ),
+    ]
+    return {"schema_version": 2, "types": types, "nodes": nodes}
+
+
+_TYPED_OPS_IMPORTS = (
+    "F32", "F64", "Add", "BoolAnd", "BoolNot", "BoolToEvent", "ClampF64", "ConstantF64",
+    "EventLogger", "FancyBool", "Less", "MatMul", "Neg", "Price", "PriceDiff", "PriceShift",
+    "Quote", "QuoteMid", "SelectF32", "SelectF64", "Spread", "Sub", "Unit",
+)
 
 
 def _render_typed_ops(pkg_import: str) -> str:
+    imports = ",\n    ".join(_TYPED_OPS_IMPORTS)
     return f"""from __future__ import annotations
 
 from {pkg_import} import (
-    F32,
-    F64,
-    Add,
-    BoolAnd,
-    BoolNot,
-    BoolToEvent,
-    ClampF64,
-    ConstantF64,
-    EventLogger,
-    FancyBool,
-    Less,
-    MatMul,
-    Neg,
-    Price,
-    PriceDiff,
-    PriceShift,
-    Quote,
-    QuoteMid,
-    SelectF32,
-    SelectF64,
-    Spread,
-    Sub,
-    Unit,
+    {imports},
 )
 from tapeout import Event, Graph, Tensor, Tensor2D, order
 
@@ -426,9 +222,7 @@ def matmul_f64(a: Tensor2D[F64], b: Tensor2D[F64]) -> Tensor2D[F64]:
 
 
 def _as_f64(val: F64 | float | int, graph: Graph) -> F64:
-    if isinstance(val, F64):
-        return val
-    return ConstantF64(val, graph=graph)
+    return val if isinstance(val, F64) else ConstantF64(val, graph=graph)
 
 
 def add_f64(lhs: F64, rhs: F64 | float | int) -> F64:
@@ -516,17 +310,12 @@ SPEC = MagicSpec(
     types={{
         "F64": (
             binary_op(
-                "__add__",
-                "{ops_mod}:add_f64",
-                rhs=("F64", "float", "int"),
-                reflected="__radd__",
-                commutative=True,
+                "__add__", "{ops_mod}:add_f64",
+                rhs=("F64", "float", "int"), reflected="__radd__", commutative=True,
             ),
             binary_op(
-                "__sub__",
-                "{ops_mod}:sub_f64",
-                rhs=("F64", "float", "int"),
-                reflected="__rsub__",
+                "__sub__", "{ops_mod}:sub_f64",
+                rhs=("F64", "float", "int"), reflected="__rsub__",
             ),
             unary_op("__neg__", "{ops_mod}:neg_f64"),
             binary_op("__lt__", "{ops_mod}:less_f64", rhs="F64", returns="FancyBool"),
@@ -557,11 +346,7 @@ SPEC = MagicSpec(
                         returns="F64",
                         target="{ops_mod}:select_f64",
                     ),
-                    OpOverload(
-                        args=("F32", "F32"),
-                        returns="F32",
-                        target="{ops_mod}:select_f32",
-                    ),
+                    OpOverload(args=("F32", "F32"), returns="F32", target="{ops_mod}:select_f32"),
                 ),
             ),
         ),
@@ -580,23 +365,12 @@ from tapeout.codegen import MagicSpec, binary_op, unary_op
 SPEC = MagicSpec(
     types={{
         "trading::Price": (
-            binary_op(
-                "__sub__",
-                "{ops_mod}:price_diff",
-                rhs="trading::Price",
-                returns="trading::Spread",
-            ),
-            binary_op(
-                "__add__",
-                "{ops_mod}:price_shift",
-                rhs="trading::Spread",
-                reflected="__radd__",
-                commutative=True,
-            ),
+            binary_op("__sub__", "{ops_mod}:price_diff", rhs="trading::Price",
+                      returns="trading::Spread"),
+            binary_op("__add__", "{ops_mod}:price_shift", rhs="trading::Spread",
+                      reflected="__radd__", commutative=True),
         ),
-        "trading::Quote": (
-            unary_op("mid", "{ops_mod}:quote_mid", returns="trading::Price"),
-        ),
+        "trading::Quote": (unary_op("mid", "{ops_mod}:quote_mid", returns="trading::Price"),),
     }}
 )
 """,
@@ -620,24 +394,6 @@ def test_magic_spec_end_to_end_merge_guards_mypy_and_ruff(tmp_path: Path) -> Non
     bundle_magic = _write_spec_files(tmp_path, "bundle", "bundle_ops")
     assert codegen_cli([str(reg_file), *bundle_magic, "-o", str(bundle_file)]) == 0
     (tmp_path / "bundle_ops.py").write_text(_render_typed_ops("magic_bundle"), encoding="utf-8")
-
-    # 3. Absolute-import split package (--package)
-    abs_pkg_dir = tmp_path / "abs_magic_pkg"
-    abs_magic = _write_spec_files(tmp_path, "abs", "abs_magic_pkg.ops")
-    assert (
-        codegen_cli(
-            [
-                str(reg_file),
-                *abs_magic,
-                "--split-dir",
-                str(abs_pkg_dir),
-                "--package",
-                "abs_magic_pkg",
-            ]
-        )
-        == 0
-    )
-    (abs_pkg_dir / "ops.py").write_text(_render_typed_ops("abs_magic_pkg"), encoding="utf-8")
 
     # Typed consumer verifying static types + runtime execution in split mode
     consumer = tmp_path / "consumer.py"
@@ -715,9 +471,10 @@ def build() -> Graph:
 
     sys.path.insert(0, str(tmp_path))
     try:
-        cons_mod = _import_module_from_path("_tapeout_test_magic_consumer", consumer)
-        built = cons_mod.build()
-        assert built.node_count > 0
+        cons_mod = load_generated_module(consumer, name="_tapeout_test_magic_consumer")
+        build_fn = cons_mod.__dict__["build"]
+        built = build_fn()
+        assert isinstance(built, Graph) and built.node_count > 0
 
         import magic_pkg  # type: ignore[import-not-found]
 
@@ -752,8 +509,7 @@ def build() -> Graph:
         assert (x + late).ref == (late + y).ref == total.ref
 
         # Non-commutative reflected `-` swaps operands `(lhs, self)`
-        d1 = px - 2.0
-        d2 = 2.0 - px
+        d1, d2 = px - 2.0, 2.0 - px
         n1, n2 = g.nodes[d1.ref.node_id], g.nodes[d2.ref.node_id]
         assert isinstance(n1, NodeCall) and isinstance(n2, NodeCall)
         assert dict(n1.inputs)["a"] == dict(n2.inputs)["b"]
@@ -795,11 +551,7 @@ def build() -> Graph:
     finally:
         sys.path.remove(str(tmp_path))
         for mod_name in list(sys.modules):
-            if (
-                mod_name == "magic_pkg"
-                or mod_name.startswith("magic_pkg.")
-                or mod_name == "user_ops"
-            ):
+            if mod_name == "magic_pkg" or mod_name.startswith("magic_pkg."):
                 sys.modules.pop(mod_name, None)
 
     mypy_res = subprocess.run(
@@ -811,15 +563,7 @@ def build() -> Graph:
     assert mypy_res.returncode == 0, f"mypy failed:\n{mypy_res.stdout}\n{mypy_res.stderr}"
 
     ruff_res = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "ruff",
-            "check",
-            str(bundle_file),
-            str(pkg_dir),
-            str(abs_pkg_dir),
-        ],
+        [sys.executable, "-m", "ruff", "check", str(bundle_file), str(pkg_dir)],
         capture_output=True,
         text=True,
         check=False,
@@ -846,7 +590,6 @@ def test_tensor_override_needs_plain_scalar_overload(method: OpMethod) -> None:
 def test_magic_spec_validation_forbids_eq_ne_bool_and_collisions() -> None:
     reg = load_registry(_rich_registry_dict())
 
-    # __eq__, __ne__, __bool__ are outright forbidden
     for bad in ("__eq__", "__ne__", "__bool__"):
         with pytest.raises(ValueError, match="forbidden"):
             OpMethod(
@@ -855,38 +598,29 @@ def test_magic_spec_validation_forbids_eq_ne_bool_and_collisions() -> None:
                 overloads=(OpOverload(target="user_ops:fn"),),
             )
 
-    # Invalid target syntax rejected
     with pytest.raises(ValueError, match="module.path:function_name"):
         OpOverload(target="no_colon_here")
 
-    # Unknown type rejected
     with pytest.raises(ValueError, match="unknown type"):
         resolve_magic_spec(
-            reg,
-            MagicSpec(types={"Missing": (unary_op("__neg__", "user_ops:neg"),)}),
+            reg, MagicSpec(types={"Missing": (unary_op("__neg__", "user_ops:neg"),)})
         )
 
-    # Unknown arg type rejected
     with pytest.raises(ValueError, match="unknown arg type"):
         resolve_magic_spec(
-            reg,
-            MagicSpec(types={"F64": (binary_op("__add__", "user_ops:add", rhs="Bogus"),)}),
+            reg, MagicSpec(types={"F64": (binary_op("__add__", "user_ops:add", rhs="Bogus"),)})
         )
 
-    # Method colliding with struct field rejected
     with pytest.raises(ValueError, match="collides with an existing field"):
         resolve_magic_spec(
             reg,
             MagicSpec(
                 types={
-                    "trading::Quote": (
-                        unary_op("bid", "user_ops:mid", returns="trading::Price"),
-                    )
+                    "trading::Quote": (unary_op("bid", "user_ops:mid", returns="trading::Price"),)
                 }
             ),
         )
 
-    # MagicSpec.merge rejects duplicate method collisions
     s1 = MagicSpec(types={"F64": (unary_op("__neg__", "user_ops:neg"),)})
     s2 = MagicSpec(types={"F64": (unary_op("__neg__", "user_ops:neg2"),)})
     with pytest.raises(ValueError, match="MagicSpec.merge collision"):

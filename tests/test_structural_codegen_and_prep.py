@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import importlib
 import inspect
 import json
 import math
@@ -67,7 +66,7 @@ from tapeout.registry import (
 )
 from tapeout.types.links import External, Value
 from tapeout.types.scalar import Scalar
-from tests.emit._generated import generate_and_load
+from tests.emit._generated import generate_and_load, load_generated_module
 from tests.registry_builders import (
     JsonObject,
     _compute,
@@ -259,13 +258,11 @@ def _import_split_pkg(
         generate_nodes_code(schema, types_module=".types"), encoding="utf-8"
     )
     (pkg / "__init__.py").write_text(generate_split_init_code(schema), encoding="utf-8")
-    sys.path.insert(0, str(tmp_path))
     try:
-        return importlib.import_module(pkg_name)
+        return load_generated_module(pkg / "__init__.py", name=pkg_name)
     finally:
-        sys.path.remove(str(tmp_path))
         for k in list(sys.modules):
-            if k == pkg_name or k.startswith(f"{pkg_name}."):
+            if k.startswith(f"{pkg_name}."):
                 sys.modules.pop(k, None)
 
 

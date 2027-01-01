@@ -134,14 +134,13 @@ distinguishes two lifetimes for every data edge that has at least one consumer:
 
 Query and maintenance costs are cleanly separated:
 
-- **O(1) incremental counters & dirty-node notifications**: `count_live`,
-  `count_storage_frontier`, `consumes_live`, and `is_retiring_or_consumes_live` execute in
-  strictly **O(1)** time using per-node counters (`_live_input_count`, `_retiring_frontier`,
-  `_retiring_live`) backed by `remaining_xor[e]` (bitwise XOR of unscheduled consumer
-  indices, identifying the sole remaining consumer in O(1) when `remaining[e] == 1`).
-  Whenever a node's retiring count changes (on `remaining: 2 -> 1`, single-consumer output
-  activation, or `clear_all()`), that node is added to `_dirty_nodes` and drained via
-  `drain_dirty_nodes()`.
+- **O(1) incremental counters & dirty-node notifications**: `count_live` and
+  `count_storage_frontier` execute in strictly **O(1)** time, and per-node retiring
+  counters (`_retiring_frontier`, `_retiring_live`) are maintained via `remaining_xor[e]`
+  (bitwise XOR of unscheduled consumer indices, identifying the sole remaining consumer in
+  O(1) when `remaining[e] == 1`). Whenever a node's retiring count changes (on
+  `remaining: 2 -> 1`, single-consumer output activation, or `clear_all()`), that node is
+  added to `_dirty_nodes` and drained via `drain_dirty_nodes()`.
 - **Delta queries**: `compute_delta(node)` and `storage_frontier_delta(node)` read `retired`
   in O(1) from `_retiring_live` / `_retiring_frontier` and compute `created` directly over
   `node`'s own outputs in `O(out_degree(node))` (accurately handling self-consumed sole and

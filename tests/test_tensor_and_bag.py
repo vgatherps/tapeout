@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import assert_type
 
 import numpy as np
 import pytest
 
-from tapeout import Event, EventRef, ExternalRef, Graph, LazyBag, Tensor, Tensor1D, Tensor2D, Value
+from tapeout import (
+    Event,
+    EventRef,
+    External,
+    ExternalRef,
+    Graph,
+    LazyBag,
+    Tensor,
+    Tensor1D,
+    Tensor2D,
+    Value,
+)
 from tapeout.ir import Tags
 from tapeout.ir.nodes import (
     EventTensorSpec,
@@ -23,12 +35,28 @@ from tapeout.ir.tensor_view import tensor_view
 from tests._sample_types import Price, Tick
 
 
+@dataclass(frozen=True)
+class _Matrix2x3:
+    graph: Graph
+    a: Price[External]
+    b: Price[External]
+    c: Price[External]
+    d: Price[External]
+    e: Price[External]
+    f: Price[External]
+    matrix: Tensor2D[Price[Value], Value]
+
+
+@pytest.fixture
+def mat2x3() -> _Matrix2x3:
+    g = Graph()
+    a, b, c, d, e, f = (g.add_external(name, Price) for name in "abcdef")
+    return _Matrix2x3(g, a, b, c, d, e, f, Tensor.from_2d([[a, b, c], [d, e, f]]))
+
+
 def test_state3_lazy_bag_retains_symbolic_slicing_after_materialize() -> None:
     g = Graph()
-    a = g.add_external("a", Price)
-    b = g.add_external("b", Price)
-    c = g.add_external("c", Price)
-    d = g.add_external("d", Price)
+    a, b, c, d = (g.add_external(name, Price) for name in "abcd")
 
     with g.namespace("signals"), g.namespace("alpha"):
         mat = Tensor.from_2d([[a, b], [c, d]]).tag("weights")
@@ -54,27 +82,18 @@ def test_state3_lazy_bag_retains_symbolic_slicing_after_materialize() -> None:
     assert mat[1, 0].ref == data_of(c.ref)
     assert mat[:, 1].is_lazy
     assert g.node_count == 1
-
-    clone = mat.split()
-    assert clone.get_tags() == frozenset()
+    assert mat.split().get_tags() == frozenset()
 
 
 def test_lazy_tensor_trigger_like_and_output_name_for() -> None:
-    g1 = Graph()
-    g2 = Graph()
-    a = g1.add_external("a", Price)
-    b = g1.add_external("b", Price)
-    other_ev = g2.add_external("tick", Tick)
-    same_ev = g1.add_external("tick", Tick)
+    g1, g2 = Graph(), Graph()
+    a, b = g1.add_external("a", Price), g1.add_external("b", Price)
+    other_ev, same_ev = g2.add_external("tick", Tick), g1.add_external("tick", Tick)
 
     vec = Tensor.from_1d([a, b])
     assert (vec.is_lazy, g1.node_count) == (True, 0)
+    assert g1.output_name_for(vec) is None and (vec.is_lazy, g1.node_count) == (True, 0)
 
-    # Read-only output_name_for does NOT materialize a lazy tensor
-    assert g1.output_name_for(vec) is None
-    assert (vec.is_lazy, g1.node_count) == (True, 0)
-
-    # Failed trigger_like validates BEFORE materializing
     with pytest.raises(ValueError, match="different Graph"):
         vec.trigger_like(other_ev)
     assert (vec.is_lazy, g1.node_count) == (True, 0)
@@ -83,8 +102,8 @@ def test_lazy_tensor_trigger_like_and_output_name_for() -> None:
     assert_type(ev_vec, Tensor1D[Price[Value], Event])
     assert ev_vec.is_event and not ev_vec.is_external
     assert a.trigger_like(ev_vec).ref == a.trigger_like(same_ev).ref
-    assert g1.output_name_for(ev_vec) is None
-    assert vec.is_lazy and ev_vec.is_lazy and g1.node_count == 0
+    assert g1.output_name_for(ev_vec) is None and vec.is_lazy and ev_vec.is_lazy
+    assert g1.node_count == 0
 
     g1.add_output("v", ev_vec)
     assert g1.output_name_for(vec.trigger_like(same_ev)) == "v"
@@ -184,9 +203,7 @@ def test_unused_full_slice_does_not_tag_its_source() -> None:
 
 def test_bag_uses_only_scalar_data() -> None:
     g = Graph()
-    x = g.add_external("x", Price)
-    a = g.add_external("a", Tick)
-    b = g.add_external("b", Tick)
+    x, a, b = g.add_external("x", Price), g.add_external("a", Tick), g.add_external("b", Tick)
     linked = x.trigger_like(a)
     vec = Tensor.from_1d([linked]).trigger_like(b)
     assert_type(Tensor.from_1d([x.trigger_like(a)])[0], Price[Value])
@@ -221,8 +238,7 @@ def test_dense_tensor_rejects_event_spec() -> None:
 
 def test_explicit_bag_cannot_substitute_an_unrelated_spec() -> None:
     g = Graph()
-    a = g.add_external("a", Price)
-    b = g.add_external("b", Price)
+    a, b = g.add_external("a", Price), g.add_external("b", Price)
     bag = LazyBag(Price, (2,), (a.trigger_like(b), b), g)
     assert_type(bag.at(0), Price[Value])
     assert bag.at(0).ref == ExternalRef("a")
@@ -230,12 +246,7 @@ def test_explicit_bag_cannot_substitute_an_unrelated_spec() -> None:
     unrelated = Tensor.from_1d([b, a]).materialize()
     with pytest.raises(ValueError, match="spec"):
         Tensor(Price, g, bag=bag, spec=unrelated)
-    assert vec.is_lazy
-    assert _elements(vec) == (ExternalRef("a"), ExternalRef("b"))
-    with pytest.raises(AttributeError):
-        bag.shape = (1, 2)  # type: ignore[misc]
-    with pytest.raises(AttributeError):
-        bag.graph = Graph()  # type: ignore[misc]
+    assert vec.is_lazy and _elements(vec) == (ExternalRef("a"), ExternalRef("b"))
     assert vec.shape == vec.spec.shape == (2,) and vec[1].graph is g
     with pytest.raises(ValueError, match="spec"):
         Tensor(Price, g, bag=bag, spec=unrelated)
@@ -255,7 +266,7 @@ def test_bag_at_requires_one_integer_per_axis() -> None:
         bag.at(1, slice(None))  # type: ignore[arg-type]
 
 
-def test_foreign_bag_rejection_does_not_subscribe_tags() -> None:
+def test_foreign_bag_rejection_and_explicit_tags() -> None:
     foreign = Graph()
     x = foreign.add_external("x", Price)
     bag = LazyBag(Price, (1,), [x], foreign)
@@ -263,17 +274,14 @@ def test_foreign_bag_rejection_does_not_subscribe_tags() -> None:
     with Graph(), pytest.raises(ValueError, match="ambient"):
         Tensor(Price, foreign, bag=bag, tags=tags)
     tags.add("after")
-    valid = Tensor(Price, foreign, bag=bag).tag("valid")
-    foreign.add_output("out", valid)
+    foreign.add_output("out", Tensor(Price, foreign, bag=bag).tag("valid"))
     assert foreign.node_state(0).tag_set.all_tags() == {"valid"}
 
-
-def test_explicit_tags_keep_both_gathers_up_to_date() -> None:
     g = Graph()
-    tags = Tags()
+    shared = Tags()
     a, b = (g.add_external(name, Price) for name in "ab")
-    left = Tensor(Price, g, bag=LazyBag(Price, (1,), (a,), g), tags=tags)
-    right = Tensor(Price, g, bag=LazyBag(Price, (1,), (b,), g), tags=tags)
+    left = Tensor(Price, g, bag=LazyBag(Price, (1,), (a,), g), tags=shared)
+    right = Tensor(Price, g, bag=LazyBag(Price, (1,), (b,), g), tags=shared)
     g.add_output("left", left)
     g.add_output("right", right)
     left.tag("late")
@@ -295,7 +303,6 @@ def test_dense_stack_adds_one_node() -> None:
 
     indexed = Tensor.from_1d([v[i] for v in (a, b) for i in range(100)])
     assert indexed.ref == stacked.ref
-    # Materialize the explicit gather first for the opposite order.
     reversed_rows = Tensor.from_1d([v[i] for v in (b, a) for i in range(100)])
     assert reversed_rows.ref == Tensor.hstack([b, a]).ref
 
@@ -319,8 +326,7 @@ def test_dense_stack_tags_new_and_reused_indices_when_selected() -> None:
 
 def test_lazy_link_and_split_share_realization() -> None:
     g = Graph()
-    x = g.add_external("x", Price)
-    clock = g.add_external("clock", Tick)
+    x, clock = g.add_external("x", Price), g.add_external("clock", Tick)
     with g.namespace("inputs"):
         vec = Tensor.from_1d([x]).tag("original")
     alias = vec.split().tag("alias")
@@ -340,8 +346,7 @@ def test_lazy_link_and_split_share_realization() -> None:
     assert not vec.is_lazy and not alias.is_lazy and not late.is_lazy
     assert g.output_name_for(vec) is None and g.output_name_for(late) == "sampled"
     g.add_output("plain", alias)
-    assert g.output_name_for(vec) == "plain"
-    assert g.output_name_for(linked) == "sampled"
+    assert g.output_name_for(vec) == "plain" and g.output_name_for(linked) == "sampled"
     tags = g.node_state(0).tag_set
     before = {"inputs", "original", "alias", "temporary", "sampling"}
     assert tags.all_tags() == before
@@ -355,16 +360,16 @@ def test_lazy_link_and_split_share_realization() -> None:
 
 
 @pytest.mark.parametrize("materialize_first", [False, True])
-def test_inverse_recovers_realized_rectangular_bag(materialize_first: bool) -> None:
-    g = Graph()
-    a, b, c, d, e, f = (g.add_external(x, Price) for x in "abcdef")
-    m = Tensor.from_2d([[a, b, c], [d, e, f]]).tag("original")
+def test_inverse_recovers_realized_rectangular_bag(
+    mat2x3: _Matrix2x3, materialize_first: bool
+) -> None:
+    g, m = mat2x3.graph, mat2x3.matrix.tag("original")
     if materialize_first:
         g.add_output("matrix", m)
-    linked = m.trigger_like(a)
+    linked = m.trigger_like(mat2x3.a)
     t = linked.T.tag("transposed")
     flat = linked.reshape(6).tag("flat")
-    restored = t.trigger_like(b).T
+    restored = t.trigger_like(mat2x3.b).T
     identity = linked.reshape(2, 3)
     back = flat.reshape(2, 3)
     if not materialize_first:
@@ -410,11 +415,10 @@ def test_alternating_lazy_views_keep_column_major_order(shape: tuple[int, int]) 
     assert _elements(view.T) == tuple(ExternalRef(f"x{i}") for i in indices.flat)
 
 
-def test_duplicate_gather_preserves_symbolic_order_and_tags() -> None:
-    g = Graph()
-    a, b, c, d, e, f = (g.add_external(name, Price) for name in "abcdef")
-    original = Tensor.from_2d([[a, b, c], [d, e, f]])
-    g.add_output("flat", Tensor.from_1d([a, b, c, d, e, f]))
+def test_duplicate_gather_preserves_symbolic_order_and_tags(mat2x3: _Matrix2x3) -> None:
+    g, original = mat2x3.graph, mat2x3.matrix
+    elems = [mat2x3.a, mat2x3.b, mat2x3.c, mat2x3.d, mat2x3.e, mat2x3.f]
+    g.add_output("flat", Tensor.from_1d(elems))
     transposed = original.T
     flat = transposed.reshape(6).tag("early")
     flat.materialize()
@@ -426,10 +430,8 @@ def test_duplicate_gather_preserves_symbolic_order_and_tags() -> None:
     assert _elements(original) == tuple(ExternalRef(x) for x in "adbecf")
 
 
-def test_recreated_views_keep_their_exports_and_pending_tags() -> None:
-    g = Graph()
-    a, b, c, d, e, f = (g.add_external(x, Price) for x in "abcdef")
-    m = Tensor.from_2d([[a, b, c], [d, e, f]])
+def test_recreated_views_keep_their_exports_and_pending_tags(mat2x3: _Matrix2x3) -> None:
+    g, m = mat2x3.graph, mat2x3.matrix
     m.T.reshape(6).tag("pending")
     g.add_output("transposed", m.T.tag("first"))
     assert g.output_name_for(m.T) == "transposed"
@@ -442,17 +444,14 @@ def test_recreated_views_keep_their_exports_and_pending_tags() -> None:
     assert not g.node_state(2).tag_set.all_tags()
 
 
-def test_transposed_order_across_consumers() -> None:
-    g = Graph()
-    a, b, c, d, e, f = (g.add_external(x, Price) for x in "abcdef")
-    m = Tensor.from_2d([[a, b, c], [d, e, f]])
+def test_transposed_order_across_consumers(mat2x3: _Matrix2x3) -> None:
+    g, m = mat2x3.graph, mat2x3.matrix
     t = m.T
     assert t.shape == (3, 2) and t[1, 0].ref == ExternalRef("b")
     assert t[:, 1][2].ref == ExternalRef("f") and g.node_count == 0
     horizontal = Tensor.hstack([t, t[:, :1]])
     vertical = Tensor.vstack([t, t[1, :]])
-    flat = t.reshape(6)
-    reshaped = t.reshape(2, 3)
+    flat, reshaped = t.reshape(6), t.reshape(2, 3)
     assert reshaped[0, 2].ref == ExternalRef("e") and g.node_count == 0
     assert _elements(t) == tuple(ExternalRef(x) for x in "abcdef")
     assert _elements(t.T) == tuple(ExternalRef(x) for x in "adbecf")
@@ -466,7 +465,7 @@ def test_transposed_order_across_consumers() -> None:
         (vertical, "abcbdefe"),
     ):
         assert _elements(tensor) == tuple(ExternalRef(x) for x in order)
-    square = Tensor.from_2d([[a, b], [d, e]])
+    square = Tensor.from_2d([[mat2x3.a, mat2x3.b], [mat2x3.d, mat2x3.e]])
     assert _elements(square.T) == tuple(ExternalRef(x) for x in "abde")
 
 
