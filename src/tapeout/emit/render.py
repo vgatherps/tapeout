@@ -1,7 +1,7 @@
 """Lower resolved calls and storage routes to addressable C++ expressions."""
 
 from collections.abc import Iterator, Mapping
-from itertools import chain
+from itertools import batched, chain
 
 from tapeout.emit._cpp import (
     cpp_type,
@@ -216,10 +216,23 @@ class Render:
         self.layout = plan_storage(
             [e.plan for e in spec.entries.values()], bound.access, bound.candidates if reuse else {}
         )
+        self.cleanups = {
+            i: method for i, node in bound.nodes.items()
+            for method in node.methods if method.kind == "cleanup"
+        }
+        self.cleanup_words = list(batched(self.cleanups, 64))
+        self.cleanup_slots = {
+            i: (word, bit) for word, instances in enumerate(self.cleanup_words)
+            for bit, i in enumerate(instances)
+        }
         self.flags: dict[ExternalRef | OutputRef, int] = self._init_flags()
         self.members: list[str] = ["std::int32_t pending = -1;"]
         if self.flags:
             self.members.append(f"bool flags[{len(self.flags)}] = {{}};")
+        if self.cleanup_words:
+            words = len(self.cleanup_words)
+            self.members.append(f"std::uint64_t ran_summary[{(words + 63) // 64}]{{}};")
+            self.members.append(f"std::uint64_t ran[{words}]{{}};")
         self._typed: set[int] = set()
         self._scratch()
 
@@ -744,6 +757,10 @@ class Render:
             )
         return self._loop(i, pointers, stmt)
 
+    def cleanup(self, i: int) -> str:
+        pointers, expr = self._call(i, self.cleanups[i], None)
+        return self._loop(i, pointers, expr + ";")
+
     def invoke(self, call: NodeId, entry: int | None) -> str:
         op = self.spec.calls[call]
         if op is None:
@@ -753,7 +770,15 @@ class Render:
             if entry is None and method.kind == "event":
                 return ""
             pointers, expr = self._call(op.instance, method, entry)
-            return self._loop(op.instance, pointers, expr + ";")
+            stmt = self._loop(op.instance, pointers, expr + ";")
+            if entry is not None and op.instance in self.cleanup_slots:
+                # Set before the call so a method that throws is still cleaned up.
+                word, bit = self.cleanup_slots[op.instance]
+                return (
+                    f"b->ran_summary[{word // 64}] |= std::uint64_t{{1}} << {word % 64}; "
+                    f"b->ran[{word}] |= std::uint64_t{{1}} << {bit}; {stmt}"
+                )
+            return stmt
         loop = op.count > 1
         source = self.value(op.source, entry, step=op.source_stride if loop else 0)
         target = self.value(op.target, entry, write=True, step=op.target_stride if loop else 0)

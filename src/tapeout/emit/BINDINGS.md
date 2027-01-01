@@ -12,7 +12,7 @@ When you export or copy `books[1].bid.price`, the board compiler checks the C++ 
 
 `calls` maps schedule IDs to `Method`, `Copy` or an explicit synthetic `None`. After construction, `propagation` runs every compute and copy in order, ignoring guards and skipping handlers. Runtime `entries` contain reachable calls. Each entry clears the externals it tests, and the first clears all externals. `events` binds triggers independently of the payloads handlers read.
 
-A real producer must write the flag its frame tests. A synthetic join can stand in for a producer only if the plan schedules a writer before that frame. Native calls do not support cleanup methods.
+A real producer must write the flag its frame tests. A synthetic join can stand in for a producer only if the plan schedules a writer before that frame.
 
 For `ListIn<double, "values">`, bind `Instance.reads["values"]` to a tuple of `Ref`s, possibly empty. Every method sees the same list in that order. An initializer needs every member ready. An event handler reads the current values when its own event fires. Each nonempty list has one table of byte offsets into the board. The compiler checks projected field types and keeps list members on the board even for `EphemeralOut`. See the [list tests](../../../tests/emit/test_list_board.py).
 

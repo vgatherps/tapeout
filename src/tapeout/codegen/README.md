@@ -53,7 +53,7 @@ Each element has its own state. A tensor event fires once for the whole tensor a
 
 Because it is one node, an update to any input runs the method for every element. If only `x` changes in `gather([x, y])`, the element for `y` runs again too. A node that keeps history should update it in an event handler, not in `compute`.
 
-Only nodes with at least one input and one output can have `.map()`. Tensor or list ports, event outputs, `ConstOut` and cleanup methods rule it out.
+Only nodes with at least one input and one output can have `.map()`. Tensor or list ports, event outputs and `ConstOut` rule it out.
 
 ## Operators on tensors
 

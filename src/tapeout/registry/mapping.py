@@ -9,8 +9,6 @@ def map_error(node: NodeSpec) -> str | None:
     """Return the reason a node cannot be mapped, or None if it can."""
     has_input = has_output = False
     for method in node.methods:
-        if method.kind == "cleanup":
-            return "cleanup methods cannot be mapped"
         for port in method.ports:
             if port.is_param:
                 continue

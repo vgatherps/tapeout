@@ -28,7 +28,7 @@ The host checks scalar versus buffer and compares the element's C++ RTTI name, s
 - Use `input<tapeout::Unit>("tick").mark()` for a pulse. For each buffer update, call `values()` again on the input handle, fill the span and call `mark()`.
 - Read a scalar with `valid_ref()` (null when invalid), or `*output` for always-loadable types. `output_buffer<T>(name).values()` returns a read-only flat span.
 - Bind plain values with `output<T>` or `output_buffer<T>` and events with `event<T>` or `event_buffer<T>`. A mismatched binding throws. Only event views have `fired()`. Pass an event view to code expecting a plain view to read just the payload.
-- Read event results before touching inputs. `set()`, `mark()` and even asking for a writable span with `values()` clear the last run's flags. So do `board.cleanup()` and the next group call. A failed group throws without rolling back state.
+- Read event results before touching inputs. `set()`, `mark()` and even asking for a writable span with `values()` clear the last run's flags and run any pending [node cleanups](../CONTRIBUTING.md#cleanup). So do `board.cleanup()` and the next group call. A failed group throws without rolling back state.
 
 Use [`Vector` or `Matrix`](include/tapeout/tensor.hpp) to index a flat buffer without copying it. For a column-major buffer with two rows, `tapeout::Matrix<const double, 2> m{p, cols}` takes only the column count after the pointer. `m.col(c)` is contiguous. `m.row(r)` steps by two elements at a time. See the [view tests](tests/tensor_test.cpp).
 
