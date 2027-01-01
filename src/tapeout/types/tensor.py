@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator, Sequence
-from typing import Any, Generic, Literal, SupportsIndex, overload
+from collections.abc import Callable, Iterator, Sequence
+from functools import partial
+from typing import TYPE_CHECKING, Any, Generic, Literal, SupportsIndex, cast, overload
 
 import numpy as np
 from typing_extensions import TypeVar
@@ -25,7 +26,7 @@ from tapeout.ir.tags import Tags
 from tapeout.ir.tensor_view import tensor_view
 from tapeout.registry.structural import ValueType
 from tapeout.types.edge import Edge, _resolve_value_type, ensure_same_graph
-from tapeout.types.elementwise import Elementwise
+from tapeout.types.elementwise import Elementwise, _apply_method
 from tapeout.types.lazy_bag import LazyBag, _ScalarInput, _Sources, _TensorData
 from tapeout.types.links import PLAIN, Event, External, Value
 from tapeout.types.scalar import Scalar, ScalarFactory
@@ -192,6 +193,22 @@ class Tensor(Edge[L], Elementwise[Elem, Shape], Generic[Elem, Shape, L]):
     @property
     def element_type(self) -> type[ScalarFactory[Elem]]:
         return self._data.element_type
+
+    if TYPE_CHECKING:
+        # Dynamic library methods don't implement Python protocols.
+        __iter__: None
+        __setitem__: None
+        __delitem__: None
+        __contains__: None
+        __round__: None
+
+    def __getattr__(self, name: str) -> Callable[..., Tensor[Any, Shape]]:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        element = cast(type[Scalar[Any]], self.element_type)
+        if name not in element._to_named_methods:
+            raise AttributeError(f"Tensor[{element.type_name()}] has no attribute {name!r}")
+        return partial(_apply_method, name, self)
 
     @property
     def element_value_type(self) -> ValueType:

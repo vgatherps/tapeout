@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from dataclasses import dataclass
-from typing import Generic, Protocol, TypedDict, overload
+from typing import ClassVar, Generic, Protocol, TypedDict, overload
 
 from typing_extensions import TypeVar
 
@@ -101,6 +101,8 @@ class Scalar(Edge[L], Generic[L]):
     ``L`` is covariant with ``External < Event < Value`` and default ``Value``:
     a bare annotation ``Price`` accepts plain outputs, events, and externals alike.
     """
+
+    _to_named_methods: ClassVar[frozenset[str]] = frozenset()
 
     def __init__(
         self,

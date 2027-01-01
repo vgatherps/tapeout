@@ -424,7 +424,11 @@ def _render_tensor_hook(op: ResolvedTensorOp) -> str:
 def render_type_methods(type_name: str, resolved: ResolvedMagicSpec) -> str:
     """Render all magic and fluent methods for ``type_name`` (indented for a class body)."""
     blocks: list[str] = []
-    for method in resolved.methods_by_type.get(type_name, ()):
+    methods = resolved.methods_by_type.get(type_name, ())
+    names = tuple(sorted(m.name for m in methods if not m.name.startswith("_")))
+    if names:
+        blocks.append(f"    _to_named_methods = _to_b.frozenset({names!r})")
+    for method in methods:
         blocks.append(
             _render_method(
                 method.name,
