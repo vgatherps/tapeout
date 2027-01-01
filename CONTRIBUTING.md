@@ -69,10 +69,15 @@ See the [overloaded node](cpp/tests/nodes/overloads.hpp) and [registry tests](cp
 At global scope in the header, declare each node, custom value and parameter struct once. Use a public
 alias for a template specialization. For a value, list only the fields Python may project, in any
 order. Omit the list to keep the value opaque. For a parameter struct, name its defining header.
-Registration reads every field in declaration order. Use an aggregate without bases. A runtime
-parameter struct may contain [other parameter structs](cpp/tests/nodes/params.hpp). Declare each
-with `TAPEOUT_TYPE`. Scalar parameters need no declaration. See the [integer graph value](cpp/tests/nodes/count.hpp)
-for `ValueSpec` and `TAPEOUT_TYPE`.
+Registration reads every field in declaration order. Use an aggregate without bases. Declare each
+[nested parameter struct](cpp/tests/nodes/params.hpp) with `TAPEOUT_TYPE`. See the
+[integer graph value](cpp/tests/nodes/count.hpp) for `ValueSpec` and `TAPEOUT_TYPE`.
+
+`Param<T, "name">` accepts `double`, `float`, `std::int64_t`, `std::uint64_t`, 64-bit `std::size_t`,
+`bool`, `std::string`, parameter structs, `std::vector<T>` and `std::array<T, N>` with `N > 0`.
+Fields and elements can use any of those types or `std::optional<T>`. A missing optional field
+or JSON `null` means `std::nullopt`, regardless of the C++ member initializer. Don't wrap a whole
+port or another optional in `std::optional`.
 
 ```cpp
 TAPEOUT_TYPE(tapeout_test::Counter, "nodes/basic.hpp");

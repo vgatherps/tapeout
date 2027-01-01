@@ -6,7 +6,7 @@ from pprint import pformat
 from textwrap import fill
 from typing import Any
 
-from tapeout.codegen.params_gen import PARAM_PYTHON_TYPE
+from tapeout.codegen.params_gen import PARAM_PYTHON_TYPE, param_annotation
 from tapeout.codegen.registry import (
     NodeSpec,
     PortSpec,
@@ -111,11 +111,14 @@ def _map_block(
     names: dict[str, str],
     checks: list[str],
     config_args: dict[str, str],
+    param_expected: str | None,
     use_family: bool,
 ) -> str:
     inputs = (*ports.scalar_inputs, *ports.event_inputs)
     taken = {names[p.type] for p in (*inputs, *ports.outputs)}
     taken.update((p.name for p in ports.outputs), config_args.values())
+    if node.params is not None:
+        taken.update(s.python_struct_name for s in node.params.param_structs())
     shape = "D"
     while shape in taken:
         shape += "_"
@@ -169,12 +172,9 @@ def _map_block(
             expected = spec.python_struct_name if spec.is_struct else repr(spec.type)
             lines.append(f"            ({spec.name!r}, {spec.name}, {expected}),")
         lines.append("        ),")
-    if node.params is not None:
+    if param_expected is not None:
         name = ports.param_port_name
-        expected = (
-            node.params.python_struct_name if node.params.is_struct else repr(node.params.type)
-        )
-        lines.append(f"        param=({name!r}, {name}, {expected}),")
+        lines.append(f"        param=({name!r}, {name}, {param_expected}),")
     lines.extend(["    )", f"    return {wrap}"])
     return "\n".join(lines)
 
@@ -270,13 +270,19 @@ def render_node_block(
         spec.name: spec.python_struct_name if spec.is_struct else PARAM_PYTHON_TYPE[spec.type]
         for spec in ports.explicit_nttp_params
     }
-    if node.params is not None:
-        if ports.param_port_name is None:
-            raise ValueError(f"node '{node.name}' params missing resolved param_port_name")
-        config_args[ports.param_port_name] = (
-            node.params.python_struct_name
-            if node.params.is_struct else PARAM_PYTHON_TYPE[node.params.type]
-        )
+    param_expected = None
+    if (params := node.params) is not None:
+        assert ports.param_port_name is not None
+        if params.is_struct:
+            annotation = param_expected = params.python_struct_name
+        elif params.type in PARAM_PYTHON_TYPE:
+            annotation = PARAM_PYTHON_TYPE[params.type]
+            param_expected = repr(params.type)
+        else:
+            annotation = param_annotation(params)
+            param_expected = f"_to_PARAM_{node.name}"
+            blocks.append(f"{param_expected} = _to_rt.param_adapter({annotation})")
+        config_args[ports.param_port_name] = annotation
 
     if len(ports.outputs) == 0:
         ret_type = "_to.NodeOutputs"
@@ -306,7 +312,9 @@ def render_node_block(
     for p in ports.event_inputs:
         checks.append(f"({p.name!r}, {p.name}, {type_py_names[p.type]}, True)")
     if map_error(node) is None:
-        blocks.append(_map_block(node, ports, type_py_names, checks, config_args, use_family))
+        blocks.append(_map_block(
+            node, ports, type_py_names, checks, config_args, param_expected, use_family
+        ))
         fn_lines.insert(0, f"@_to_rt.mappable(_to_map_{node.name})")
     tensor_checks: list[str] = [
         f"({p.name!r}, {p.name}, {type_py_names[p.type]}, {p.is_event})"
@@ -418,14 +426,10 @@ def render_node_block(
         ])
         computed.append(f"({out.name!r}, _to_shape_{i})")
 
-    if node.params is not None:
-        assert ports.param_port_name is not None
+    if param_expected is not None:
         pname = ports.param_port_name
-        expected_expr = (
-            node.params.python_struct_name if node.params.is_struct else repr(node.params.type)
-        )
         fn_lines.append(
-            f"    _to_params = _to_rt.validate_param({pname!r}, {pname}, {expected_expr})"
+            f"    _to_params = _to_rt.validate_param({pname!r}, {pname}, {param_expected})"
         )
 
     fn_lines.extend(
@@ -557,8 +561,11 @@ def generate_nodes_code(
     for node, ports in resolved:
         for p in (*ports.scalar_inputs, *ports.tensor_inputs, *ports.event_inputs, *ports.outputs):
             used_types.add(p.type)
-        if node.params is not None and node.params.is_struct:
-            used_param_structs.add(node.params.python_struct_name)
+        if (params := node.params) is not None:
+            while params.item is not None:
+                params = params.item
+            if params.is_struct:
+                used_param_structs.add(params.python_struct_name)
         for np_spec in ports.explicit_nttp_params:
             if np_spec.is_struct:
                 used_param_structs.add(np_spec.python_struct_name)
@@ -577,7 +584,7 @@ def generate_nodes_code(
         or any(p.is_aggregate for p in (*ports.scalar_inputs, *ports.tensor_inputs))
         or any(p.is_tensor for p in ports.outputs)
         or any(p.is_event and p.ndim is None and p.dims is None for p in ports.tensor_inputs)
-        or (node.params is not None and not node.params.is_struct)
+        or (node.params is not None and node.params.type in PARAM_PYTHON_TYPE)
         or any(not np_spec.is_struct for np_spec in ports.explicit_nttp_params)
         for node, ports in resolved
     ):

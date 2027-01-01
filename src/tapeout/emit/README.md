@@ -39,6 +39,8 @@ If you already have a `BoardSpec`, [`emit_board(registry, spec, name="prices")`]
 
 Register `tapeout::RuntimeConstantF32` or `tapeout::RuntimeConstantF64` from `<tapeout/constant.hpp>` for a `value` parameter and an `output` initialized at creation. Register `tapeout::ConstantF32<0.0f>`, `tapeout::ConstantF64<0.0>`, or any templated node declared with `TAPEOUT_TEMPLATE` / `tapeout::Nttp<T, Name>` and `tapeout::ConstOut<T, Name>` to fix values at code generation with no runtime parameter or mutable board storage.
 
+Load a vector parameter as one JSON array in `value`, even for a mapped node. See [parameter loading](../../../cpp/README.md) for optional fields and fixed arrays.
+
 ### Manual builds
 
 Use the same compiler, target and include roots for the whole bundle and any out-of-line methods. Use `-std=c++20 -fPIC -fvisibility=hidden -fvisibility-inlines-hidden -fno-lto`. For [reorderable float math](../../../CONTRIBUTING.md#reorderable-float-math), add `-fno-signed-zeros` with Clang or `-fopenmp-simd -DTAPEOUT_OPENMP_SIMD` with GCC. Add the Tapeout, node and nlohmann/json include roots with `-I`. Generated sibling headers use quoted includes. Compile `create.cpp` at `-O0` and all other sources at `-O2`, including `init.cpp` so its copies of node methods are optimized too. The chunk files can compile in parallel. `chunks_per_tu` defaults to 16. See the [supported compilers](../../../CONTRIBUTING.md#build-and-test).

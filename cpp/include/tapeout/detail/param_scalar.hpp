@@ -1,10 +1,13 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
 namespace tapeout::detail {
 
@@ -29,6 +32,17 @@ consteval ParamScalar param_scalar() {
     if constexpr (std::is_same_v<T, std::string>) return {"string", "std::string"};
     return {};
 }
+
+enum class ParamKind { scalar, structure, list, array, optional };
+
+template <class T>
+inline constexpr auto param_kind = param_scalar<T>().name.empty() ? ParamKind::structure : ParamKind::scalar;
+template <class T>
+inline constexpr auto param_kind<std::vector<T>> = ParamKind::list;
+template <class T, std::size_t N>
+inline constexpr auto param_kind<std::array<T, N>> = ParamKind::array;
+template <class T>
+inline constexpr auto param_kind<std::optional<T>> = ParamKind::optional;
 
 // Structural scalar types accepted as C++20 non-type template parameters on templated nodes.
 // std::string is not a C++20 structural type; std::size_t maps to u64 on 64-bit platforms where

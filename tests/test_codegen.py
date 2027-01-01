@@ -330,7 +330,13 @@ def test_graph_int_does_not_shadow_param_types(tmp_path: Path, split: bool) -> N
     output = {"name": "out", "access": "write", "kind": "scalar", "type": "int"}
     node: dict[str, Any] = {
         **_NODE,
-        "params": _CONFIG,
+        "params": {
+            **_CONFIG,
+            "fields": [
+                {"name": "x", "type": "i64", "cpp_type": "std::int64_t"},
+                {"name": "Band", "type": "optional", "item": {**_CONFIG, "cpp_type": "Band"}},
+            ],
+        },
         "methods": [{**_INIT, "ports": [param, output]}],
     }
     other = {
@@ -351,10 +357,13 @@ def test_graph_int_does_not_shadow_param_types(tmp_path: Path, split: bool) -> N
         m = _import_module_from_path(name, target / "__init__.py" if split else target)
         assert get_type_hints(m.Limit)["cfg"] is int
         assert get_type_hints(m.Limit)["return"] is m.int
+        assert m.Config(x=1, Band={"x": 5}).Band == m.Band(x=5)
         with Graph() as graph:
             assert type(m.Read(m.Config(x=-3))) is m.int
             assert type(m.Limit(4)) is m.int
-        assert [n["params"] for n in json.loads(graph.to_json())["nodes"]] == [{"x": -3}, 4]
+        assert [n["params"] for n in json.loads(graph.to_json())["nodes"]] == [
+            {"x": -3, "Band": None}, 4
+        ]
     finally:
         for child in ("types", "params", "nodes"):
             sys.modules.pop(f"{name}.{child}", None)

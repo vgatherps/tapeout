@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -9,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -266,6 +268,49 @@ struct ParamReader {
     }
 };
 
+template <class T>
+struct ParamReader<std::optional<T>> {
+    static std::optional<T> read(const json_dom::Value& value, const std::string& path) {
+        if (std::holds_alternative<std::monostate>(value.data)) return std::nullopt;
+        return ParamReader<T>::read(value, path);
+    }
+};
+
+inline const json_dom::Array& param_array(const json_dom::Value& value, const std::string& path) {
+    if (!value.is_array()) throw std::invalid_argument(path + ": expected an array");
+    return std::get<json_dom::Array>(value.data);
+}
+
+template <class T>
+T param_item(const json_dom::Array& array, std::size_t i, const std::string& path) {
+    return ParamReader<T>::read(array[i], path + "[" + std::to_string(i) + "]");
+}
+
+template <class T>
+struct ParamReader<std::vector<T>> {
+    static std::vector<T> read(const json_dom::Value& value, const std::string& path) {
+        const auto& array = param_array(value, path);
+        std::vector<T> result;
+        result.reserve(array.size());
+        for (std::size_t i = 0; i < array.size(); ++i) result.push_back(param_item<T>(array, i, path));
+        return result;
+    }
+};
+
+template <class T, std::size_t N>
+struct ParamReader<std::array<T, N>> {
+    static std::array<T, N> read(const json_dom::Value& value, const std::string& path) {
+        const auto& array = param_array(value, path);
+        if (array.size() != N) {
+            throw std::invalid_argument(path + ": expected " + std::to_string(N) + " elements, got " +
+                                        std::to_string(array.size()));
+        }
+        return [&]<std::size_t... I>(std::index_sequence<I...>) {
+            return std::array<T, N>{param_item<T>(array, I, path)...};
+        }(std::make_index_sequence<N>{});
+    }
+};
+
 class ParamFields {
 public:
     ParamFields(const json_dom::Value& value, const std::string& path, std::initializer_list<std::string_view> names)
@@ -280,7 +325,10 @@ public:
     template <class T>
     T field(const char* name) const {
         auto it = object_->find(name);
-        if (it == object_->end()) throw std::invalid_argument(path_ + ": missing field " + name);
+        if (it == object_->end()) {
+            if constexpr (param_kind<T> == ParamKind::optional) return std::nullopt;
+            throw std::invalid_argument(path_ + ": missing field " + name);
+        }
         return ParamReader<T>::read(it->second, path_ + "." + name);
     }
 

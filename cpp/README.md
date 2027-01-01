@@ -17,7 +17,7 @@ if (alert.fired()) consume(*alert);
 
 Pass the [parameter array](../src/tapeout/prep/README.md#runtime-parameter-identity) as JSON text, or omit it for `[]`. Each call creates independent state, so you can run the same board with different parameters.
 
-Use a JSON object for each [parameter struct](tests/nodes/params.hpp), including nested ones. If a value is invalid, loading reports the field path, for example `node 4.band.hi: expected a number`.
+Use JSON objects for [parameter structs](tests/nodes/params.hpp) and arrays for vectors and fixed arrays. You can omit an optional field or set it to `null`. If a value is invalid, loading reports its path, for example `node 4[1].range: expected 2 elements, got 1`.
 
 For a shared board, use `Board::load(path, params)` without a catalog. A filename such as `prices.so` refers to the current working directory. The library stays loaded until the last board using it is destroyed.
 

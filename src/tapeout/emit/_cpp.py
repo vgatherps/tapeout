@@ -73,6 +73,7 @@ def node_header(node: NodeSpec) -> str:
     _check_type(node.cpp_type, context)
     if node.params is not None:
         for struct in node.params.param_structs():
+            assert struct.cpp_type is not None
             _check_type(struct.cpp_type, f"{context} params")
             for field in struct.fields:
                 field_name(field.name, f"param struct {struct.cpp_type!r}")
