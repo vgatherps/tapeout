@@ -30,17 +30,17 @@ def test_independent_parameters_on_one_compiled_board(tmp_path: Path) -> None:
     compile_cpp(
         tmp_path,
         f"""
-        #include <tapeout/board_abi.hpp>
+        #include <host.hpp>
         #include <cassert>
         #include <string_view>
         int main() {{
-            const auto& d = *tapeout_boards[0];
+            const auto& d = *tapeout_boards_v4[0];
+            assert(!d.group(nullptr, 0).run);
             auto check = [&](std::string_view json, double a, double b) {{
-                auto* board = d.create(json);
-                assert(board);
-                assert(*static_cast<const double*>(d.output(board, 0).data) == a);
-                assert(*static_cast<const double*>(d.output(board, 1).data) == b);
-                d.destroy(board);
+                Host board(d, json);
+                assert(!d.group(board.board, d.groups.size).run);
+                assert(value(board.output("a")) == a);
+                assert(value(board.output("b")) == b);
             }};
             check(R"({export_params_json(default)})", 5, 5);
             check(R"({export_params_json(changed)})", 7, 11);
@@ -80,7 +80,7 @@ struct Failing {
 #include <string>
 int main() {
     const auto& d = lookup("board");
-    expect_runtime_error([&] { d.create("[]"); }, std::string(1024, 'x') + " end");
+    expect_runtime_error([&] { Host{d}; }, std::string(1024, 'x') + " end");
 }
 """, board=emit_board(registry, spec, shared=False))
 
@@ -158,12 +158,11 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
     compile_cpp(
         tmp_path,
         r"""
-        #include <tapeout/board_abi.hpp>
+        #include <host.hpp>
         #include <tapeout/detail/params.hpp>
         #include <configured.hpp>
         #include <cassert>
         #include <cmath>
-        #include <stdexcept>
         #include <string>
         #include <string_view>
         #include <type_traits>
@@ -172,22 +171,21 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
         static_assert(!std::is_move_constructible_v<tapeout::detail::Parameters>);
         static_assert(!std::is_move_assignable_v<tapeout::detail::Parameters>);
         int main() {
-            const auto& d = *tapeout_boards[0];
+            const auto& d = *tapeout_boards_v4[0];
             const std::string cfg = R"({"node_id":9,"value":{"low":-9223372036854775808,)"
                 R"("high":18446744073709551615,"enabled":true,"label":"abc","bias":1,"scale":1.25}})";
             const std::string qty = R"({"unique_name":"9","value":{"value":"-Infinity"}})";
-            auto* b = d.create("[" + qty + "," + cfg + R"(,{"unique_name":"old","value":null}])");
-            assert(b && Configured::calls == 1);
-            assert(*static_cast<const double*>(d.output(b, 0).data) == 0.25);
-            assert(*static_cast<const double*>(d.output(b, 1).data) == -INFINITY);
-            d.destroy(b);
+            {
+                Host b(d, "[" + qty + "," + cfg + R"(,{"unique_name":"old","value":null}])");
+                assert(Configured::calls == 1);
+                assert(value(b.output("scale")) == 0.25);
+                assert(value(b.output("quantity")) == -INFINITY);
+            }
             auto reject = [&](std::string_view json, std::string_view reason) {
-                try {
-                    d.create(json);
-                    assert(false);
-                } catch (const std::runtime_error& error) {
-                    assert(std::string_view(error.what()).find(reason) != std::string_view::npos);
-                }
+                char* error = nullptr;
+                auto* board = d.create(json.data(), json.size(), &error);
+                assert(!board && std::string_view(error).find(reason) != std::string_view::npos);
+                d.free_error(error);
                 assert(Configured::calls == 1);
             };
             const auto both = "[" + cfg + "," + qty;
@@ -244,11 +242,10 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
                 exact.replace(exact.find("\"bias\":1"), 8, "\"bias\":2");
                 exact.replace(exact.find("1.25"), 4, "16777218");
                 exact.replace(exact.find("\"-Infinity\""), 11, "9007199254740994");
-                auto* ok = d.create(exact);
-                assert(ok && Configured::calls == 2);
-                assert(*static_cast<const double*>(d.output(ok, 0).data) == 16777216.0);
-                assert(*static_cast<const double*>(d.output(ok, 1).data) == 9007199254740994.0);
-                d.destroy(ok);
+                Host ok(d, exact);
+                assert(Configured::calls == 2);
+                assert(value(ok.output("scale")) == 16777216.0);
+                assert(value(ok.output("quantity")) == 9007199254740994.0);
             }
             {
                 // Exact powers of two outside int64/uint64 range are accepted controls.
@@ -256,25 +253,20 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
                 pow2.replace(pow2.find("\"bias\":1"), 8, "\"bias\":0");
                 pow2.replace(pow2.find("1.25"), 4, "170141183460469231731687303715884105728");
                 pow2.replace(pow2.find("\"-Infinity\""), 11, "-18446744073709551616");
-                auto* ok = d.create(pow2);
-                assert(ok && Configured::calls == 3);
-                assert(*static_cast<const double*>(d.output(ok, 0).data) ==
-                       static_cast<double>(std::ldexp(1.0f, 127)));
-                assert(*static_cast<const double*>(d.output(ok, 1).data) ==
-                       -std::ldexp(1.0, 64));
-                d.destroy(ok);
+                Host ok(d, pow2);
+                assert(Configured::calls == 3);
+                assert(value(ok.output("scale")) == static_cast<double>(std::ldexp(1.0f, 127)));
+                assert(value(ok.output("quantity")) == -std::ldexp(1.0, 64));
             }
             {
                 auto pow2_pos = both + "]";
                 pow2_pos.replace(pow2_pos.find("\"bias\":1"), 8, "\"bias\":0");
                 pow2_pos.replace(pow2_pos.find("1.25"), 4, "18446744073709551616");
                 pow2_pos.replace(pow2_pos.find("\"-Infinity\""), 11, "18446744073709551616");
-                auto* ok = d.create(pow2_pos);
-                assert(ok && Configured::calls == 4);
-                assert(*static_cast<const double*>(d.output(ok, 0).data) ==
-                       static_cast<double>(std::ldexp(1.0f, 64)));
-                assert(*static_cast<const double*>(d.output(ok, 1).data) == std::ldexp(1.0, 64));
-                d.destroy(ok);
+                Host ok(d, pow2_pos);
+                assert(Configured::calls == 4);
+                assert(value(ok.output("scale")) == static_cast<double>(std::ldexp(1.0f, 64)));
+                assert(value(ok.output("quantity")) == std::ldexp(1.0, 64));
             }
         }
     """,

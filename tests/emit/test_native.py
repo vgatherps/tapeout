@@ -255,7 +255,7 @@ template<> struct tapeout::ValueSpec<Element> {
 #include <host.hpp>
 #include <tracked.hpp>
 int main() {
-    expect_runtime_error([] { lookup("board").create("[]"); }, "unknown C++ exception");
+    expect_runtime_error([] { Host{lookup("board")}; }, "unknown C++ exception");
     assert(Tracked::attempts == 3 && Tracked::live == 0);
     {
         Host host(lookup("board"));

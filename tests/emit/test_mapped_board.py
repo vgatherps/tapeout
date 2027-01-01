@@ -185,11 +185,11 @@ int main() {
     const auto& board = lookup("board");
     auto params = R"(""" + export_params_json(g) + """)";
     InitBias::fail_on = 5;
-    expect_runtime_error([&] { board.create(params); }, "bad bias");
+    expect_runtime_error([&] { Host{board, params}; }, "bad bias");
     assert(InitBias::destroyed == std::vector<double>({3, 2, 1}));
     InitBias::destroyed.clear();
     InitBias::fail_on = 2;  // the first mapped element
-    expect_runtime_error([&] { board.create(params); }, "bad bias");
+    expect_runtime_error([&] { Host{board, params}; }, "bad bias");
     assert(InitBias::destroyed == std::vector<double>({1}));
     InitBias::destroyed.clear();
     InitBias::fail_on = -1;

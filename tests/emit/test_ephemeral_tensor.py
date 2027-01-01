@@ -61,7 +61,7 @@ void write(Host& h, const char* name, int n, double first = 1) {
 }
 
 int main() {
-""" + body + "\n}\n", shared=False, link_host=False, **boards)
+""" + body + "\n}\n", shared=False, link_host=False, board_cxx=None, host_cxx=None, **boards)
 
 
 def test_tensor_alignment_during_construction_and_update(

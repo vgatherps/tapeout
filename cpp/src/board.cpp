@@ -2,16 +2,22 @@
 
 #include <dlfcn.h>
 
-#include <exception>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 namespace tapeout {
 
+void Board::throw_error(char* message, decltype(abi::Descriptor::free_error) free_error) {
+    std::unique_ptr<char, decltype(free_error)> error(message, free_error);
+    throw std::runtime_error(error.get());
+}
+
 Board::Board(Descriptor descriptor, std::string_view params)
     : board_(nullptr, Destroy{std::move(descriptor)}) {
-    board_.reset(api().create(params));
+    char* error = nullptr;
+    board_.reset(api().create(params.data(), params.size(), &error));
+    if (!board_) throw_error(error, api().free_error);
 }
 
 Board Board::load(const std::filesystem::path& path, std::string_view params) {
@@ -25,15 +31,10 @@ Board Board::load(const std::filesystem::path& path, std::string_view params) {
     std::shared_ptr<void> library(handle, dlclose);
 
     dlerror();
-    auto* descriptor = static_cast<const abi::Descriptor*>(dlsym(handle, "tapeout_board_v3"));
+    auto* descriptor = static_cast<const abi::Descriptor*>(dlsym(handle, "tapeout_board_v4"));
     if (const char* error = dlerror()) throw std::runtime_error(path.string() + ": " + error);
     if (!descriptor) throw std::runtime_error(path.string() + ": null board descriptor");
-    try {
-        return Board(Descriptor(library, descriptor), params);
-    } catch (const std::exception& error) {
-        // Copy the message and destroy the original exception before unloading the library.
-        throw std::runtime_error(error.what());
-    }
+    return Board(Descriptor(library, descriptor), params);
 }
 
 Board Board::from_catalog(std::span<const abi::Descriptor* const> catalog,
@@ -79,8 +80,9 @@ abi::View Board::bind_output(std::size_t index, bool event) const {
 }
 
 Board::Group Board::group(std::string_view name) {
-    for (const auto& group : groups()) {
-        if (group.name == name) return {board_.get(), group};
+    auto table = groups();
+    for (std::size_t i = 0; i < table.size(); ++i) {
+        if (table[i].name == name) return {*this, i};
     }
     throw std::invalid_argument("unknown group: " + std::string(name));
 }
