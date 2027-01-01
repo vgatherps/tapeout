@@ -41,7 +41,7 @@ Register `tapeout::RuntimeConstantF32` or `tapeout::RuntimeConstantF64` from `<t
 
 ### Manual builds
 
-Use the same compiler, target, include roots and `NDEBUG` setting for the whole bundle and any out-of-line methods. Use `-std=c++20 -fPIC -fvisibility=hidden -fvisibility-inlines-hidden -fno-lto`. For [reorderable float math](../../../CONTRIBUTING.md#reorderable-float-math), add `-fno-signed-zeros` with Clang or `-fopenmp-simd -DTAPEOUT_OPENMP_SIMD` with GCC. Add the Tapeout, node and nlohmann/json include roots with `-I`. Generated sibling headers use quoted includes. Compile `create.cpp` at `-O0` and all other sources at `-O2`, including `init.cpp` so its copies of node methods are optimized too. The chunk files can compile in parallel. `chunks_per_tu` defaults to 16; the compiler must support `musttail`.
+Use the same compiler, target, include roots and `NDEBUG` setting for the whole bundle and any out-of-line methods. Use `-std=c++20 -fPIC -fvisibility=hidden -fvisibility-inlines-hidden -fno-lto`. For [reorderable float math](../../../CONTRIBUTING.md#reorderable-float-math), add `-fno-signed-zeros` with Clang or `-fopenmp-simd -DTAPEOUT_OPENMP_SIMD` with GCC. Add the Tapeout, node and nlohmann/json include roots with `-I`. Generated sibling headers use quoted includes. Compile `create.cpp` at `-O0` and all other sources at `-O2`, including `init.cpp` so its copies of node methods are optimized too. The chunk files can compile in parallel. `chunks_per_tu` defaults to 16. See the [supported compilers](../../../CONTRIBUTING.md#build-and-test).
 
 Every node, graph value type and parameter struct used by the board needs a `cpp_header` relative to an include root. Even arithmetic graph values need the header that provides `ValueSpec`. Use public C++ names or aliases for `cpp_type`, not template expressions. A custom scalar parameter alias must be available from the node header. A struct parameter needs its own header even if the node header declares it. See the [native registry checks](../../../tests/emit/test_registry.py).
 
@@ -68,9 +68,7 @@ For outputs with a [shape function](../codegen/README.md#tensor-output-shapes), 
 
 ## Execution and storage
 
-The sorter counts work across event frames and marks chunk boundaries with `CutContinuation`. A frame that fits in one chunk becomes an `if` block. A frame that spans a cut branches around its chunks when its flag is clear. Tail calls bound the number of active frames, not the stack space needed by one chunk. `chunks_per_tu` changes file grouping only.
-
-[`plan_storage`](storage.py) lowers validated runtime plans to forward continuations. Each nonempty entry starts at chunk 0. After its calls, follow `next` unless `event` is present and false, in which case follow `skip`. A missing target returns. Every writer of a flag must precede its first test.
+The sorter counts work across event frames and marks chunk boundaries with `CutContinuation`. [`plan_storage`](storage.py) keeps a frame that fits in one chunk as an `if` block. The group function tests longer frames and calls chunks in order, passing the board pointer to each one. Neither cuts nor event nesting add stack frames. Every writer of a flag must precede its first test. `chunks_per_tu` changes file grouping only.
 
 One method owns each `EphemeralOut`. For a scalar, call `set`, `emplace` or `invalidate` exactly once on normal return. For a tensor, write every element or call `invalidate()`. Never read unwritten elements or retain a reference after the call. `Out` and conditional `EventOut` payloads stay on the board. A trigger can have several writers; firing proves only the conditions common to all of them.
 

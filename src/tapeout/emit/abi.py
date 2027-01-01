@@ -1,12 +1,13 @@
 """Emit the C++20 descriptor for shared and ordinarily linked boards."""
 
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from itertools import batched
 
 from tapeout.emit._cpp import cpp_type, field_name, is_builtin_cpp_type, require_header
 from tapeout.emit.bindings import Ref
 from tapeout.emit.render import Render
+from tapeout.emit.storage import Chunk
 from tapeout.ir.refs import ExternalRef
 from tapeout.registry import format_abi_type
 
@@ -229,13 +230,40 @@ def _ports(render: Render, inputs: bool) -> list[str]:
     ]
 
 
+def chunk_functions(render: Render, entry: int) -> Iterator[tuple[str, Chunk]]:
+    blocks = render.layout.entries[entry].chunks
+    # A single call cannot amortize saving the registers in the dispatcher.
+    multiple = sum(isinstance(block, tuple) for block in blocks) > 1
+    cc = "TAPEOUT_CHUNK_CC " if multiple else ""
+    for index, block in enumerate(blocks):
+        if isinstance(block, tuple):
+            yield f"{cc}TAPEOUT_CHUNK void chunk_{entry}_{index}([[maybe_unused]] Board* b)", block
+
+
+def _dispatch(render: Render, entry: int) -> list[str]:
+    lines = []
+    opened: list[int] = []
+    for index, item in enumerate(render.layout.entries[entry].chunks):
+        if isinstance(item, tuple):
+            lines.append(f"        chunk_{entry}_{index}(b);")
+        elif item is None:
+            lines.append(f"    end_{opened.pop()}: ;")
+        else:
+            # A deep event chain must not exceed the compiler's brace nesting limit.
+            flag = render.flag(render.spec.events[item])
+            lines.append(f"        if (!{flag}) goto end_{index};")
+            opened.append(index)
+    return lines
+
+
 def _groups(render: Render) -> list[str]:
     cleanup = [
         "static void cleanup(void* ptr) noexcept {",
         "    auto* b = static_cast<Board*>(ptr);",
         "    switch (b->pending) {",
     ]
-    groups, funcs = [], []
+    groups = []
+    funcs: list[str] = []
     for i, (name, entry) in enumerate(render.spec.entries.items()):
         flags = render.clear_flags(entry)
         cleanup.append(f"    case {i}:")
@@ -244,15 +272,16 @@ def _groups(render: Render) -> list[str]:
         else:
             cleanup.extend(f"        {flag} = false;" for flag in flags)
         cleanup.append("        break;")
+        funcs.extend(f"{signature};" for signature, _ in chunk_functions(render, i))
         funcs.extend(
             [
-                f"TAPEOUT_CHUNK void chunk_{i}_0(Board*);",
                 f"static void run_{i}(void* ptr) {{",
                 "    auto* b = static_cast<Board*>(ptr);",
                 "    if (b->pending >= 0) cleanup(b);",
                 f"    b->pending = {i};",
-                f"    try {{ chunk_{i}_0(b); }}",
-                "    catch (...) { rethrow_board_error(); }",
+                "    try {",
+                *_dispatch(render, i),
+                "    } catch (...) { rethrow_board_error(); }",
                 "}",
             ]
         )

@@ -49,7 +49,7 @@ tapeout::Register<tapeout::RuntimeConstantF64> runtime{};
 tapeout::Register<tapeout::RuntimeConstantF32> single{};
 
 int main() { return tapeout::dump_registry(std::cout, std::cerr); }
-""")
+""", node_source=_CPP / "tests/nodes/lists.cpp")
     return load_registry_schema(path)
 
 

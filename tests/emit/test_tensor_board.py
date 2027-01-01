@@ -56,7 +56,7 @@ tapeout::Register<tapeout_test::ThresholdAlert> alert{};
 tapeout::Register<tapeout::RuntimeConstantF64> constant{};
 
 int main() { return tapeout::dump_registry(std::cout, std::cerr); }
-""")
+""", node_source=_CPP / "tests/nodes/sum.cpp")
 
 
 @pytest.fixture(scope="module")

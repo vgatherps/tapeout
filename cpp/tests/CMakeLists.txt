@@ -71,6 +71,12 @@ tapeout_compile_fail(shape_missing_list "tapeout: declare tapeout_shapes as tape
 tapeout_compile_fail(shape_invalid_entry "tapeout: each entry in tapeout_shapes must be a tapeout::Shape")
 tapeout_compile_fail(tensor_value_name_conflict "tapeout: two distinct C\\+\\+ value types in one node have the same value name")
 
+add_executable(chunk_abi chunk_abi.cpp)
+target_link_libraries(chunk_abi PRIVATE tapeout_headers)
+tapeout_test_target(chunk_abi)
+target_compile_options(chunk_abi PRIVATE -O2)
+add_test(NAME chunk_abi COMMAND chunk_abi)
+
 tapeout_doctest(port_test)
 add_test(NAME ephemeral_abi
     COMMAND ${CMAKE_COMMAND} "-DCOMMAND=${TAPEOUT_CF_COMMAND}" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/ephemeral_probe.cpp"

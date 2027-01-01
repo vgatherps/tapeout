@@ -577,7 +577,7 @@ class Render:
     def locals(self, chunk: Chunk, entry: int) -> list[str]:
         slots = self.layout.entries[entry].slots
         locals_: list[str] = []
-        for item in chunk.body:
+        for item in chunk:
             if not isinstance(item, NodeItem):
                 continue
             access = self.bound.access[item.node_id]

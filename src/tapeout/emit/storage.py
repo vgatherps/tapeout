@@ -36,23 +36,15 @@ class Access:
 
 # An event opens an if block; None closes it.
 type Statement = NodeItem | EventId | None
-
-
-@dataclass(frozen=True)
-class Chunk:
-    """Run the body, then go to next unless event is false. A None target returns."""
-
-    body: tuple[Statement, ...]
-    next: int | None
-    event: EventId | None = None
-    skip: int | None = None
+type Chunk = tuple[Statement, ...]
+type Dispatch = tuple[Chunk | EventId | None, ...]
 
 
 @dataclass(frozen=True)
 class Routes:
     """Two colorings of the same scratch lifetimes, keyed by output root."""
 
-    chunks: tuple[Chunk, ...]
+    chunks: Dispatch
     slots: Mapping[OutputRef, int]
     typed_slots: Mapping[OutputRef, int]
 
@@ -65,14 +57,12 @@ class Layout:
     entries: tuple[Routes, ...]
 
 
-def chunks(plan: ExecutionPlan, access: Mapping[NodeId, Access | None]) -> tuple[Chunk, ...]:
+def chunks(plan: ExecutionPlan, access: Mapping[NodeId, Access | None]) -> Dispatch:
     """Keep a guard inline until a cut splits its body."""
-    blocks: list[tuple[tuple[Statement, ...], EventId | None]] = []
-    skips: dict[int, int] = {}
+    blocks: list[Chunk | EventId | None] = []
     body: list[Statement] = []
     pending: list[EventId] = []
     inline: list[tuple[int, EventId]] = []
-    outlined: list[int] = []
     cut_depth: int | None = None
     stack: list[Iterator[ExecutionItem]] = [iter(plan.root)]
 
@@ -80,12 +70,13 @@ def chunks(plan: ExecutionPlan, access: Mapping[NodeId, Access | None]) -> tuple
         # Only open guards span this boundary. Completed if blocks stay intact.
         start = 0
         for offset, event in inline:
-            outlined.append(len(blocks))
-            blocks.append((tuple(body[start:offset]), event))
+            if start < offset:
+                blocks.append(tuple(body[start:offset]))
+            blocks.append(event)
             start = offset + 1
         inline.clear()
         if start < len(body):
-            blocks.append((tuple(body[start:] if start else body), None))
+            blocks.append(tuple(body[start:] if start else body))
         body.clear()
 
     while stack:
@@ -102,8 +93,8 @@ def chunks(plan: ExecutionPlan, access: Mapping[NodeId, Access | None]) -> tuple
                 body.append(None)
             else:
                 split()
-                if outlined:
-                    skips[outlined.pop()] = len(blocks)
+                if stack:
+                    blocks.append(None)
             continue
         if isinstance(item, ExecutionFrame):
             pending.append(item.event_id)
@@ -128,29 +119,17 @@ def chunks(plan: ExecutionPlan, access: Mapping[NodeId, Access | None]) -> tuple
         else:
             raise TypeError(f"Unknown execution item: {item!r}")
 
-    def target(index: int) -> int | None:
-        return index if index < len(blocks) else None
-
-    return tuple(
-        Chunk(run, target(i + 1), event, target(skips[i]) if event is not None else None)
-        for i, (run, event) in enumerate(blocks)
-    )
+    return tuple(blocks)
 
 
-def walk(runs: tuple[Chunk, ...]) -> Iterator[tuple[int, Statement]]:
+def walk(runs: Dispatch) -> Iterator[tuple[int, Statement]]:
     """Include both inline and cross-chunk guards in execution order."""
-    ends: list[int | None] = []
     for i, run in enumerate(runs):
-        while ends and ends[-1] == i:
-            ends.pop()
-            yield i, None
-        for item in run.body:
-            yield i, item
-        if run.event is not None:
-            ends.append(run.skip)
-            yield i, run.event
-    for _ in ends:
-        yield len(runs), None
+        if isinstance(run, tuple):
+            for item in run:
+                yield i, item
+        else:
+            yield i, run
 
 
 # The chunk index tells whether a lifetime crosses a function boundary.
@@ -184,7 +163,7 @@ class _Lifetime:
 
 
 def _lifetimes(
-    runs: tuple[Chunk, ...], access: Mapping[NodeId, Access | None],
+    runs: Dispatch, access: Mapping[NodeId, Access | None],
     external_events: frozenset[EventId], eligible: set[OutputRef], writers: dict[OutputRef, NodeId],
 ) -> dict[OutputRef, _Lifetime]:
     lives: dict[OutputRef, _Lifetime] = {}
@@ -261,7 +240,7 @@ def _color(
 
 
 def _route(
-    runs: tuple[Chunk, ...], lives: dict[OutputRef, _Lifetime],
+    runs: Dispatch, lives: dict[OutputRef, _Lifetime],
     off_board: frozenset[OutputRef], candidates: Mapping[OutputRef, Hashable],
 ) -> Routes:
     def needs_slot(life: _Lifetime) -> bool:

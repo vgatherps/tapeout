@@ -3,7 +3,7 @@
 from collections.abc import Iterator
 from itertools import batched
 
-from tapeout.emit.abi import abi_files
+from tapeout.emit.abi import abi_files, chunk_functions
 from tapeout.emit.bindings import BoardSpec, Method
 from tapeout.emit.render import Render
 from tapeout.emit.storage import Chunk
@@ -134,58 +134,35 @@ def _init(render: Render, namespace: str) -> str:
     ])
 
 
-def _chunks(render: Render) -> Iterator[tuple[int, int, Chunk | None]]:
-    for i, route in enumerate(render.layout.entries):
-        if not route.chunks:
-            yield i, 0, None
-        for j, chunk in enumerate(route.chunks):
-            yield i, j, chunk
+def _chunks(render: Render) -> Iterator[tuple[int, str, Chunk]]:
+    for i in range(len(render.layout.entries)):
+        for signature, chunk in chunk_functions(render, i):
+            yield i, signature, chunk
 
 
 def _chunk_file(
-    render: Render, namespace: str, batch: tuple[tuple[int, int, Chunk | None], ...]
+    render: Render, namespace: str, batch: tuple[tuple[int, str, Chunk], ...]
 ) -> str:
     headers: set[str] = set()
-    successors: set[str] = set()
     lines = []
-    for i, j, chunk in batch:
-        if chunk is None:
-            lines.append(f"TAPEOUT_CHUNK void chunk_{i}_0(Board*) {{}}")
-            continue
-        lines.append(f"TAPEOUT_CHUNK void chunk_{i}_{j}([[maybe_unused]] Board* b) {{")
-        if chunk.body:
-            # No wrapper or escaped local remains alive at a mandatory tail transfer.
-            lines.append("    {")
-            lines.extend(f"        {decl}" for decl in render.locals(chunk, i))
-            indent = "        "
-            for item in chunk.body:
-                if item is None:
-                    indent = indent[:-4]
-                    lines.append(indent + "}")
-                    continue
-                if not isinstance(item, NodeItem):
-                    flag = render.flag(render.spec.events[item])
-                    lines.append(f"{indent}if ({flag}) {{")
-                    indent += "    "
-                    continue
+    for i, signature, chunk in batch:
+        lines.append(f"{signature} {{")
+        lines.extend(f"    {decl}" for decl in render.locals(chunk, i))
+        indent = "    "
+        for item in chunk:
+            if isinstance(item, NodeItem):
                 op = render.spec.calls[item.node_id]
                 if isinstance(op, Method):
                     headers.add(render.node_headers[op.instance])
                     headers.update(render.nttp_headers[op.instance])
                 lines.append(indent + render.invoke(item.node_id, i))
-            lines.append("    }")
-        if chunk.event is not None:
-            flag = render.flag(render.spec.events[chunk.event])
-            lines.append(f"    if (!{flag}) {{")
-            if chunk.skip is None:
-                lines.append("        return;")
+            elif item is None:
+                indent = indent[:-4]
+                lines.append(indent + "}")
             else:
-                successors.add(f"chunk_{i}_{chunk.skip}")
-                lines.append(f"        TAPEOUT_MUSTTAIL return chunk_{i}_{chunk.skip}(b);")
-            lines.append("    }")
-        if chunk.next is not None:
-            successors.add(f"chunk_{i}_{chunk.next}")
-            lines.append(f"    TAPEOUT_MUSTTAIL return chunk_{i}_{chunk.next}(b);")
+                flag = render.flag(render.spec.events[item])
+                lines.append(f"{indent}if ({flag}) {{")
+                indent += "    "
         lines.append("}")
     return "\n".join([
         '#include "board_layout.hpp"',
@@ -199,7 +176,6 @@ def _chunk_file(
         '#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"',
         "#endif",
         f"namespace {namespace} {{",
-        *(f"TAPEOUT_CHUNK void {name}(Board*);" for name in sorted(successors)),
         *lines,
         f"}}  // namespace {namespace}",
         "#if defined(__GNUC__) && !defined(__clang__)",
