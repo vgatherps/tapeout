@@ -24,7 +24,7 @@ def build(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def test_run(build: Path) -> None:
     cases = [
         "tree:8", "fanout:4", "streams:4x3", "grid:2x3x2", "hourglass:8", "handlers", "mapped:4",
-        "events:4", "pulse:3",
+        "events:4", "pulse:3", "cleanup:3",
         "transpose:3", "rowslice:4", "shortruns:3", "gather:5", "gatherrep:4",
     ]
     output = StringIO()
@@ -78,7 +78,7 @@ def test_wrong_output(build: Path) -> None:
     ["--opaque", "nan"], ["--opaque", "1.1"], ["--opa", "1"],
     ["fanout:3"], ["hourglass:4"], ["handlers:2"], ["mapped:1"], ["streams:3x1"],
     ["streams:2x0"], ["grid:2x1"], ["grid:1x2x2"], ["grid:2x0x2"], ["grid:2x1x1"],
-    ["events:3"], ["pulse:1"], ["cleanup"],
+    ["events:3"], ["pulse:1"], ["cleanup:1"],
     ["transpose:1"], ["rowslice:2x2"],
 ])
 def test_reject_before_build(tmp_path: Path, bad: list[str]) -> None:

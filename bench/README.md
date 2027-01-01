@@ -32,6 +32,9 @@ Their times show how well the sorter finds and orders parallel work.
 - `mapped`: a vector passes through 64 elementwise adds, each with its own vector.
 - `events`: nested listeners feed stateful readers at the root of the plan.
 - `pulse`: only calls that mark a counter's trigger should advance it.
+- `cleanup`: each node sums trades for one update and resets its total in cleanup.
+  Timed calls mark the first node's input every other call. All other nodes share
+  one unmarked trigger, so the board can skip their handlers together.
 - `transpose`: gather a square matrix in transposed order.
 - `rowslice`: take the second row of a four-row matrix.
 - `shortruns`: copy two adjacent elements out of every four.
@@ -45,5 +48,4 @@ Reduction widths are powers of two, at least 8 for `hourglass` and 2 otherwise.
 
 `--opaque F` puts a fraction of the adds out of line in `tree`, `fanout`, `streams`, `grid` and
 `hourglass`, and labels the row, for example `tree:1024@0.5`. The sorter still treats them as
-inline because it checks only whether the node has state. Breadboard's cleanup shape is absent
-because native Tapeout boards reject cleanup methods.
+inline because it checks only whether the node has state.

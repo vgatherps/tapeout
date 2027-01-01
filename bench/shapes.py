@@ -190,6 +190,23 @@ def pulse(nodes: ModuleType, n: int) -> Shape:
     return Shape(g, tuple(steps), tuple(zs), every=2)
 
 
+def cleanup(nodes: ModuleType, n: int) -> Shape:
+    with Graph() as g:
+        g.add_output("sum_0", nodes.TickSum(x=nodes.F64.external("c0")))
+        idle = nodes.F64.external_tensor("idle", (n - 1,))
+        for k in range(1, n):
+            g.add_output(f"sum_{k}", nodes.TickSum(x=idle[k - 1].trigger_like(idle)))
+
+    steps = tuple(
+        Step(
+            {"c0": offset, "idle": [k + offset for k in range(1, n)]},
+            {f"sum_{k}": k + offset for k in range(n)},
+        )
+        for offset in (1.0, 0.5)
+    )
+    return Shape(g, steps, ("c0",), every=2)
+
+
 def _copy(
     nodes: ModuleType, g: Graph, copy: Tensor[Scalar], size: int, sources: Sequence[int],
 ) -> Shape:
