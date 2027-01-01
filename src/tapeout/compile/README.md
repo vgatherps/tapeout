@@ -72,6 +72,11 @@ raises `ValueError` because the first row of `c` is spread across columns.
 On a lazy gather `x`, even `x.view[::2]` works: the selected elements form
 their own packed gather. Slices such as `x[:2]` read the gather of all of `x`.
 
+`Tensor.hstack([x, y])` copies two input vectors in two loops. Each loop copies
+consecutive whole elements from one input or node output to consecutive gather
+slots. A value written directly into a slot breaks the run. Copies from another
+gather stay separate because each source slot can have its own writer.
+
 A method reading `gather([x, y])[0]` or `gather([x, y])[:1]` waits for the copy of `x`,
 not `y`. Updating `y` alone won't run it. A whole-tensor reader waits for every copy,
 including tensors in aggregate inputs and event payloads.

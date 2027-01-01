@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from tapeout.codegen import generate_bundle
 from tapeout.compile import compile_board, export_params_json, lower_board
 from tapeout.emit import BufferRef, Copy, Ref, emit_board
 from tapeout.ir.graph import Graph
@@ -29,9 +30,10 @@ from tapeout.ir.refs import EventRef, ExternalRef, OutputRef
 from tapeout.prep import DecodedParamStruct, GraphSnapshot, load_graph_json
 from tapeout.registry import RegistrySpec, StructuralScalar, load_registry_schema
 from tapeout.types import Tensor
-from tests.emit import REGISTRY_PATH
+from tests.emit import REGISTRY_PATH, dump_registry
 from tests.emit.server import BoardError, build_server, run_board
 from tests.prep.builders import import_generated_basic_module, make_registry, method, node_def, port
+from tests.test_codegen import _import_module_from_path
 
 
 def _registry_with_constant_f64() -> RegistrySpec:
@@ -179,6 +181,100 @@ def test_end_to_end_generated_dsl_to_compiled_board_live_and_wire(tmp_path: Path
             assert board.get("total") == 3
             assert board.event("alert_val") == (11, False)
             assert board.get("logged") == 11
+
+
+@pytest.mark.parametrize(
+    "indices, field, counts",
+    [
+        ((0, 1), False, [2]),
+        ((1, 0), False, [1, 1]),
+        ((1, 1), False, [1, 1]),
+        ((0, 1), True, [1, 1]),
+    ],
+)
+def test_only_consecutive_whole_elements_share_a_copy(
+    tmp_path: Path, indices: tuple[int, int], field: bool, counts: list[int]
+) -> None:
+    m = import_generated_basic_module(tmp_path)
+    with Graph() as g:
+        x = (m.Level if field else m.F64).external_tensor("x", (2,))
+        g.add_output("values", Tensor.from_1d([x[i].price if field else x[i] for i in indices]))
+
+    calls = lower_board(g, load_registry_schema(REGISTRY_PATH)).calls
+    assert [call.count for call in calls.values() if isinstance(call, Copy)] == counts
+
+
+def test_hstack_slice_only_fires_for_its_input(tmp_path: Path) -> None:
+    m = import_generated_basic_module(tmp_path)
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (3,))
+        y = m.F64.external_tensor("y", (2,))
+        stacked: Tensor[Any, tuple[int]] = Tensor(m.F64, g, spec=Tensor.hstack([x, y]).spec)
+        tail = stacked[1:3]
+        doubled = m.Add.map(a=tail, b=tail)
+        zero = m.Constant(m.ConstantInit(value=0.0))
+        g.add_output("stacked", stacked)
+        g.add_output("alert", m.ThresholdAlert(value=doubled[1], threshold=zero).alert)
+        g.add_trigger_group("left", [x])
+        g.add_trigger_group("right", [y])
+
+    with run_board(tmp_path, g, load_registry_schema(REGISTRY_PATH)) as board:
+        board.set(x=[1, 3, 5], y=[7, 9])
+        board.call(cleanup=False)
+        assert board.get("stacked") == [1, 3, 5, 7, 9]
+        assert board.event("alert") == (10, True)
+        board.set(y=[6, 8])
+        board.call("right", cleanup=False)
+        assert board.get("stacked") == [1, 3, 5, 6, 8]
+        assert board.event("alert") == (10, False)
+        board.set(x=[2, 4, 6])
+        board.call("left", cleanup=False)
+        assert board.event("alert") == (12, True)
+
+
+def test_gather_keeps_placed_output_between_adjacent_source_elements(tmp_path: Path) -> None:
+    m = import_generated_basic_module(tmp_path)
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (4,))
+        total = m.Add(a=x[0], b=x[3])
+        values = Tensor.from_1d([x[0], x[1], total, x[2], x[3], x[1], total])
+        g.add_output("values", values)
+
+    with run_board(tmp_path, g, load_registry_schema(REGISTRY_PATH)) as board:
+        board.set(x=[2, 4, 8, 16])
+        board.call()
+        assert board.get("values") == [2, 4, 18, 8, 16, 4, 18]
+
+
+def test_initializer_reads_ready_run_before_rest_of_gather_is_computed(tmp_path: Path) -> None:
+    registry = dump_registry(tmp_path, """\
+#include "nodes/basic.hpp"
+#include "nodes/tensors.hpp"
+#include <tapeout/constant.hpp>
+#include <tapeout/registry.hpp>
+#include <iostream>
+tapeout::Register<tapeout_test::Snapshot> snapshot{};
+tapeout::Register<tapeout_test::Add> add{};
+tapeout::Register<tapeout::RuntimeConstantF64> constant{};
+int main() { return tapeout::dump_registry(std::cout, std::cerr); }
+""")
+    path = tmp_path / "snapshot_nodes.py"
+    path.write_text(generate_bundle(registry))
+    m = _import_module_from_path(path.stem, path)
+    with Graph() as g:
+        values = [m.RuntimeConstantF64(value=float(i)) for i in range(4)]
+        ready = m.Snapshot(Tensor.from_1d(values))
+        late = m.Add.map(a=ready, b=m.F64.external("offset"))
+        both: Tensor[Any, tuple[int]] = Tensor(m.F64, g, spec=Tensor.hstack([ready, late]).spec)
+        g.add_output("initial", m.Snapshot(both[:4]))
+        g.add_output("middle", Tensor.from_1d([both[3], both[4]]))
+
+    with run_board(tmp_path, g, load_registry_schema(registry)) as board:
+        assert board.get("initial") == [0, 1, 2, 3]
+        assert board.get("middle") == [3, None]
+        board.set(offset=9)
+        board.call()
+        assert board.get("middle") == [3, 9]
 
 
 def test_overlapping_groups_propagate_repeated_and_nested_copies(tmp_path: Path) -> None:
