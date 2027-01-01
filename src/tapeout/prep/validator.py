@@ -130,7 +130,6 @@ class ValidatedGraph:
     field_resolutions: Mapping[int, FieldResolution]
     node_output_types: Mapping[tuple[int, str], ValueTypeInfo]
     resolved_nttp_args: Mapping[int, Mapping[str, StructuralValue]] = field(default_factory=dict)
-    resolved_port_types: Mapping[tuple[int, str], ValueType] = field(default_factory=dict)
     external_types: Mapping[str, ValueType] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -147,9 +146,6 @@ class ValidatedGraph:
             MappingProxyType(
                 {nid: MappingProxyType(dict(args)) for nid, args in self.resolved_nttp_args.items()}
             ),
-        )
-        object.__setattr__(
-            self, "resolved_port_types", MappingProxyType(dict(self.resolved_port_types))
         )
         object.__setattr__(self, "external_types", MappingProxyType(dict(self.external_types)))
 
@@ -214,7 +210,6 @@ class _GraphValidator:
         self.node_event_outputs: set[tuple[int, str]] = set()
         self.field_resolutions: dict[int, FieldResolution] = {}
         self.resolved_nttp_args: dict[int, Mapping[str, StructuralValue]] = {}
-        self.resolved_port_types: dict[tuple[int, str], ValueType] = {}
 
     def run(self) -> ValidatedGraph:
         # Boundary 1: verify originating contracts against the independent C++ registry BEFORE
@@ -249,7 +244,6 @@ class _GraphValidator:
             field_resolutions=self.field_resolutions,
             node_output_types=self.node_output_types,
             resolved_nttp_args=self.resolved_nttp_args,
-            resolved_port_types=self.resolved_port_types,
             external_types=self.external_types,
         )
 
@@ -759,9 +753,6 @@ class _GraphValidator:
         resolved: ResolvedFamilyCall,
     ) -> None:
         """Validate concrete write shapes and record readable outputs and runtime event ports."""
-        for pname, vt in resolved.port_types.items():
-            self.resolved_port_types[(nid, pname)] = vt
-
         write_shapes: dict[str, tuple[int, ...] | None] = {}
         for method in node_def.methods:
             for pspec in method.ports:

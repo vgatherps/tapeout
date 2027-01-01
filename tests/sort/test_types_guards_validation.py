@@ -1,4 +1,4 @@
-"""Unit tests for sort core types, reachability, PlanGuards, and independent plan validation."""
+"""Unit tests for sort core types, reachability, and independent plan validation."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import pytest
 from tapeout.sort import (
     CutContinuation,
     EdgeId,
-    EventChains,
     EventHandler,
     EventId,
     ExecutionClass,
@@ -19,7 +18,6 @@ from tapeout.sort import (
     NodeId,
     NodeItem,
     PlainNode,
-    PlanGuards,
     PlanValidationError,
     ReachabilityIndex,
     forward_closure,
@@ -235,62 +233,6 @@ def test_restrict_to_rejects_unknown_node_and_orphaned_handler() -> None:
     # Keeping handler n(2) without producer n(1) must fail
     with pytest.raises(ValueError, match="no external event or in-set producer"):
         restrict_to(g, {n(2)})
-
-
-# ===== EventChains & PlanGuards =====
-
-
-def test_event_chains_lca() -> None:
-    chains = EventChains()
-    chains.insert(e(1), None)
-    chains.insert(e(2), e(1))
-    chains.insert(e(3), e(2))
-    chains.insert(e(4), e(1))
-    chains.insert(e(5), None)
-    # Re-inserting an existing event is a no-op
-    chains.insert(e(2), None)
-    assert chains.contains(e(2))
-    assert chains.parent(e(2)) == e(1)
-
-    assert chains.deepest_common([]) is None
-    assert chains.deepest_common([e(3)]) == e(3)
-    assert chains.deepest_common([e(3), e(4)]) == e(1)
-    assert chains.deepest_common([e(3), e(2)]) == e(2)
-    assert chains.deepest_common([e(3), e(5)]) is None
-    assert chains.deepest_common([e(3), None]) is None
-
-
-def test_plan_guards_multi_producer_and_single_producer() -> None:
-    root: list[ExecutionItem] = [
-        frame(1, [call(1), call(2)]),
-        frame(2, [call(4)]),
-        frame(3, [call(5)]),
-    ]
-    both = {e(3): [n(2), n(4)]}
-    guards_both = PlanGuards.from_plan(root, lambda ev: both.get(ev, ()))
-    assert guards_both.shared([n(5)]) == e(3)
-    assert guards_both.shared([n(5), n(1)]) is None
-    assert guards_both.shared([n(5), n(2)]) is None
-    assert guards_both.shared([n(5), n(4)]) is None
-
-    one = {e(3): [n(2)]}
-    guards_one = PlanGuards.from_plan(root, lambda ev: one.get(ev, ()))
-    assert guards_one.shared([n(5), n(1)]) == e(1)
-    assert guards_one.shared([n(5), n(4)]) is None
-    # Unknown call counts as at root
-    assert guards_one.shared([n(5), n(999)]) is None
-
-
-def test_plan_guards_implied_by_sorted_ascending() -> None:
-    root: list[ExecutionItem] = [
-        frame(10, [call(1), frame(2, [call(2), frame(30, [call(3)])])])
-    ]
-    producers = {e(2): [n(1)], e(30): [n(2)]}
-    guards = PlanGuards.from_plan(root, lambda ev: producers.get(ev, ()))
-
-    assert guards.implied_by(lambda ev: ev == e(30)) == [e(2), e(10)]
-    assert guards.implied_by(lambda ev: ev == e(2)) == [e(10)]
-    assert guards.implied_by(lambda ev: ev == e(10)) == []
 
 
 # ===== Independent Plan Validator (All 5 Rules) =====
@@ -636,14 +578,6 @@ def test_deep_nested_event_chain_iterative_traversal() -> None:
 
     validate_plan(plan, g)
     assert plan.all_nodes() == [n(i) for i in range(depth)]
-
-    guards = PlanGuards.from_plan(
-        plan.root,
-        lambda ev: (g.events[ev],) if ev in g.events else (),
-    )
-    assert guards.shared([n(depth - 1), n(depth // 2)]) == e(depth // 2)
-    assert guards.shared([n(depth - 1), n(0)]) == e(0)
-    assert guards.implied_by(lambda ev: ev == e(depth - 1)) == [e(i) for i in range(depth - 1)]
 
 
 def test_forward_closure_seed_nodes_for_timer_callback_and_restrict_to() -> None:

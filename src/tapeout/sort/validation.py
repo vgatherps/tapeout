@@ -30,12 +30,7 @@ class _FrameInstance:
 
 
 class _ValidationWalk:
-    """Independent validation state.
-
-    Maintains its own frame-instance stack and event-parent arithmetic rather than
-    sharing `EventChains` from `guards.py`, keeping validation an independent check on
-    the sort engine.
-    """
+    """Track frames and event ancestry independently of the sort engine."""
 
     __slots__ = (
         "_graph",
