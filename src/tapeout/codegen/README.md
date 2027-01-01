@@ -70,6 +70,12 @@ Tensor shapes must match. A scalar or literal is shared by all elements. Tapeout
 
 With a scalar on the left, Python and type checkers look at the tensor's reflected operator. Give an operator `reflected=` in the `MagicSpec` so that mypy accepts `price - prices`. A comparison has no separate reflection. `s < t` runs the element's `>` function, or its `<` if it has no `>`. mypy accepts `s < t` only if the element has `__gt__`. For an overloaded operator, type checkers use only the first signature. Named methods such as `.clamp()` aren't included. See the [operator tests](../../../tests/test_elementwise.py) and [type checks](../../../tests/test_magic_spec.py).
 
+To replace a mapped loop, add `tensors={"F64": {"__neg__": "my_ops:neg", "__add__": "my_ops:add_vectors"}}` to a `MagicSpec` that already defines those scalar operators in `types`. A binary operator must accept its own type on the right. For example, `F64 + float` alone doesn't define `F64 + F64`.
+
+The handler takes one tensor or two tensors of the same element type and shape. Tapeout calls it with their graph active. Return a plain tensor of the same shape with the scalar operator's result type, or `NotImplemented` to keep the mapped loop. With mypy, annotate a handler that can decline as `def add_vectors(a: Tensor[F64], b: Tensor[F64]) -> object`. A scalar or literal operand always uses the mapped loop.
+
+Tapeout checks the scalar operator first and remembers its result type within each graph. It materializes lazy operands in caller order before dispatch so the scalar operator sees the same payload order and sharing. For a commutative operator, call `a, b = tapeout.order(a, b)` in the handler so `a + b` and `b + a` share a node.
+
 To support `@`, register one function that multiplies two matrices of the same element type:
 
 ```python

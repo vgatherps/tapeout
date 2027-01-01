@@ -407,7 +407,18 @@ from {pkg_import} import (
     Sub,
     Unit,
 )
-from tapeout import Event, Graph, Tensor2D, order
+from tapeout import Event, Graph, Tensor, Tensor2D, order
+
+
+def add_tensors(a: Tensor[F64], b: Tensor[F64]) -> object:
+    if a.ndim != 1:
+        return NotImplemented
+    a, b = order(a, b)
+    return Add.map(a=a, b=b)
+
+
+def neg_tensor(a: Tensor[F64]) -> object:
+    return Neg.map(a)
 
 
 def matmul_f64(a: Tensor2D[F64], b: Tensor2D[F64]) -> Tensor2D[F64]:
@@ -497,7 +508,11 @@ def _write_spec_files(tmp_path: Path, prefix: str, ops_mod: str) -> list[str]:
 from tapeout.codegen import MagicSpec, OpMethod, OpOverload, binary_op, unary_op
 
 SPEC = MagicSpec(
-    tensors={{"F64": {{"__matmul__": "{ops_mod}:matmul_f64"}}}},
+    tensors={{"F64": {{
+        "__matmul__": "{ops_mod}:matmul_f64",
+        "__add__": "{ops_mod}:add_tensors",
+        "__neg__": "{ops_mod}:neg_tensor",
+    }}}},
     types={{
         "F64": (
             binary_op(
@@ -858,8 +873,15 @@ def test_magic_spec_validation_forbids_eq_ne_bool_and_collisions() -> None:
     matmul = {"__matmul__": "user_ops:matmul"}
     with pytest.raises(ValueError, match="MagicSpec.tensors references unknown type 'Missing'"):
         resolve_magic_spec(reg, MagicSpec(tensors={"Missing": matmul}))
-    with pytest.raises(ValueError, match="'__add__' is not supported; use '__matmul__'"):
+    with pytest.raises(ValueError, match="'__radd__' is not a unary or binary operator"):
+        resolve_magic_spec(reg, MagicSpec(tensors={"F64": {"__radd__": "user_ops:add"}}))
+    with pytest.raises(ValueError, match="needs F64.__add__ in MagicSpec.types"):
         resolve_magic_spec(reg, MagicSpec(tensors={"F64": {"__add__": "user_ops:add"}}))
+    with pytest.raises(ValueError, match="F64.__sub__.*accepting F64 on the right"):
+        resolve_magic_spec(reg, MagicSpec(
+            types={"F64": (binary_op("__sub__", "user_ops:sub", rhs="float"),)},
+            tensors={"F64": {"__sub__": "user_ops:sub_vectors"}},
+        ))
     spec = MagicSpec(tensors={"F64": matmul})
     with pytest.raises(ValueError, match="tensor F64.__matmul__ defined twice"):
         MagicSpec.merge(spec, spec)
