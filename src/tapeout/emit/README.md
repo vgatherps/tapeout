@@ -76,6 +76,8 @@ One method owns each `EphemeralOut`. For a scalar, call `set`, `emplace` or `inv
 
 The board stores tensor elements and mapped node states in typed arrays. It constructs each element in place, so values and states need not be movable. Compiler-owned tensor buffers of 32 bytes or more start on at least a 32-byte boundary. Don't assume that alignment inside a node: a slice or matrix column can start partway through a buffer, so Eigen maps remain unaligned.
 
-The compiler chooses the smaller of mixed and type-grouped layouts. Construction uses separate heap storage. Use `reuse=False` for comparison.
+The board places values and node states in order of first use, visiting named groups in declaration order before `all`. Each call visits its inputs, state and outputs in that order. Nodes still initialize in construction order and are destroyed in reverse. Flags follow the first named group that clears them. Cleanup clears consecutive flags together and leaves other groups' pending marks alone.
+
+For scratch, the compiler chooses the smaller of mixed and type-grouped layouts. Construction uses separate heap storage. Use `reuse=False` for comparison.
 
 See [construction](../../../tests/emit/test_construction.py), [group execution](../../../tests/emit/test_execution.py), [storage planning](../../../tests/emit/test_storage.py), [scratch reuse](../../../tests/emit/test_scratch.py), [native lifetimes](../../../tests/emit/test_native.py) and [loading](../../../tests/emit/test_loader.py).

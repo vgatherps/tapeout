@@ -267,10 +267,16 @@ def _groups(render: Render) -> list[str]:
     for i, (name, entry) in enumerate(render.spec.entries.items()):
         flags = render.clear_flags(entry)
         cleanup.append(f"    case {i}:")
-        if flags and len(flags) == len(render.flags):
-            cleanup.append(f"        std::fill_n(b->flags, {len(flags)}, false);")
-        else:
-            cleanup.extend(f"        {flag} = false;" for flag in flags)
+        first = 0
+        for end, flag in enumerate(flags, 1):
+            if end < len(flags) and flags[end] == flag + 1:
+                continue
+            count = end - first
+            if count == 1:
+                cleanup.append(f"        b->flags[{flag}] = false;")
+            else:
+                cleanup.append(f"        std::fill_n(b->flags + {flags[first]}, {count}, false);")
+            first = end
         cleanup.append("        break;")
         funcs.extend(f"{signature};" for signature, _ in chunk_functions(render, i))
         funcs.extend(

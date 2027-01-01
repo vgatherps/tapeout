@@ -31,6 +31,39 @@ from tapeout.sort import (
 from tests.emit import REGISTRY_PATH, compile_cpp, dump_registry, frame, plan
 
 
+def test_cleanup_preserves_marks_between_consecutive_ranges(tmp_path: Path) -> None:
+    names = tuple(f"x{i}" for i in range(13))
+    main = plan(ExecutionGraph())
+    spec = BoardSpec(
+        instances={}, externals=dict.fromkeys(names, "F64"), buffers={}, calls={}, events={},
+        outputs={}, propagation=main,
+        entries={
+            "all": Entry(main, names),
+            "overlap": Entry(main, ("x10", "x2", "x0")),
+            "some": Entry(main, ("x10", "x2", "x9", "x3", "x11")),
+        },
+    )
+    compile_cpp(tmp_path, """
+        #include <host.hpp>
+        int main() {
+            Host h(lookup("board"));
+            for (const auto& input : h.api.inputs) h.input(input.name).mark();
+            h.run("some");
+            h.api.cleanup(h.board);
+            for (std::size_t i = 0; i < h.api.inputs.size(); ++i) {
+                bool cleared = i == 2 || i == 3 || (9 <= i && i <= 11);
+                assert(*h.input(h.api.inputs[i].name).flag == !cleared);
+            }
+            h.input("x2").mark();
+            h.input("x3").mark();
+            h.run("overlap");
+            h.api.cleanup(h.board);
+            assert(!*h.input("x0").flag && !*h.input("x2").flag);
+            assert(*h.input("x3").flag);
+        }
+    """, board=emit_board(load_registry_schema(REGISTRY_PATH), spec, shared=False))
+
+
 def test_alert_logs_price_and_samples_counter(tmp_path: Path) -> None:
     tick, reset, price, alert, pulse = map(EventId, range(5))
     inc, set_count, quote, check, log, add, copy, signal, sample = map(NodeId, range(9))
