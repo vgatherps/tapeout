@@ -276,12 +276,11 @@ def _emit_node_calls(
     runtime_event_writers: dict[OutputRef, list[CallId]] = {}
     runtime_data_writers: dict[OutputRef, list[CallId]] = {}
 
-    kind_order = {"init": 0, "event": 1, "compute": 2, "cleanup": 3}
+    kind_order = {"init": 0, "event": 1, "compute": 2}
     call_kind_map = {
         "init": CallKind.INIT,
         "event": CallKind.EVENT_HANDLER,
         "compute": CallKind.COMPUTE,
-        "cleanup": CallKind.CLEANUP,
     }
 
     for nid, node in validated.snapshot.nodes.items():
@@ -289,7 +288,8 @@ def _emit_node_calls(
             continue
         node_def = validated.node_defs[nid]
         port_maps = node_call_port_maps(node)
-        emitted = sorted(node_def.methods, key=lambda m: kind_order[m.kind])
+        methods = (m for m in node_def.methods if m.kind != "cleanup")
+        emitted = sorted(methods, key=lambda m: kind_order[m.kind])
 
         for method in emitted:
             upstream_reads = resolver.resolve_method(port_maps, method)

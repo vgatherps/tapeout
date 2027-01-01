@@ -389,7 +389,15 @@ consteval bool check_method() {
             static_assert(named, "tapeout: a method name is an ASCII identifier");
             constexpr bool receiver_ok = sig::is_static || !std::is_empty_v<N>;
             static_assert(receiver_ok, "tapeout: a node without state (an empty struct) has only static methods");
-            return owned && named && receiver_ok && check_ports<N, Tag::kind, sig>(typename sig::ports{});
+            if constexpr (Tag::kind == MethodKind::cleanup) {
+                constexpr bool shape = !sig::is_static && sig::ports::size == 0 && std::is_void_v<typename sig::result>;
+                static_assert(shape, "tapeout: cleanup is a void member function without ports");
+                constexpr bool nothrow = std::is_nothrow_invocable_v<decltype(Tag::pointer), N&>;
+                static_assert(!shape || nothrow, "tapeout: cleanup is noexcept");
+                return owned && named && receiver_ok && shape && nothrow;
+            } else {
+                return owned && named && receiver_ok && check_ports<N, Tag::kind, sig>(typename sig::ports{});
+            }
         }
     }
 }
@@ -687,15 +695,18 @@ consteval bool tag_is(MethodKind kind) {
 
 template <class N, class... Ms>
 consteval bool check_methods(methods<Ms...>) {
-    static_assert(sizeof...(Ms) > 0, "tapeout: a node lists at least one method in tapeout_methods");
     constexpr std::size_t inits = (std::size_t{tag_is<Ms>(MethodKind::init)} + ... + 0);
     static_assert(inits <= 1, "tapeout: a node has at most one init");
     constexpr std::size_t computes = (std::size_t{tag_is<Ms>(MethodKind::compute)} + ... + 0);
     static_assert(computes <= 1, "tapeout: a node has at most one compute");
+    constexpr std::size_t cleanups = (std::size_t{tag_is<Ms>(MethodKind::cleanup)} + ... + 0);
+    static_assert(cleanups <= 1, "tapeout: a node has at most one cleanup");
+    static_assert(cleanups < sizeof...(Ms),
+                  "tapeout: a node lists at least one method in tapeout_methods other than cleanup");
     constexpr bool can_initialize = inits != 0 || requires { N{}; };
     static_assert(can_initialize, "tapeout: a node without init is value-initializable with N{}");
     constexpr bool each = all_of(check_method<N, Ms>()...);
-    if constexpr (sizeof...(Ms) == 0 || inits > 1 || computes > 1 || !can_initialize || !each) {
+    if constexpr (cleanups == sizeof...(Ms) || inits > 1 || computes > 1 || cleanups > 1 || !can_initialize || !each) {
         return false;
     } else {
         return check_across<N, Ms...>();

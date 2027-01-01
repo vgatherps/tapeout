@@ -362,7 +362,6 @@ class TypeSpec(BaseModel):
     fields: _OptSeq[TypeFieldSpec] = ()
     nttp_params: _OptSeq[NttpParamSpec] = ()
     doc: str | None = None
-    has_cleanup: bool = False
     cpp_header: str | None = None
     copy_assignable: bool = True
 
@@ -542,6 +541,10 @@ class MethodSpec(BaseModel):
     def _check_method(self) -> MethodSpec:
         if self.kind == "init" and not self.is_static:
             raise ValueError(f"init method {self.name!r} must be static (static=True)")
+        if self.kind == "cleanup" and (self.is_static or self.ports):
+            raise ValueError(
+                f"cleanup method {self.name!r} must be a member function without ports"
+            )
 
         # 1. Reject duplicate or read+write ports within a single method.
         seen: dict[str, PortSpec] = {}
@@ -606,7 +609,6 @@ class NodeSpec(BaseModel):
     doc: str | None = None
     always_live: bool = False
     ephemeral: bool = False
-    has_cleanup: bool = False
     cpp_header: str | None = None
 
     @property
@@ -639,12 +641,10 @@ class NodeSpec(BaseModel):
     @model_validator(mode="after")
     def _check_node(self) -> NodeSpec:
         _validate_cpp_header(self.cpp_header, context=f"node {self.name!r}")
-        if self.ephemeral and self.has_cleanup:
-            raise ValueError(
-                f"node {self.name!r} cannot be both ephemeral=True and has_cleanup=True"
-            )
         if not self.methods:
             raise ValueError(f"node {self.name!r} 'methods' must be a non-empty list")
+        if len(self.methods) == 1 and self.methods[0].kind == "cleanup":
+            raise ValueError(f"node {self.name!r} must declare a method other than cleanup")
 
         # 1. Validate method uniqueness, staticness, singletons, and cross-method port consistency.
         seen_names: set[str] = set()
@@ -968,11 +968,6 @@ class RegistrySpec(BaseModel):
                         raise ValueError(
                             f"node {node.name!r} ephemeral output {port.name!r} requires "
                             f"copy-assignable type {port.type!r}"
-                        )
-                    if port.ephemeral and type_spec.has_cleanup:
-                        raise ValueError(
-                            f"node {node.name!r} write port {port.name!r} cannot be ephemeral "
-                            f"because type {port.type!r} has has_cleanup=True"
                         )
             all_param_specs: list[ParamsSpec] = [
                 *([] if node.params is None else [node.params]),

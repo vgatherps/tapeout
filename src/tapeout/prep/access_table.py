@@ -18,7 +18,6 @@ class CallKind(Enum):
     INIT = "init"
     COMPUTE = "compute"
     EVENT_HANDLER = "event_handler"
-    CLEANUP = "cleanup"
     SYNTHETIC_EVENT_JOIN = "synthetic_event_join"
     SYNTHETIC_EXTERNAL_HANDLER = "synthetic_external_handler"
 

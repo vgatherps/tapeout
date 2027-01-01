@@ -41,11 +41,12 @@ Keeping wire declarations and C++ structural invariants here guarantees that `co
     reject the obsolete `bounds` key. Put node-specific constraints in C++, such as
     `static_assert(N % 2 == 0)` for a node that reads pairs of elements. Python still checks
     that template arguments fit their declared types and that tensor dimensions are positive.
-  - Node & method invariants: non-empty `methods`, `init` static with at most one `param`
-    port and no event ports, stateless nodes (`has_state=False`) static-only, `params`
-    consistent with the `init` param port, `event` methods referencing a matching read event
-    port, no read/write port overlap, cross-method port consistency, no `ephemeral` +
-    `has_cleanup` conflict, and tensor rank 1 or 2. Each dimension in `dims` is a positive
+  - A node needs at least one `init`, `compute` or `event` method. `init` is static with
+    at most one `param` port and no event ports. `params` must match that port. Stateless
+    nodes (`has_state=False`) have only static methods. An `event` method needs a matching
+    read event port. A node can have one `cleanup` member without ports.
+  - Each port has the same declaration across methods and cannot be both read and written.
+    Tensors have rank 1 or 2. Each dimension in `dims` is a positive
     integer, a template parameter name or `null` for a dynamic size. Only `aggregate_scalar`
     and `aggregate_tensor` inputs have a `length`. It follows the same rules as a dimension
     but also accepts zero. A template parameter used as a list length counts as inferred

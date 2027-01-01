@@ -58,10 +58,6 @@ class TypeDef:
     def fields(self) -> tuple[TypeFieldSpec, ...]:
         return self.spec.fields
 
-    @property
-    def has_cleanup(self) -> bool:
-        return self.spec.has_cleanup
-
     def get_field(self, name: str) -> TypeFieldSpec | None:
         """Return the field matching ``name``, or None if absent."""
         return self._fields_by_name.get(name)
@@ -74,7 +70,6 @@ class NodeDef:
     spec: NodeSpec
     _init_method: MethodSpec | None = field(init=False, repr=False, compare=False)
     _compute_method: MethodSpec | None = field(init=False, repr=False, compare=False)
-    _cleanup_method: MethodSpec | None = field(init=False, repr=False, compare=False)
     _event_methods: tuple[MethodSpec, ...] = field(init=False, repr=False, compare=False)
     _event_methods_by_port: Mapping[str, MethodSpec] = field(init=False, repr=False, compare=False)
     _read_ports: Mapping[str, PortSpec] = field(init=False, repr=False, compare=False)
@@ -83,7 +78,6 @@ class NodeDef:
     def __post_init__(self) -> None:
         init_m: MethodSpec | None = None
         compute_m: MethodSpec | None = None
-        cleanup_m: MethodSpec | None = None
         event_ms: list[MethodSpec] = []
         event_by_port: dict[str, MethodSpec] = {}
         read_ports: dict[str, PortSpec] = {}
@@ -94,8 +88,6 @@ class NodeDef:
                 init_m = method
             elif method.kind == "compute":
                 compute_m = method
-            elif method.kind == "cleanup":
-                cleanup_m = method
             elif method.kind == "event":
                 event_ms.append(method)
                 if method.event_port is not None:
@@ -109,7 +101,6 @@ class NodeDef:
 
         object.__setattr__(self, "_init_method", init_m)
         object.__setattr__(self, "_compute_method", compute_m)
-        object.__setattr__(self, "_cleanup_method", cleanup_m)
         object.__setattr__(self, "_event_methods", tuple(event_ms))
         object.__setattr__(self, "_event_methods_by_port", MappingProxyType(event_by_port))
         object.__setattr__(self, "_read_ports", MappingProxyType(read_ports))
@@ -154,18 +145,11 @@ class NodeDef:
     def ephemeral(self) -> bool:
         return self.spec.ephemeral
 
-    @property
-    def has_cleanup(self) -> bool:
-        return self.spec.has_cleanup
-
     def init_method(self) -> MethodSpec | None:
         return self._init_method
 
     def compute_method(self) -> MethodSpec | None:
         return self._compute_method
-
-    def cleanup_method(self) -> MethodSpec | None:
-        return self._cleanup_method
 
     def event_methods(self) -> tuple[MethodSpec, ...]:
         return self._event_methods

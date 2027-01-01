@@ -81,8 +81,6 @@ RESERVED_PARAM_FIELDS: frozenset[str] = frozenset(
     }
 )
 
-_CODEGEN_METHOD_KINDS: frozenset[str] = frozenset({"init", "compute", "event"})
-
 
 def require_python_identifier(name: str, *, context: str) -> str:
     """Ensure ``name`` is a valid, non-keyword, non-private-prefix Python identifier."""
@@ -414,12 +412,6 @@ def validate_python_bindings(spec: RegistrySpec) -> None:
         for np_spec in node.nttp_params:
             if np_spec.is_struct:
                 _register_param_struct(np_spec, seen_param_structs, exported_symbols)
-
-        for method in node.methods:
-            if method.kind not in _CODEGEN_METHOD_KINDS:
-                raise ValueError(
-                    f"node '{node.name}' has unsupported codegen method kind {method.kind!r}"
-                )
 
     type_and_param_names = frozenset(
         {t.python_name for t in spec.types} | set(seen_param_structs.keys())
