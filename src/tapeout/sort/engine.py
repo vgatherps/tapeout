@@ -78,6 +78,13 @@ def _validate_nodes_and_deps(graph: ExecutionGraph) -> None:
         if node_id not in graph.nodes:
             raise SortError(f"Node {node_id} in node_types is missing from nodes")
 
+    for node_id, waits in graph.order_after.items():
+        if node_id not in graph.nodes:
+            raise SortError(f"Node {node_id} in order_after is missing from nodes")
+        for dep in waits:
+            if dep not in graph.nodes:
+                raise SortError(f"Node {node_id} waits for non-existent node {dep}")
+
 
 def _validate_events(graph: ExecutionGraph) -> None:
     """Verify handler events, triggered events, and internal-event producers."""
@@ -184,6 +191,13 @@ class _IndexedGraph:
                 triggered_by_node[idx] = tuple(
                     event_to_idx[ev] for ev in node_type.triggered_events
                 )
+
+        # These edges delay readiness but don't enter the event ancestry calculation.
+        for nid, waits in graph.order_after.items():
+            idx = node_to_idx[nid]
+            initial_in_degree[idx] += len(waits)
+            for dep in waits:
+                reverse_deps[node_to_idx[dep]].append(idx)
 
         external_flag: list[bool] = [False] * num_events
         producer_idx: list[int] = [-1] * num_events

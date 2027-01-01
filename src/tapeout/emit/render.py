@@ -1,6 +1,7 @@
 """Lower resolved calls and storage routes to addressable C++ expressions."""
 
 from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
 from itertools import batched, chain
 
 from tapeout.emit._cpp import (
@@ -17,7 +18,7 @@ from tapeout.emit.bindings import (
     BufferRef,
     Copy,
     Entry,
-    Instance,
+    Fused,
     Method,
     Ref,
     check_board,
@@ -163,6 +164,17 @@ def _maximum(expressions: list[str]) -> str:
 
 def _tensor_alignment(array: str) -> str:
     return f"tapeout::detail::tensor_alignment<{array}>"
+
+
+@dataclass
+class _MapLoop:
+    arrays: list[str] = field(default_factory=list)
+    columns: list[str] = field(default_factory=list)
+    locals: list[str] = field(default_factory=list)
+    elements: dict[OutputRef, str] = field(default_factory=dict)
+    strided: bool = False
+    sliced: bool = False
+    port_count: int = 0
 
 
 class Render:
@@ -440,12 +452,12 @@ class Render:
             )
         for t, struct in self.param_structs.items():
             struct_arities.add((t, len(struct.fields)))
-            for field in struct.fields:
-                match = _param_matches(f"decltype({t}::{field.name})", field)
+            for f in struct.fields:
+                match = _param_matches(f"decltype({t}::{f.name})", f)
                 checks.append(
                     f'static_assert({match}, "parameter struct {struct.cpp_type} '
-                    f'field {field.name}: '
-                    f'registry type {field.type} does not match the header");'
+                    f'field {f.name}: '
+                    f'registry type {f.type} does not match the header");'
                 )
         for struct_cpp, count in sorted(struct_arities):
             checks.append(
@@ -532,34 +544,40 @@ class Render:
                     yield self.bound.resolve(op.source).base
                     yield op.target.base
                     continue
-                ports = self.bound.methods[call].ports
-                instance = self.spec.instances[op.instance]
-                for port in ports:
-                    if port.access != "read":
-                        continue
-                    source = instance.reads[port.name]
-                    if isinstance(source, Ref):
-                        yield self.bound.resolve(source).base
-                        continue
-                    for ref in source:
-                        root = self.bound.resolve(ref).base
-                        if isinstance(root, OutputRef) and root.node_id in self._constant_nodes:
-                            yield root.node_id  # Board copy for a list
-                        else:
-                            yield root
-                yield op.instance
-                for port in ports:
-                    if port.access == "write":
-                        output = OutputRef(op.instance, port.name)
-                        dest = self.spec.in_place.get(output)
-                        yield dest.base if dest else output
+                if isinstance(op, Fused):
+                    for m, method in zip(op.methods, self.bound.fused[call], strict=True):
+                        yield from self._method_storage(m.instance, method)
+                else:
+                    yield from self._method_storage(op.instance, self.bound.methods[call])
+
+    def _method_storage(self, i: int, method: MethodSpec) -> Iterator[Root | int]:
+        instance = self.spec.instances[i]
+        for port in method.ports:
+            if port.access != "read":
+                continue
+            source = instance.reads[port.name]
+            if isinstance(source, Ref):
+                yield self.bound.resolve(source).base
+                continue
+            for ref in source:
+                root = self.bound.resolve(ref).base
+                if isinstance(root, OutputRef) and root.node_id in self._constant_nodes:
+                    yield root.node_id  # Board copy for a list
+                else:
+                    yield root
+        yield i
+        for port in method.ports:
+            if port.access == "write":
+                output = OutputRef(i, port.name)
+                dest = self.spec.in_place.get(output)
+                yield dest.base if dest else output
 
     def _init_storage_members(self) -> None:
         spec = self.spec
         members: dict[Root | int, str] = {}
         self._init_constexpr_constants(members)
         for index, (root, t) in enumerate(self.cpp.items()):
-            if root in spec.in_place or root in self._values:
+            if root in spec.in_place or root in self._values or root in self.bound.loop_locals:
                 continue
             name = f"v{index}"
             buffer = self.bound.buffers.get(root)
@@ -732,41 +750,72 @@ class Render:
             expr += "." + field_name(name, f"type {self.bound.types[ref.base]!r}")
         return expr
 
-    def _loop(self, i: int, pointers: str, column: str, statement: str) -> str:
-        if i not in self.bound.map_sizes:
+    def _loop(self, i: int, loop: _MapLoop | None, statement: str) -> str:
+        if loop is None:
             return statement
-        instance = self.spec.instances[i]
-        shape = instance.map_shape
+        shape = self.spec.instances[i].map_shape
         assert shape is not None
-        # Cleanup has no tensor arguments, even when compute reads a transpose.
-        if pointers and len(shape) == 2 and any(
-            isinstance(ref, Ref) and ref.strides is not None for ref in instance.reads.values()
-        ):
+        # Keep arrays intact for GCC unless the inner loop also reads a slice.
+        binding = "auto* const " if loop.sliced else "auto&& "
+        arrays = "".join(binding + array for array in loop.arrays)
+        statement = "".join(loop.locals) + statement
+        if len(shape) == 2 and loop.strided:
             rows, cols = shape
+            columns = "".join(loop.columns)
             return (
-                f"{{ {pointers}for (std::size_t map_c = 0; map_c < {cols}; ++map_c) "
-                f"{{ {column}for (std::size_t map_r = 0; map_r < {rows}; ++map_r) "
+                f"{{ {arrays}for (std::size_t map_c = 0; map_c < {cols}; ++map_c) "
+                f"{{ {columns}for (std::size_t map_r = 0; map_r < {rows}; ++map_r) "
                 f"{{ [[maybe_unused]] const std::size_t map_index = map_c * {rows} + map_r; "
                 f"{statement} }} }} }}"
             )
         size = self.bound.map_sizes[i]
         return (
-            f"{{ {pointers}for (std::size_t map_index = 0; map_index < {size}; ++map_index) "
+            f"{{ {arrays}for (std::size_t map_index = 0; map_index < {size}; ++map_index) "
             f"{{ {statement} }} }}"
         )
 
-    def _call(self, i: int, method: MethodSpec, entry: int | None) -> tuple[str, str, str]:
+    def _mapped_arg(
+        self, loop: _MapLoop, ref: Ref, write: bool, entry: int | None, position: int,
+    ) -> str:
+        root = ref.base
+        if not write and isinstance(root, OutputRef) and root in loop.elements:
+            return loop.elements[root]
+        if write and root in self.bound.loop_locals:
+            value = f"f{len(loop.locals)}"
+            loop.locals.append(f"{self.cpp[root]} {value}; ")
+        else:
+            # A scratch write starts the whole array's lifetime, exactly once.
+            array = self.value(ref, entry, write=write)
+            name = f"map_arg{loop.port_count + position}"
+            value = f"{name}[{_map_offset(ref)}]"
+            if ref.index is not None:
+                array = f"std::addressof({array})"
+                if (
+                    ref.strides is not None and len(ref.strides) == 2 and ref.strides[0] == 0
+                    and is_arithmetic_cpp_type(self.cpp[root])
+                ):
+                    loop.columns.append(f"const auto {name}_col = {value}; ")
+                    value = f"{name}_col"
+                else:
+                    loop.sliced = True
+            loop.arrays.append(f"{name} = {array}; ")
+            loop.strided |= ref.strides is not None
+        if write:
+            assert isinstance(root, OutputRef)
+            loop.elements[root] = value
+        return value
+
+    def _call(self, i: int, method: MethodSpec, entry: int | None, loop: _MapLoop | None) -> str:
         instance = self.spec.instances[i]
-        assert isinstance(instance, Instance)
         node = self.bound.nodes[i]
-        bindings: list[str] = []
-        sliced = False
-        column = ""
         args: list[str] = []
         for port in method.ports:
-            offset = "map_index"
-            broadcast_row = False
-            if port.is_param:
+            if loop is not None and port.is_tensor:
+                write = port.access == "write"
+                ref = Ref(OutputRef(i, port.name)) if write else instance.reads[port.name]
+                assert isinstance(ref, Ref)
+                value = self._mapped_arg(loop, ref, write, entry, len(args))
+            elif port.is_param:
                 value = f"params.p{i}"
                 if i in self.bound.map_sizes:
                     index_expr = f"{value}.size() == 1 ? 0 : map_index"
@@ -786,21 +835,9 @@ class Render:
                 value = self.value(ref, entry)
                 if port.is_tensor and ref.index is not None:
                     value = f"std::addressof({value})"
-                    offset = _map_offset(ref)
-                    broadcast_row = (
-                        ref.strides is not None and len(ref.strides) == 2
-                        and ref.strides[0] == 0 and is_arithmetic_cpp_type(self.cpp[ref.base])
-                    )
-                    sliced |= not broadcast_row
-            if port.is_tensor and i in self.bound.map_sizes:
-                # A scratch write starts the whole array's lifetime, exactly once.
-                name = f"map_arg{len(args)}"
-                bindings.append(f"{name} = {value}; ")
-                value = f"{name}[{offset}]"
-                if broadcast_row:
-                    column += f"const auto {name}_col = {value}; "
-                    value = f"{name}_col"
             args.append(f"{self._port_wrapper_type(i, port)}{{{value}}}")
+        if loop is not None:
+            loop.port_count += len(args)
         index = node.methods.index(method)
         pointer = f"{self.node_cpp_type(i)}::tapeout_methods::pointer<{index}>"
         target = pointer
@@ -809,16 +846,14 @@ class Render:
             if i in self.bound.map_sizes:
                 state += "[map_index]"
             target = f"({state}.*{pointer})"
-        # Keep arrays intact for GCC unless the inner loop also reads a slice.
-        binding = "auto* const " if sliced else "auto&& "
-        pointers = "".join(binding + declaration for declaration in bindings)
-        return pointers, column, f"{target}({', '.join(args)})"
+        return f"{target}({', '.join(args)})"
 
     def initialize(self, i: int) -> str:
         node = self.bound.nodes[i]
         t = self.node_cpp_type(i)
         init = next((m for m in node.methods if m.kind == "init"), None)
-        pointers, column, value = self._call(i, init, None) if init else ("", "", None)
+        loop = _MapLoop() if i in self.bound.map_sizes else None
+        value = self._call(i, init, None, loop) if init else None
         if node.has_state:
             # Construct directly from the init result: even a move may be unavailable.
             expr = f"({value})" if value else "{}"
@@ -832,22 +867,31 @@ class Render:
                 f"if constexpr (!std::is_trivially_default_constructible_v<{t}> || "
                 f"!std::is_trivially_destructible_v<{t}>) (void){t}{{}};"
             )
-        return self._loop(i, pointers, column, stmt)
+        return self._loop(i, loop, stmt)
 
     def cleanup(self, i: int) -> str:
-        pointers, column, expr = self._call(i, self.cleanups[i], None)
-        return self._loop(i, pointers, column, expr + ";")
+        loop = _MapLoop() if i in self.bound.map_sizes else None
+        expr = self._call(i, self.cleanups[i], None, loop)
+        return self._loop(i, loop, expr + ";")
 
     def invoke(self, call: NodeId, entry: int | None) -> str:
         op = self.spec.calls[call]
         if op is None:
             return ""
+        if isinstance(op, Fused):
+            shared = _MapLoop()
+            body = " ".join(
+                self._call(m.instance, method, entry, shared) + ";"
+                for m, method in zip(op.methods, self.bound.fused[call], strict=True)
+            )
+            return self._loop(op.methods[0].instance, shared, body)
         if isinstance(op, Method):
             method = self.bound.methods[call]
             if entry is None and method.kind == "event":
                 return ""
-            pointers, column, expr = self._call(op.instance, method, entry)
-            stmt = self._loop(op.instance, pointers, column, expr + ";")
+            loop = _MapLoop() if op.instance in self.bound.map_sizes else None
+            expr = self._call(op.instance, method, entry, loop)
+            stmt = self._loop(op.instance, loop, expr + ";")
             if entry is not None and op.instance in self.cleanup_slots:
                 # Set before the call so a method that throws is still cleaned up.
                 word, bit = self.cleanup_slots[op.instance]
@@ -856,10 +900,10 @@ class Render:
                     f"b->ran[{word}] |= std::uint64_t{{1}} << {bit}; {stmt}"
                 )
             return stmt
-        loop = op.count > 1
+        multiple = op.count > 1
         # Neighbouring elements already vectorize. A field's elements aren't an array of its type.
         if (
-            loop and (op.source_stride, op.target_stride) != (1, 1)
+            multiple and (op.source_stride, op.target_stride) != (1, 1)
             and not op.source.fields and not op.target.fields
         ):
             source = self.value(op.source, entry)
@@ -868,7 +912,7 @@ class Render:
                 f"tapeout::detail::copy_steps<{op.count}, {op.target_stride}, {op.source_stride}>("
                 f"std::addressof({target}), std::addressof({source}));"
             )
-        source = self.value(op.source, entry, step=op.source_stride if loop else 0)
-        target = self.value(op.target, entry, write=True, step=op.target_stride if loop else 0)
-        prefix = f"for (std::size_t i = 0; i < {op.count}; ++i) " if loop else ""
+        source = self.value(op.source, entry, step=op.source_stride if multiple else 0)
+        target = self.value(op.target, entry, write=True, step=op.target_stride if multiple else 0)
+        prefix = f"for (std::size_t i = 0; i < {op.count}; ++i) " if multiple else ""
         return f"{prefix}{target} = std::as_const({source});"

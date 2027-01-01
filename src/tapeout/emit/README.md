@@ -70,6 +70,8 @@ For a [mapped scalar node](../../../tests/emit/test_mapped_board.py), the board 
 
 Mapped inputs can read slices and transposes in place when each axis has a fixed step. Native tensor ports and exports require consecutive elements in column-major order.
 
+In a `map_expr` loop, an `EphemeralOut` used only by the same loop needs just one scalar per iteration. Exports, copy sources, values read elsewhere and ordinary `Out` ports keep their tensor storage.
+
 For outputs with a [shape function](../codegen/README.md#tensor-output-shapes), the board allocates the number of elements recorded in the graph.
 
 ## Execution and storage

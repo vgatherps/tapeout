@@ -3,8 +3,9 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from types import ModuleType
+from typing import Any
 
-from tapeout import Graph, Scalar, Tensor
+from tapeout import Graph, Scalar, Tensor, map_expr
 
 type Values = dict[str, float | list[float]]
 
@@ -142,6 +143,29 @@ def mapped(nodes: ModuleType, n: int) -> Shape:
         g.add_output("result", tip)
     inputs: Values = {"a": [float(i) for i in range(n)], "b": [1.0] * (n * 64)}
     return Shape(g, (Step(inputs, {"result": [i + 64.0 for i in range(n)]}),))
+
+
+def signal(nodes: ModuleType, n: int, *, fuse: bool) -> Shape:
+    add = nodes.Add if fuse else nodes.Add.map
+    mul = nodes.Multiply if fuse else nodes.Multiply.map
+
+    def compute(a: Any, b: Any, offset: Any) -> Any:
+        d = add(a=a, b=b)
+        result = mul(a=add(a=d, b=d), b=d)
+        for _ in range(2):
+            result = mul(a=add(a=result, b=offset), b=d)
+        return add(a=result, b=offset)
+
+    with Graph() as g:
+        a = nodes.F64.external_tensor("a", (n,))
+        b = nodes.F64.external_tensor("b", (n,))
+        offset = nodes.F64.external("offset")
+        result = map_expr(compute, a, b, offset) if fuse else compute(a, b, offset)
+        g.add_output("result", result)
+    a_values = [float(i % 16) for i in range(n)]
+    inputs: Values = {"a": a_values, "b": [1.0] * n, "offset": 1.0}
+    expected = [2 * d**4 + d**2 + d + 1 for d in (x + 1 for x in a_values)]
+    return Shape(g, (Step(inputs, {"result": expected}),), ("a", "b", "offset"))
 
 
 def events(nodes: ModuleType, n: int) -> Shape:

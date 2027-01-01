@@ -26,6 +26,8 @@ DEFAULTS = {
     "hourglass": ("64", "256", "1024"),
     "handlers": ("",),
     "mapped": ("32", "256"),
+    "signal": ("32", "256", "4096"),
+    "fused": ("32", "256", "4096"),
     "events": ("256", "1024"),
     "pulse": ("256",),
     "cleanup": ("256", "4096"),
@@ -76,6 +78,8 @@ def _case(name: str, size: str, args: argparse.Namespace) -> Case:
             return Case(label, partial(shapes.events, n=n))
         case ("cleanup" | "cleanupall"), (n,) if n >= 2:
             return Case(label, partial(shapes.cleanup, n=n, all_active=name == "cleanupall"))
+        case ("signal" | "fused"), (n,) if n >= 2:
+            return Case(label, partial(shapes.signal, n=n, fuse=name == "fused"))
         case _, (n,) if n >= 2:
             simple = {
                 "mapped": shapes.mapped, "pulse": shapes.pulse, "transpose": shapes.transpose,

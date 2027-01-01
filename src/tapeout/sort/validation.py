@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from itertools import chain
 
 from tapeout.sort.types import (
     EventHandler,
@@ -179,7 +180,7 @@ class _ValidationWalk:
             raise PlanValidationError(
                 f"rule 1 (every call exactly once): call {node_id} occurs twice"
             )
-        for dep_id in deps:
+        for dep_id in chain(deps, self._graph.order_after.get(node_id, ())):
             if dep_id not in self._placed:
                 raise PlanValidationError(
                     f"rule 1 (dependencies first): call {node_id} occurs before its "

@@ -258,6 +258,17 @@ def test_validate_rule_1_maps_and_calls() -> None:
     with pytest.raises(PlanValidationError, match=r"^rule 1 \(dependencies first\)"):
         validate_plan(make_plan(g, [call(2), call(1)]), g)
 
+    # A reader can wait for a writer without sharing its trigger.
+    g_wait = ExecutionGraph()
+    g_wait.add_external_event(e(1))
+    g_wait.add_node(n(1))
+    g_wait.set_node_type(n(1), EventHandler(event=e(1)))
+    g_wait.add_node(n(2))
+    g_wait.order_after[n(2)] = {n(1)}
+    with pytest.raises(PlanValidationError, match="dependencies first"):
+        make_plan(g_wait, [call(2), frame(1, [call(1)])]).validate(g_wait)
+    make_plan(g_wait, [frame(1, [call(1)]), call(2)]).validate(g_wait)
+
     # Unknown frame event
     g_ext = ExecutionGraph()
     g_ext.add_external_event(e(1))

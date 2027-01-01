@@ -72,6 +72,8 @@ class ExecutionGraph:
     execution_hints: dict[NodeId, ExecutionHints] = field(default_factory=dict)
     edge_consumers: dict[NodeId, set[EdgeId]] = field(default_factory=dict)
     node_outputs: dict[NodeId, set[EdgeId]] = field(default_factory=dict)
+    # Wait for these nodes when present, without inheriting their events.
+    order_after: dict[NodeId, set[NodeId]] = field(default_factory=dict)
 
     def add_node(self, node_id: NodeId, deps: Iterable[NodeId] = ()) -> None:
         """Add or replace a node and its dependency list (defaults to `PlainNode`)."""

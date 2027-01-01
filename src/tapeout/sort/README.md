@@ -35,6 +35,10 @@ Every `ExecutionPlan` is independently verified in a single linear pass by
   equals the intersection (LCA in the event-parent tree) of its dependencies' anchor events
   (or at root if dependency-free).
 
+`ExecutionGraph.order_after` adds ordering constraints to R1 without changing R5
+or trigger-group membership. For example, a reader waits for the loop that writes
+its input, but a change to a different result in that loop doesn't trigger the reader.
+
 ## Producer Frame vs. Shared Event Ancestry (Split Frames)
 
 A crucial distinction in event-aware sorting is the difference between:
