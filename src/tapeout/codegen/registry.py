@@ -407,8 +407,9 @@ def validate_python_bindings(spec: RegistrySpec) -> None:
         require_python_identifier(node.name, context="node name")
         _claim_symbol(exported_symbols, node.name, f"node '{node.name}'")
 
-        if node.params is not None and node.params.is_struct:
-            _register_param_struct(node.params, seen_param_structs, exported_symbols)
+        if node.params is not None:
+            for param in node.params.param_structs():
+                _register_param_struct(param, seen_param_structs, exported_symbols)
         for np_spec in node.nttp_params:
             if np_spec.is_struct:
                 _register_param_struct(np_spec, seen_param_structs, exported_symbols)

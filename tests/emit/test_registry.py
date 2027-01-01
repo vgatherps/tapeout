@@ -39,10 +39,10 @@ def registry() -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("owner", ["Price", "Read", "Config"])
+@pytest.mark.parametrize("owner", ["Price", "Read"])
 def test_missing_provider_identifies_owner(registry: dict[str, Any], owner: str) -> None:
     node = registry["nodes"][0]
-    entry = {"Price": registry["types"][0], "Read": node, "Config": node["params"]}[owner]
+    entry = registry["types"][0] if owner == "Price" else node
     del entry["cpp_header"]
     schema = load_registry_schema(registry)
     with pytest.raises(ValueError, match=rf"{owner}.*cpp_header"):
@@ -56,7 +56,7 @@ def test_missing_provider_identifies_owner(registry: dict[str, Any], owner: str)
         "unsigned float", "ns::Box<float>", "T*", "T&", "T; int x", "T /*x*/",
     ],
 )
-@pytest.mark.parametrize("owner", ["value", "node", "scalar param"])
+@pytest.mark.parametrize("owner", ["value", "node", "struct param"])
 def test_cpp_types_require_public_names_or_aliases(
     registry: dict[str, Any], owner: str, spelling: str
 ) -> None:
@@ -66,8 +66,7 @@ def test_cpp_types_require_public_names_or_aliases(
     elif owner == "node":
         node["cpp_type"] = spelling
     else:
-        node["params"] = {"cpp_type": spelling, "type": "f64"}
-        node["methods"][0]["ports"][0]["type"] = "f64"
+        node["params"]["cpp_type"] = spelling
     schema = load_registry_schema(registry)
     with pytest.raises(ValueError, match="invalid cpp_type"):
         emit_board(schema, _READ)

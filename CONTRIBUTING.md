@@ -69,8 +69,10 @@ See the [overloaded node](cpp/tests/nodes/overloads.hpp) and [registry tests](cp
 At global scope in the header, declare each node, custom value and parameter struct once. Use a public
 alias for a template specialization. For a value, list only the fields Python may project, in any
 order. Omit the list to keep the value opaque. For a parameter struct, name its defining header.
-Registration reads every field in declaration order. Use an aggregate without bases. Scalar parameters need
-no declaration. See the [integer graph value](cpp/tests/nodes/count.hpp) for `ValueSpec` and `TAPEOUT_TYPE`.
+Registration reads every field in declaration order. Use an aggregate without bases. A runtime
+parameter struct may contain [other parameter structs](cpp/tests/nodes/params.hpp). Declare each
+with `TAPEOUT_TYPE`. Scalar parameters need no declaration. See the [integer graph value](cpp/tests/nodes/count.hpp)
+for `ValueSpec` and `TAPEOUT_TYPE`.
 
 ```cpp
 TAPEOUT_TYPE(tapeout_test::Counter, "nodes/basic.hpp");

@@ -47,6 +47,27 @@ struct methods {
     static constexpr auto pointer = std::tuple_element_t<I, std::tuple<Ms...>>::pointer;
 };
 
+namespace detail {
+
+// Recover the registered type, including aliases that share a wire type (size_t and uint64_t).
+template <class First, class... Rest>
+consteval auto init_pointer(methods<First, Rest...>*) {
+    if constexpr (First::kind == MethodKind::init) return First::pointer;
+    else return init_pointer(static_cast<methods<Rest...>*>(nullptr));
+}
+
+template <class T, FixedString Name>
+auto param_tuple(Param<T, Name>*) -> std::tuple<T>;
+auto param_tuple(...) -> std::tuple<>;
+
+template <class R, class... Args>
+auto init_params(R (*)(Args...)) -> decltype(std::tuple_cat(param_tuple(static_cast<Args*>(nullptr))...));
+
+template <class Node>
+using param_t = std::tuple_element_t<0, decltype(init_params(
+    init_pointer(static_cast<typename Node::tapeout_methods*>(nullptr))))>;
+
+}  // namespace detail
 }  // namespace tapeout
 
 #define TAPEOUT_METHOD(kind, Owner, member) \
