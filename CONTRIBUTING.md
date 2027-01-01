@@ -226,14 +226,8 @@ static void compute(In<double, "x"> x, In<double, "y"> y, Out<double, "out"> out
 }
 ```
 
-An algebraic operation can combine with the one that produced its input, even in another node.
-If an ordinary node outputs `s = a + b`, `s` is exact, but an algebraic `s - b` may return `a`.
-
-NaN and infinity checks still work, but a NaN can cancel the same way, so `(a - b) + b` can be
-valid when `b` isn't. Check inputs with `is_valid()` first. Boards also ignore the difference
-between `0.0` and `-0.0`.
-
-GCC only speeds up `algebraic_sum` and `algebraic_dot`. It runs the other forms in order.
+NaN and infinity checks still work, but check inputs, not just results: `(a - b) + b` may become
+`a`, which hides a NaN in `b`. GCC only speeds up `algebraic_sum` and `algebraic_dot`.
 
 ### Lists of inputs
 

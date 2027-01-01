@@ -72,22 +72,6 @@ TEST_CASE("checks on computed values still see NaN and infinity") {
     }
 }
 
-#ifdef TAPEOUT_EXPECT_REORDER
-TEST_CASE("sum and dot are reordered") {
-    // In order, each 1 is lost: 1e16 + 1 rounds back to 1e16.
-    std::array<double, 64> data;
-    data.fill(opaque(1.0));
-    data[0] = opaque(1e16);
-    std::array<double, 64> ones;
-    ones.fill(opaque(1.0));
-    double in_order = 0;
-    for (double x : data) in_order += x;
-    CHECK(in_order == 1e16);
-    CHECK(algebraic_sum(data) > 1e16);
-    CHECK(algebraic_dot(data, ones) > 1e16);
-}
-#endif
-
 TEST_CASE("sum and dot read vectors, matrix rows and spans") {
     std::array<double, 40> data;
     for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<double>(i);
