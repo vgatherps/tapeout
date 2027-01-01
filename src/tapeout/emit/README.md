@@ -21,7 +21,7 @@ Path("catalog.cpp").write_text(emit_catalog(["prices"]))
 params = export_params_json(graph)
 ```
 
-After `add_subdirectory(tapeout)` and the definition of `my_nodes`, link the application as follows. Building `tapeout_host` requires Boost 1.88+ headers.
+After `add_subdirectory(tapeout)` and the definition of `my_nodes`, link the application as follows.
 
 ```cmake
 tapeout_add_board(prices DIRECTORY generated/prices NODES my_nodes)

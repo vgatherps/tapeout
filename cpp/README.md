@@ -1,6 +1,6 @@
 # Run a board from C++
 
-[Build a linked board](../src/tapeout/emit/README.md#compile-and-link) with its node libraries. Compile the generated `catalog.cpp` into your application and link `tapeout_host` and the board target. Building the host requires Boost 1.88+ headers. Running it needs neither the registry nor Python.
+[Build a linked board](../src/tapeout/emit/README.md#compile-and-link) with its node libraries. Compile the generated `catalog.cpp` into your application and link `tapeout_host` and the board target. Running it needs neither the registry nor Python.
 
 ```cpp
 #include <tapeout/board.hpp>
@@ -15,7 +15,9 @@ update();
 if (alert.fired()) consume(*alert);
 ```
 
-Pass the [parameter array](../src/tapeout/prep/README.md#runtime-parameter-identity) as JSON text, or omit it for `[]`. Each call creates independent state, so you can run the same board with different parameters. For a shared board, use `Board::load(path, params)` instead. It needs no catalog and keeps the library loaded until it destroys the instance.
+Pass the [parameter array](../src/tapeout/prep/README.md#runtime-parameter-identity) as JSON text, or omit it for `[]`. Each call creates independent state, so you can run the same board with different parameters.
+
+For a shared board, use `Board::load(path, params)` without a catalog. A filename such as `prices.so` refers to the current working directory. The library stays loaded until the last board using it is destroyed.
 
 Bind once. Handles borrow the board and refer to live storage. Never run an instance concurrently.
 
