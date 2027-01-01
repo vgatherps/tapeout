@@ -51,11 +51,11 @@ def tree(nodes: ModuleType, n: int, opaque: float = 0.0) -> Shape:
     return Shape(g, (Step(inputs, {"result": float(n)}),))
 
 
-def _chain(add: _Adds, x: Scalar, weight: int, depth: int) -> Scalar:
-    tip = add(add.nodes.ConstLeaf(weight=float(weight)), x)
-    for _ in range(1, depth):
-        tip = add(tip, tip)
-    return tip
+def _chain(add: _Adds, x: Scalar, weights: range) -> Scalar:
+    """Add a different runtime value at every step, so the compiler can't merge any adds."""
+    for weight in weights:
+        x = add(x, add.nodes.ConstLeaf(weight=float(weight)))
+    return x
 
 
 def fanout(nodes: ModuleType, n: int, opaque: float = 0.0) -> Shape:
@@ -64,78 +64,83 @@ def fanout(nodes: ModuleType, n: int, opaque: float = 0.0) -> Shape:
 
 def streams(nodes: ModuleType, width: int, depth: int, opaque: float = 0.0) -> Shape:
     add = _Adds(nodes, opaque)
+    weights = range(1, width * depth + 1)
     with Graph() as g:
-        x = nodes.F64.external("input_0")
-        tips = [_chain(add, x, w, depth) for w in range(1, width + 1)]
+        x = nodes.F64.external_tensor("x", (width,))
+        tips = [_chain(add, x[i], weights[i * depth:(i + 1) * depth]) for i in range(width)]
         g.add_output("result", add.reduce(tips))
-    expected = sum(w + 1 for w in range(1, width + 1)) * 2.0 ** (depth - 1)
-    return Shape(g, (Step({"input_0": 1.0}, {"result": expected}),), ("input_0",))
-
-
-def _braid(
-    add: _Adds, x: Scalar, first_weight: int, stream: int, depth: int
-) -> tuple[Scalar, float]:
-    count = 1 + stream % 3
-    weights = range(first_weight, first_weight + count)
-    tips = [_chain(add, x, w, 1) for w in weights]
-    for level in range(1, depth):
-        shift = int(level % (count + 1) == 0)
-        tips = [add(tip, tips[(i + shift) % count]) for i, tip in enumerate(tips)]
-    result = tips[0]
-    for tip in tips[1:]:
-        result = add(result, tip)
-    # Braiding permutes the right operands, so each layer doubles the sum.
-    return result, sum(w + 1 for w in weights) * 2.0 ** (depth - 1)
+    expected = float(width + sum(weights))
+    return Shape(g, (Step({"x": [1.0] * width}, {"result": expected}),), ("x",))
 
 
 def grid(
     nodes: ModuleType, batches: int, streams: int, depth: int, opaque: float = 0.0,
 ) -> Shape:
     outputs: Values = {}
+    counts = [1 + stream % 3 for stream in range(streams)] * batches
+    chain = 0
+    weight = 1
     with Graph() as g:
-        x = nodes.F64.external("input_0")
-        for i in range(batches * streams):
+        x = nodes.F64.external_tensor("x", (sum(counts),))
+        for i, count in enumerate(counts):
             stream = i % streams
             # Repeat each stream's mix of adds across batches.
             add = _Adds(nodes, opaque, index=stream * 3)
-            first = i * 3 + 1
-            name = f"out_{i}"
-            result, outputs[name] = _braid(add, x, first, stream, depth + 2 * (stream % 4))
-            g.add_output(name, result)
-    return Shape(g, (Step({"input_0": 1.0}, outputs),), ("input_0",))
+            steps = depth + 2 * (stream % 4)
+            weights = range(weight, weight + count * steps)
+            weight = weights.stop
+            result = _chain(add, x[chain], weights[:steps])
+            for k in range(1, count):
+                tip = _chain(add, x[chain + k], weights[k * steps:(k + 1) * steps])
+                result = add(result, tip)
+            chain += count
+            g.add_output(f"out_{i}", result)
+            outputs[f"out_{i}"] = float(count + sum(weights))
+    return Shape(g, (Step({"x": [1.0] * chain}, outputs),), ("x",))
 
 
 def hourglass(nodes: ModuleType, n: int, opaque: float = 0.0) -> Shape:
     add = _Adds(nodes, opaque)
+    offsets, scales = range(5, 5 + n), range(5 + n, 5 + 2 * n)
     with Graph() as g:
-        x = nodes.F64.external("input_0")
-        roots = [_chain(add, x, w, 1) for w in range(1, 5)]
-        tips = [add(roots[i % 4], nodes.ConstLeaf(weight=5.0 + i)) for i in range(n)]
+        x = nodes.F64.external_tensor("x", (4,))
+        roots = [_chain(add, x[i], range(i + 1, i + 2)) for i in range(4)]
+        # Scale each tip by its own value, or the compiler could merge tips that share a root.
+        tips = [
+            nodes.Multiply(
+                a=_chain(add, roots[i % 4], offsets[i:i + 1]),
+                b=nodes.ConstLeaf(weight=float(scale)),
+            )
+            for i, scale in enumerate(scales)
+        ]
         g.add_output("result", add.reduce(tips))
-    expected = sum(i % 4 + 2 + 5.0 + i for i in range(n))
-    return Shape(g, (Step({"input_0": 1.0}, {"result": expected}),), ("input_0",))
+    expected = float(sum(
+        (i % 4 + 2 + offset) * scale
+        for i, (offset, scale) in enumerate(zip(offsets, scales, strict=True))
+    ))
+    return Shape(g, (Step({"x": [1.0] * 4}, {"result": expected}),), ("x",))
 
 
 def handlers(nodes: ModuleType) -> Shape:
     with Graph() as g:
         a = nodes.F64.external("a")
         z = nodes.F64.external("z")
-        twice = nodes.Add(a=z, b=z)
-        value = nodes.RunningSum(initial=0.0, decay=a, input=twice, reset_value=z)
-        g.add_output("result", nodes.Add(a=value, b=value))
-    # Reset leaves the sum at 1. Decay alone then adds twice z, giving 3.
-    steps = (Step({"a": 1.0, "z": 1.0}, {"result": 2.0}), Step({"a": 1.0}, {"result": 6.0}))
+        total = nodes.Add(a=z, b=nodes.ConstLeaf(weight=1.0))
+        value = nodes.RunningSum(initial=0.0, decay=a, input=total, reset_value=z)
+        g.add_output("result", nodes.Add(a=value, b=nodes.ConstLeaf(weight=2.0)))
+    # Reset leaves the sum at 1. Decay alone then adds z + 1, giving 3. The output adds 2.
+    steps = (Step({"a": 1.0, "z": 1.0}, {"result": 3.0}), Step({"a": 1.0}, {"result": 5.0}))
     return Shape(g, steps, ("a", "z"))
 
 
 def mapped(nodes: ModuleType, n: int) -> Shape:
     with Graph() as g:
         tip = nodes.F64.external_tensor("a", (n,))
-        b = nodes.F64.external_tensor("b", (n,))
-        for _ in range(64):
-            tip = nodes.Add.map(a=tip, b=b)
+        b = nodes.F64.external_tensor("b", (n, 64))
+        for k in range(64):
+            tip = nodes.Add.map(a=tip, b=b[:, k])
         g.add_output("result", tip)
-    inputs: Values = {"a": [float(i) for i in range(n)], "b": [1.0] * n}
+    inputs: Values = {"a": [float(i) for i in range(n)], "b": [1.0] * (n * 64)}
     return Shape(g, (Step(inputs, {"result": [i + 64.0 for i in range(n)]}),))
 
 

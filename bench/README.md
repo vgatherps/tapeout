@@ -19,13 +19,17 @@ Each board checks its outputs, warms up for 50 ms and runs seven samples of abou
 100 ms each. The table shows the median, minimum and maximum nanoseconds per call.
 Each call includes input marks and cleanup. See the [tests](../tests/bench/test_bench.py).
 
+The add shapes load a different value for every add, so the compiler can't merge work away.
+Their times show how well the sorter finds and orders parallel work.
+
 - `tree`: a binary reduction of independent inputs. Use powers of two from 2 up.
-- `fanout`: one input feeds distinct weighted adds and a reduction.
-- `streams:WIDTHxDEPTH`: parallel doubling chains share an input event.
-- `grid:BATCHESxSTREAMSxDEPTH`: batches of streams braid chains of different depths.
-- `hourglass`: four roots feed a wide layer before a reduction.
+- `fanout`: one input event drives a wide layer of adds and a reduction.
+- `streams:WIDTHxDEPTH`: one input event drives parallel chains of adds.
+- `grid:BATCHESxSTREAMSxDEPTH`: batches of streams, each joining one to three chains. Depth
+  varies between streams.
+- `hourglass`: four roots feed a wide layer of adds and multiplies before a reduction.
 - `handlers`: decay reads the reset input but must run before reset.
-- `mapped`: a vector passes through 64 elementwise adds.
+- `mapped`: a vector passes through 64 elementwise adds, each with its own vector.
 - `events`: nested listeners feed stateful readers at the root of the plan.
 - `pulse`: only calls that mark a counter's trigger should advance it.
 - `transpose`: gather a square matrix in transposed order.
@@ -34,8 +38,8 @@ Each call includes input marks and cleanup. See the [tests](../tests/bench/test_
 - `gather`: reverse a vector.
 - `gatherrep`: fill every slot from the first element. Run this case by name.
 
-Each copy feeds a mapped add. Tapeout needs contiguous tensor inputs, so the copy
-shapes gather elements instead of passing a strided view.
+Node inputs are contiguous, so each copy shape gathers its elements into a new tensor for a
+mapped add.
 
 Reduction widths are powers of two, at least 8 for `hourglass` and 2 otherwise.
 
