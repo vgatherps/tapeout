@@ -780,6 +780,17 @@ class Render:
                 )
             return stmt
         loop = op.count > 1
+        # Neighbouring elements already vectorize. A field's elements aren't an array of its type.
+        if (
+            loop and (op.source_stride, op.target_stride) != (1, 1)
+            and not op.source.fields and not op.target.fields
+        ):
+            source = self.value(op.source, entry)
+            target = self.value(op.target, entry, write=True)
+            return (
+                f"tapeout::detail::copy_steps<{op.count}, {op.target_stride}, {op.source_stride}>("
+                f"std::addressof({target}), std::addressof({source}));"
+            )
         source = self.value(op.source, entry, step=op.source_stride if loop else 0)
         target = self.value(op.target, entry, write=True, step=op.target_stride if loop else 0)
         prefix = f"for (std::size_t i = 0; i < {op.count}; ++i) " if loop else ""
