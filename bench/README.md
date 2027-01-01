@@ -28,6 +28,14 @@ Each call includes input marks and cleanup. See the [tests](../tests/bench/test_
 - `mapped`: a vector passes through 64 elementwise adds.
 - `events`: nested listeners feed stateful readers at the root of the plan.
 - `pulse`: only calls that mark a counter's trigger should advance it.
+- `transpose`: gather a square matrix in transposed order.
+- `rowslice`: take the second row of a four-row matrix.
+- `shortruns`: copy two adjacent elements out of every four.
+- `gather`: reverse a vector.
+- `gatherrep`: fill every slot from the first element. Run this case by name.
+
+Each copy feeds a mapped add. Tapeout needs contiguous tensor inputs, so the copy
+shapes gather elements instead of passing a strided view.
 
 Reduction widths are powers of two, at least 8 for `hourglass` and 2 otherwise.
 
