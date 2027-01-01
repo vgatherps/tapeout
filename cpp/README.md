@@ -40,7 +40,7 @@ Use [`ListIn` for a list of scalars, vectors or matrices](../CONTRIBUTING.md#lis
 
 For a [complete tensor node](../CONTRIBUTING.md#tensor-ports), see the contributor guide. If you use Eigen, include [tapeout/eigen.hpp](include/tapeout/eigen.hpp) to map a view or port without copying it. `tapeout::as_eigen(m.row(r))` preserves the row stride. See the [Eigen tests](tests/eigen_test.cpp).
 
-If each element can run independently, write a scalar node and [call `.map()` from Python](../src/tapeout/codegen/README.md#mapping-a-scalar-node). The board keeps separate state for each element and calls the scalar method in a loop.
+If each element can run independently, write a scalar node and [call `.map()` from Python](../src/tapeout/codegen/README.md#mapping-a-scalar-node). The board constructs an array of states in place and calls the scalar method in a loop. Neither the state nor the tensor elements need a move constructor.
 
 Register [tensor nodes](tests/nodes/tensors.hpp) like scalar nodes. Use a literal or a template parameter for each input dimension, or leave it dynamic. `In<Matrix<double, R>, "x">` has `R` rows and accepts any column count. Python infers `R` from the input.
 
