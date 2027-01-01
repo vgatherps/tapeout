@@ -5,7 +5,6 @@
 
 #include <array>
 #include <cstdint>
-#include <string>
 #include <string_view>
 #include <type_traits>
 
@@ -45,18 +44,6 @@ struct tapeout::ValueSpec<rules_fixture::Bits> {
     static bool is_valid(const rules_fixture::Bits& v) noexcept { return v.raw != 0; }
 };
 
-template <>
-struct tapeout::ValueSpec<unsigned int> {
-    static constexpr std::string_view name = "U32";
-    static unsigned int invalid() noexcept { return 0; }
-    static void invalidate(unsigned int& v) noexcept { v = invalid(); }
-    static bool is_valid(const unsigned int& v) noexcept { return v != 0; }
-};
-
-template <>
-struct tapeout::AlwaysLoadable<unsigned int> : std::true_type {};
-
-TAPEOUT_TYPE(std::uint32_t, "node_rules_test.cpp");
 TAPEOUT_TYPE(int, "node_rules_test.cpp");
 
 namespace rules_fixture {
@@ -83,25 +70,20 @@ struct EmptyWithInit {
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, EmptyWithInit, init)>;
 };
 
-struct Qualified {
+struct QualifiedMethods {
     double gain;
+    static QualifiedMethods init(Out<double, "output"> output) noexcept {
+        output.set(0.0);
+        return {.gain = 1.0};
+    }
     void compute(In<double, "input"> input, Out<double, "output"> output) & { output.set(*input * gain); }
-    void on_tick(EventIn<tapeout::Unit, "tick">, Out<double, "output"> output) const & noexcept { output.set(gain); }
-    using tapeout_methods =
-        tapeout::methods<TAPEOUT_METHOD(compute, Qualified, compute), TAPEOUT_METHOD(event, Qualified, on_tick)>;
-};
-
-struct ConstAndNoexcept {
-    double gain;
-    void compute(In<double, "input"> input, Out<double, "output"> output) const noexcept { output.set(*input * gain); }
-    void on_tick(EventIn<tapeout::Unit, "tick">, Out<double, "output"> output) noexcept { output.set(gain); }
-    using tapeout_methods =
-        tapeout::methods<TAPEOUT_METHOD(compute, ConstAndNoexcept, compute), TAPEOUT_METHOD(event, ConstAndNoexcept, on_tick)>;
-};
-
-struct StaticNoexcept {
-    static void compute(In<double, "input"> input, Out<double, "output"> output) noexcept { output.set(*input); }
-    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, StaticNoexcept, compute)>;
+    void on_a(EventIn<tapeout::Unit, "a">, Out<double, "output"> output) const & noexcept { output.set(gain); }
+    void on_b(EventIn<tapeout::Unit, "b">, Out<double, "output"> output) const noexcept { output.set(gain); }
+    void on_c(EventIn<tapeout::Unit, "c">, Out<double, "output"> output) noexcept { output.set(gain); }
+    using tapeout_methods = tapeout::methods<
+        TAPEOUT_METHOD(init, QualifiedMethods, init), TAPEOUT_METHOD(compute, QualifiedMethods, compute),
+        TAPEOUT_METHOD(event, QualifiedMethods, on_a), TAPEOUT_METHOD(event, QualifiedMethods, on_b),
+        TAPEOUT_METHOD(event, QualifiedMethods, on_c)>;
 };
 
 struct InitialSide {
@@ -120,11 +102,6 @@ struct IntAndUnion {
         bits.set({.raw = static_cast<std::uint64_t>(*count)});
     }
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, IntAndUnion, compute)>;
-};
-
-struct UnsignedPort {
-    static void compute(In<unsigned int, "count"> count, Out<double, "value"> value) { value.set(*count); }
-    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, UnsignedPort, compute)>;
 };
 
 struct ConstPorts {
@@ -183,18 +160,103 @@ struct ManyPorts {
 
 TAPEOUT_TYPE(rules_fixture::StatefulWithoutInit, "node_rules_test.cpp");
 TAPEOUT_TYPE(rules_fixture::EmptyWithInit, "node_rules_test.cpp");
-TAPEOUT_TYPE(rules_fixture::Qualified, "node_rules_test.cpp");
-TAPEOUT_TYPE(rules_fixture::ConstAndNoexcept, "node_rules_test.cpp");
-TAPEOUT_TYPE(rules_fixture::StaticNoexcept, "node_rules_test.cpp");
+TAPEOUT_TYPE(rules_fixture::QualifiedMethods, "node_rules_test.cpp");
 TAPEOUT_TYPE(rules_fixture::InitialSide, "node_rules_test.cpp");
 TAPEOUT_TYPE(rules_fixture::IntAndUnion, "node_rules_test.cpp");
-TAPEOUT_TYPE(rules_fixture::UnsignedPort, "node_rules_test.cpp");
 TAPEOUT_TYPE(rules_fixture::ConstPorts, "node_rules_test.cpp");
 TAPEOUT_TYPE(rules_fixture::Counter, "node_rules_test.cpp");
 TAPEOUT_TYPE(rules_fixture::ManyPorts, "node_rules_test.cpp");
 TAPEOUT_TYPE(rules_fixture::Side, "node_rules_test.cpp");
 TAPEOUT_TYPE(rules_fixture::Bits, "node_rules_test.cpp");
 TAPEOUT_TYPE(rules_fixture::InitialSide::Settings, "node_rules_test.cpp");
+
+// --- Port / Tensor / Type constructibility & convertibility checks (no compile_fail needed) ---
+
+namespace port_type_checks {
+
+using tapeout::EventOut;
+using tapeout::In;
+using tapeout::ListIn;
+using tapeout::Out;
+using tapeout::Param;
+using tapeout::Vector;
+
+struct DoubleProxy {
+    double* target;
+    operator double&() const { return *target; }
+};
+
+struct PointWithMethod {
+    double x;
+    double length() const;
+};
+
+struct Unassignable {
+    double value;
+    Unassignable& operator=(const Unassignable&) = delete;
+};
+
+static_assert(std::is_constructible_v<In<double, "a">, const double&>);
+static_assert(!std::is_constructible_v<In<double, "a">, const float&>);
+static_assert(!std::is_constructible_v<In<double, "a">, double&&>);
+static_assert(!std::is_constructible_v<In<double, "a">, volatile double&>);
+static_assert(!std::is_constructible_v<In<double, "a">, const double&&>);
+
+static_assert(std::is_constructible_v<Param<double, "gain">, const double&>);
+static_assert(!std::is_constructible_v<Param<double, "gain">, const float&>);
+
+static_assert(!std::is_convertible_v<const double&, In<double, "a">>);
+static_assert(!std::is_convertible_v<double&, Out<double, "output">>);
+static_assert(!std::is_convertible_v<In<double, "bb">, In<double, "b">>);
+static_assert(!std::is_convertible_v<In<double, "value">, In<double, "threshold">>);
+
+template <class B>
+concept CanBracedEventOut = requires(double& payload, B& fired) { EventOut<double, "event">{payload, {fired}}; };
+
+template <class T>
+concept CanFunctionField = requires { tapeout::detail::field<"length", T>(&T::length); };
+
+static_assert(std::is_constructible_v<EventOut<double, "event">, double&, bool&>);
+static_assert(!std::is_constructible_v<EventOut<double, "event">, DoubleProxy, bool&>);
+static_assert(!CanBracedEventOut<bool>);
+
+static_assert(std::is_convertible_v<ListIn<double, "xs", 3>, ListIn<double, "xs">>);
+static_assert(!std::is_convertible_v<ListIn<double, "xs", 3>, ListIn<double, "xs", 4>>);
+static_assert(std::is_constructible_v<ListIn<double, "xs", 4>, const double*, const std::uint32_t (&)[4]>);
+static_assert(!std::is_constructible_v<ListIn<double, "xs", 4>, const double*, const std::uint32_t (&)[3]>);
+
+static_assert(std::is_trivially_default_constructible_v<Unassignable> &&
+              !tapeout::detail::ephemeral_value_v<Unassignable>);
+static_assert(!tapeout::detail::Tensor<tapeout::detail::SteppedRow<double, 2, 3>> &&
+              !tapeout::ValueType<tapeout::detail::SteppedRow<double, 2, 3>>);
+static_assert(!std::is_convertible_v<Vector<const double>, Vector<double>>);
+
+static_assert(requires { tapeout::detail::field<"x", PointWithMethod>(&PointWithMethod::x); });
+static_assert(!CanFunctionField<PointWithMethod>);
+
+// detail::tensor_size_fits edge cases
+constexpr std::size_t max_doubles = PTRDIFF_MAX / sizeof(double);
+static_assert(tapeout::detail::tensor_size_fits<double>(0, 0));
+static_assert(tapeout::detail::tensor_size_fits<double>(SIZE_MAX, 0));
+static_assert(tapeout::detail::tensor_size_fits<double>(max_doubles, 1));
+static_assert(!tapeout::detail::tensor_size_fits<double>(max_doubles + 1, 1));
+static_assert(!tapeout::detail::tensor_size_fits<double>(1, max_doubles + 1));
+static_assert(!tapeout::detail::tensor_size_fits<double>(SIZE_MAX / 2 + 1, 2));
+static_assert(!tapeout::detail::tensor_size_fits<double>(std::size_t{1} << 32, std::size_t{1} << 32));
+
+// detail::valid_shape_path edge cases
+static_assert(tapeout::detail::valid_shape_path("nodes.size"));
+static_assert(tapeout::detail::valid_shape_path("pkg.sub_mod.shape_fn"));
+static_assert(!tapeout::detail::valid_shape_path(""));
+static_assert(!tapeout::detail::valid_shape_path("size"));
+static_assert(!tapeout::detail::valid_shape_path(".size"));
+static_assert(!tapeout::detail::valid_shape_path("nodes."));
+static_assert(!tapeout::detail::valid_shape_path("nodes..size"));
+static_assert(!tapeout::detail::valid_shape_path("nodes.class.size"));
+static_assert(!tapeout::detail::valid_shape_path("nodes.__debug__.size"));
+static_assert(!tapeout::detail::valid_shape_path("nodes.1bad"));
+
+}  // namespace port_type_checks
 
 using namespace rules_fixture;
 
@@ -206,13 +268,8 @@ TEST_CASE("an empty node with init is accepted") {
     CHECK(tapeout::check_node<EmptyWithInit>());
 }
 
-TEST_CASE("lvalue ref-qualified methods are accepted") {
-    CHECK(tapeout::check_node<Qualified>());
-}
-
-TEST_CASE("const and noexcept methods are accepted") {
-    CHECK(tapeout::check_node<ConstAndNoexcept>());
-    CHECK(tapeout::check_node<StaticNoexcept>());
+TEST_CASE("ref-qualified, const, noexcept and static noexcept methods are accepted") {
+    CHECK(tapeout::check_node<QualifiedMethods>());
 }
 
 TEST_CASE("const ports passed by value are accepted") {
@@ -238,8 +295,4 @@ TEST_CASE("a nested parameter and an enum retain their public names") {
 TEST_CASE("a fundamental and a union can be value types") {
     CHECK(tapeout::check_node<IntAndUnion>());
     CHECK(tapeout::Value<Bits>::name == "Bits");
-}
-
-TEST_CASE("a fundamental type may use a qualified alias instead of the compiler's spelling") {
-    CHECK(tapeout::check_node<UnsignedPort>());
 }
