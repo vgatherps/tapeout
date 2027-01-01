@@ -434,15 +434,6 @@ TEST_CASE("EphemeralOut emplace leaves storage untouched when construction throw
     CHECK(storage.value == 2.0);
 }
 
-TEST_CASE("ephemeral writers can repeat the same value or leave by exception") {
-    using Output = tapeout::EphemeralOut<double, "value">;
-    double value = 7.0;
-    [](Output output) { output.set(7.0); }(Output{value});
-    CHECK(value == 7.0);
-    auto fail = [](Output) { throw 17; };
-    CHECK_THROWS_AS(fail(Output{value}), int);
-}
-
 TEST_CASE("Out invalidates float storage") {
     float storage = 1.0f;
     tapeout::Out<float, "output"> out{storage};

@@ -292,10 +292,8 @@ Node and value destructors must not throw, including when a later initializer fa
 
 Use scalar `EphemeralOut` only when one method owns the output and writes it exactly once on every normal
 return. Call `set`, `invalidate` or `emplace`. Only `emplace` returns a reference to the initialized
-value. Never retain it after the call. Use `Out` if several methods write the same port.
-
-Compile the board and node library with matching `NDEBUG` settings. Debug builds check for double
-writes and for missed writes outside exception unwinding. Release ports are trivially destructible.
+value. Never retain it after the call. Debug builds assert if you write twice. Use `Out` if
+several methods write the same port.
 
 ## Testing a generated board
 
