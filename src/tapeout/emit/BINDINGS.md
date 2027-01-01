@@ -18,6 +18,8 @@ For `ListIn<double, "values">`, bind `Instance.reads["values"]` to a tuple of `R
 
 Use `Buffer("F64", 5)` for a vector and `Buffer("F64", (2, 3))` for a column-major matrix. `Ref(matrix)` passes the whole buffer, `Ref(matrix, 2, shape=(2,))` passes its second column, and `Ref(matrix, 2)` selects a scalar. A tensor output never writes directly into a gather. Reading a slice or copying an element keeps the whole tensor alive. An initializer that reads a slice of a gather needs only the selected elements to be ready.
 
+A mapped input can read the transpose of that matrix with `Ref(matrix, 0, shape=(3, 2), strides=(2, 1))`. Strides count elements, not bytes.
+
 For `ListIn<Vector<double>, "tensors">`, use the same tuple of `Ref`s, one per vector. Each table entry includes that member's shape. The C++ compiler checks every entry against the dimensions in the header. See the [tensor list tests](../../../tests/emit/test_tensor_lists.py).
 
 A runtime constant uses an ordinary parameterized initializer. Templated nodes declared with `TAPEOUT_TEMPLATE` and `tapeout::Nttp<T, Name>` bind compile-time template arguments via `Instance.nttp_args`, and stateless `init`-only nodes with `ConstOut<T, Name>` outputs emit `inline constexpr` storage that cannot be placed `in_place`.

@@ -37,13 +37,13 @@ Their times show how well the sorter finds and orders parallel work.
   one unmarked trigger, so the board can skip their handlers together.
 - `cleanupall`: the same graph, with both inputs marked so every node runs on every timed call.
 - `transpose`: gather a square matrix in transposed order.
+- `transposemap`: read the same transpose in place during the mapped add.
 - `rowslice`: take the second row of a four-row matrix.
 - `shortruns`: copy two adjacent elements out of every four.
 - `gather`: reverse a vector.
 - `gatherrep`: fill every slot from the first element. Run this case by name.
 
-Node inputs are contiguous, so each copy shape gathers its elements into a new tensor for a
-mapped add.
+The copy shapes gather their elements into a new tensor for a mapped add.
 
 Reduction widths are powers of two, at least 8 for `hourglass` and 2 otherwise.
 

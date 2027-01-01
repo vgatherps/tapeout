@@ -85,6 +85,21 @@ class TensorView:
         storage = _storage_indices(prod(self.transforms[-1].source.shape))
         return start if np.array_equal(flat, storage[start:start + flat.size]) else None
 
+    def strides(self, shape: tuple[int, ...]) -> tuple[int, tuple[int, ...]] | None:
+        """A reshape can break the constant step along an axis."""
+        indices = self.source_indices().reshape(shape, order="F")
+        steps = []
+        for axis, size in enumerate(shape):
+            if size == 1:
+                steps.append(0)
+                continue
+            differences = np.diff(indices, axis=axis)
+            step = int(differences.flat[0])
+            if step < 0 or not np.all(differences == step):
+                return None
+            steps.append(step)
+        return int(indices.flat[0]), tuple(steps)
+
 
 def tensor_view(nodes: Mapping[int, GraphNode], ep: Endpoint | TensorSlice) -> TensorView:
     """Trace an existing tensor or a proposed slice back to its storage."""

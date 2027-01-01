@@ -20,8 +20,10 @@ from tapeout.ir import (
     OutputRef,
     TensorGather,
     TensorIndex,
+    TensorReshape,
     TensorSlice,
     TensorSpec,
+    TensorTranspose,
     data_of,
 )
 from tapeout.prep import load_graph_json
@@ -311,12 +313,35 @@ def test_one_gather_update_runs_compute_for_every_element(
         assert board.get("calls") == [2, 2]
 
 
-def test_noncontiguous_row_rejected_like_any_tensor_port(registry: RegistrySpec) -> None:
+def test_mapped_add_reads_row_transpose_and_step(tmp_path: Path, registry: RegistrySpec) -> None:
     g = Graph()
-    x = tensor(g, "x", 2, 3)
-    row_id = g.add_node(TensorSlice(x, (DimIndex(1), DimRange(0, 3)), (3,), "F64"))
-    row = TensorSpec(OutputRef(row_id, "value"), (3,))
-    y = add(g, row, row)
+    x = tensor(g, "x", 3, 4)
+    for name, view in (
+        ("row", TensorSlice(x, (DimIndex(1), DimRange(0, 4)), (4,), "F64")),
+        ("transpose", TensorTranspose(x, (1, 0), (4, 3), "F64")),
+        ("step", TensorSlice(x, (DimRange(0, 3), DimRange(0, 4, 2)), (3, 2), "F64")),
+    ):
+        a = TensorSpec(OutputRef(g.add_node(view), "value"), view.output_shape)
+        y = add(g, a, a)
+        g.add_output_ref(name, y.ref, type_name="F64", shape=y.shape)
+    with run_board(tmp_path, g, registry) as board:
+        for start in (1, 20):
+            board.set(x=list(range(start, start + 12)))
+            board.call()
+            assert board.get("row") == [2 * (start + i) for i in (1, 4, 7, 10)]
+            assert board.get("transpose") == [
+                2 * (start + i) for i in (0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11)
+            ]
+            assert board.get("step") == [2 * (start + i) for i in (0, 1, 2, 6, 7, 8)]
+
+
+def test_mapped_rejects_view_without_steps(registry: RegistrySpec) -> None:
+    g = Graph()
+    x = tensor(g, "x", 3, 4)
+    t = g.add_node(TensorTranspose(x, (1, 0), (4, 3), "F64"))
+    flat = g.add_node(TensorReshape(TensorSpec(OutputRef(t, "value"), (4, 3)), (12,), "F64"))
+    a = TensorSpec(OutputRef(flat, "value"), (12,))
+    y = add(g, a, a)
     g.add_output_ref("out", y.ref, type_name="F64", shape=y.shape)
-    with pytest.raises(ValueError, match=r"Add.a: non-contiguous tensor view x\[1, :\]"):
+    with pytest.raises(ValueError, match=r"Add.a: non-contiguous tensor view x.T.reshape\(12\)"):
         lower_board(g, registry)
