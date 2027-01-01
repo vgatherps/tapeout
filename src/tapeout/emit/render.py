@@ -627,10 +627,6 @@ class Render:
             expr += "." + field_name(name, f"type {self.bound.types[ref.base]!r}")
         return expr
 
-    def mapped_state(self, i: int, storage: str) -> str:
-        t = self.node_cpp_type(i)
-        return f"auto* const map_state = std::launder(reinterpret_cast<{t}*>({storage}));"
-
     def _loop(self, i: int, pointers: str, statement: str) -> str:
         if i not in self.bound.map_sizes:
             return statement
@@ -675,8 +671,7 @@ class Render:
         if not method.is_static:
             state = f"b->state{i}"
             if i in self.bound.map_sizes:
-                pointers += self.mapped_state(i, state) + " "
-                state = "map_state[map_index]"
+                state += "[map_index]"
             target = f"({state}.*{pointer})"
         return pointers, f"{target}({', '.join(args)})"
 
@@ -688,10 +683,8 @@ class Render:
         if node.has_state:
             # Construct directly from the init result: even a move may be unavailable.
             expr = f"({value})" if value else "{}"
-            address = (
-                f"b->state{i} + map_index * sizeof({t})" if i in self.bound.map_sizes
-                else f"std::addressof(b->state{i})"
-            )
+            index = "[map_index]" if i in self.bound.map_sizes else ""
+            address = f"std::addressof(b->state{i}{index})"
             stmt = f"::new ({address}) {t}{expr}; ++b->constructed;"
         elif value:
             stmt = f"(void){value};"

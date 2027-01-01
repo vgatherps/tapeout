@@ -76,7 +76,7 @@ One method owns each `EphemeralOut`. For a scalar, call `set`, `emplace` or `inv
 
 [Rendering](render.py) keeps exposed values, [list members](BINDINGS.md) and any output that can be read before its writer on the board. A list that reads a compile-time constant gets a copy on the board. Other temporary outputs use scratch if they cross a chunk boundary. Within one chunk, scalars stay local. A tensor stays local only if it has at most 64 elements of a built-in arithmetic type or a standard integer alias such as `std::int64_t`. Larger tensors and tensors of structs use scratch.
 
-Compiler-owned tensor buffers of 32 bytes or more start on at least a 32-byte boundary. Don't assume that alignment inside a node: a slice or matrix column can start partway through a buffer, so Eigen maps remain unaligned.
+The board stores tensor elements and mapped node states in typed arrays. It constructs each element in place, so values and states need not be movable. Compiler-owned tensor buffers of 32 bytes or more start on at least a 32-byte boundary. Don't assume that alignment inside a node: a slice or matrix column can start partway through a buffer, so Eigen maps remain unaligned.
 
 The compiler chooses the smaller of mixed and type-grouped layouts. Construction uses separate heap storage. Use `reuse=False` for comparison.
 

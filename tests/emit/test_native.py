@@ -257,6 +257,13 @@ template<> struct tapeout::ValueSpec<Element> {
 int main() {
     expect_runtime_error([] { lookup("board").create("[]"); }, "unknown C++ exception");
     assert(Tracked::attempts == 3 && Tracked::live == 0);
+    {
+        Host host(lookup("board"));
+        const auto* input = static_cast<const Element*>(host.input("input").data);
+        assert(input[0].id == 0 && input[1].id == 1 && input[2].id == 2);
+        assert(Tracked::live == 7);
+    }
+    assert(Tracked::live == 0);
 }
 """, board=emit_board(registry, spec, shared=False))
 

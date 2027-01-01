@@ -82,6 +82,7 @@ TEST_CASE("matrix inputs with no columns have empty rows") {
 TEST_CASE("Tensor handlers leave unwritten elements alone") {
     static_assert(tapeout::check_node<UpdateFirst>());
     tapeout::detail::FixedBuffer<double, 3> buffer;
+    static_assert(std::is_trivially_destructible_v<decltype(buffer)>);
     auto& values = buffer.values();
     const In<Vector<double>, "result"> result{values, 3};
     CHECK_FALSE(result.is_valid(0));
