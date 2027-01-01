@@ -194,7 +194,6 @@ int main(int argc, char** argv) {
 }
 """)
     (tmp_path / "boards.cmake").write_text("""\
-target_compile_definitions(tapeout_host PRIVATE BOOST_DLL_USE_STD_FS=1)
 tapeout_add_board(plugin DIRECTORY "live, board" NODES scale)
 target_compile_options(plugin PRIVATE -Werror)
 tapeout_add_board(prices DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/prices" NODES scale)

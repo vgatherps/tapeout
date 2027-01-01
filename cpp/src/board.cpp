@@ -1,10 +1,8 @@
 #include <tapeout/board.hpp>
 
-#ifndef BOOST_DLL_USE_STD_FS
-#define BOOST_DLL_USE_STD_FS
-#endif
-#include <boost/dll/import.hpp>
+#include <dlfcn.h>
 
+#include <exception>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -18,10 +16,24 @@ Board::Board(Descriptor descriptor, std::string_view params)
 
 Board Board::load(const std::filesystem::path& path, std::string_view params) {
     if (path.empty()) throw std::invalid_argument("empty board path");
-    namespace dll = boost::dll;
-    return Board(dll::import_symbol<const abi::Descriptor>(
-                     path, "tapeout_board_v3", dll::load_mode::rtld_now | dll::load_mode::rtld_local),
-                 params);
+    // A bare filename is relative to the caller's directory, not the loader's search path.
+    auto* handle = dlopen(std::filesystem::absolute(path).c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!handle) {
+        const char* error = dlerror();
+        throw std::runtime_error(path.string() + ": " + (error ? error : "dlopen failed"));
+    }
+    std::shared_ptr<void> library(handle, dlclose);
+
+    dlerror();
+    auto* descriptor = static_cast<const abi::Descriptor*>(dlsym(handle, "tapeout_board_v3"));
+    if (const char* error = dlerror()) throw std::runtime_error(path.string() + ": " + error);
+    if (!descriptor) throw std::runtime_error(path.string() + ": null board descriptor");
+    try {
+        return Board(Descriptor(library, descriptor), params);
+    } catch (const std::exception& error) {
+        // Copy the message and destroy the original exception before unloading the library.
+        throw std::runtime_error(error.what());
+    }
 }
 
 Board Board::from_catalog(std::span<const abi::Descriptor* const> catalog,

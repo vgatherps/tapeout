@@ -172,6 +172,35 @@ def test_load_two_versions_and_reload_while_the_other_is_live(tmp_path: Path) ->
         assert symbols.split() == ["_tapeout_board_v3" if darwin else "tapeout_board_v3"]
 
 
+def test_load_by_filename_keeps_other_instance_alive(tmp_path: Path) -> None:
+    empty = plan(ExecutionGraph())
+    spec = BoardSpec(
+        instances={}, externals={"x": "F64"}, buffers={}, calls={}, events={},
+        outputs={"latest": Ref(ExternalRef("x"))},
+        entries={"all": Entry(empty, ("x",))}, propagation=empty,
+    )
+    board = emit_board(load_registry_schema(REGISTRY_PATH), spec)
+    compile_cpp(tmp_path, """
+        #include <tapeout/board.hpp>
+        #include <cassert>
+        #include <filesystem>
+
+        int main(int, char** argv) {
+            const std::filesystem::path path = argv[1];
+            std::filesystem::current_path(path.parent_path());
+            auto first = tapeout::Board::load(path.filename());
+            first.input<double>("x").set(7);
+            {
+                auto second = tapeout::Board::load(path);
+                second.input<double>("x").set(9);
+                assert(*second.output<double>("latest") == 9);
+            }
+            first.group("all")();
+            assert(*first.output<double>("latest") == 7);
+        }
+    """, shared=True, link_host=True, board=board)
+
+
 def test_bind_rejects_same_name_with_different_size_or_alignment(tmp_path: Path) -> None:
     empty = plan(ExecutionGraph())
     spec = BoardSpec(
