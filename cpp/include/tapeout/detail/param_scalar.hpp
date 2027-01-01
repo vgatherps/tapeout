@@ -1,5 +1,7 @@
 #pragma once
 
+#include <tapeout/param_matrix.hpp>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -33,7 +35,7 @@ consteval ParamScalar param_scalar() {
     return {};
 }
 
-enum class ParamKind { scalar, structure, list, array, optional };
+enum class ParamKind { scalar, structure, list, array, optional, matrix };
 
 template <class T>
 inline constexpr auto param_kind = param_scalar<T>().name.empty() ? ParamKind::structure : ParamKind::scalar;
@@ -43,6 +45,8 @@ template <class T, std::size_t N>
 inline constexpr auto param_kind<std::array<T, N>> = ParamKind::array;
 template <class T>
 inline constexpr auto param_kind<std::optional<T>> = ParamKind::optional;
+template <class T>
+inline constexpr auto param_kind<ParamMatrix<T>> = ParamKind::matrix;
 
 // Structural scalar types accepted as C++20 non-type template parameters on templated nodes.
 // std::string is not a C++20 structural type; std::size_t maps to u64 on 64-bit platforms where

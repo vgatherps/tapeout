@@ -1,10 +1,12 @@
 #pragma once
 
 #include <tapeout/node.hpp>
+#include <tapeout/param_matrix.hpp>
 
 #include <algorithm>
 #include <array>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -61,6 +63,29 @@ struct Piecewise {
                                              TAPEOUT_METHOD(compute, Piecewise, compute)>;
 };
 
+struct MatVec {
+    tapeout::ParamMatrix<double> weights;
+
+    static MatVec init(tapeout::Param<tapeout::ParamMatrix<double>, "weights"> weights) {
+        if (weights->rows() != 2 || weights->cols() != 3)
+            throw std::invalid_argument("weights must be 2 by 3");
+        return {*weights};
+    }
+
+    void compute(tapeout::In<tapeout::Vector<double, 3>, "x"> x,
+                 tapeout::Out<tapeout::Vector<double, 2>, "y"> y) const {
+        const auto w = weights.view();
+        for (std::size_t r = 0; r < w.rows(); ++r) {
+            double sum = 0;
+            for (std::size_t c = 0; c < w.cols(); ++c) sum += w(r, c) * x[c];
+            y[r] = sum;
+        }
+    }
+
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(init, MatVec, init),
+                                             TAPEOUT_METHOD(compute, MatVec, compute)>;
+};
+
 }  // namespace tapeout_test
 
 TAPEOUT_TYPE(tapeout_test::Band, "nodes/params.hpp");
@@ -69,3 +94,4 @@ TAPEOUT_TYPE(tapeout_test::ClampConfig, "nodes/params.hpp");
 TAPEOUT_TYPE(tapeout_test::Clamp, "nodes/params.hpp");
 TAPEOUT_TYPE(tapeout_test::Segment, "nodes/params.hpp");
 TAPEOUT_TYPE(tapeout_test::Piecewise, "nodes/params.hpp");
+TAPEOUT_TYPE(tapeout_test::MatVec, "nodes/params.hpp");

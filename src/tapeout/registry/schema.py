@@ -47,7 +47,7 @@ SUPPORTED_SCHEMA_VERSION = 2
 
 NTTP_SCALAR_TYPES: frozenset[str] = frozenset({"f64", "f32", "i64", "u64", "bool"})
 SCALAR_PARAM_TYPES = NTTP_SCALAR_TYPES | {"string"}
-_PARAM_CONTAINERS = frozenset({"list", "array", "optional"})
+_PARAM_CONTAINERS = frozenset({"list", "array", "optional", "matrix"})
 _PARAM_TYPES = SCALAR_PARAM_TYPES | _PARAM_CONTAINERS | {"struct"}
 
 type TypeKind = Literal["builtin", "struct", "opaque"]
@@ -289,6 +289,8 @@ class ParamsSpec(BaseModel):
                 raise ValueError(f"{ctx} must not declare fields, cpp_type or cpp_header")
             if self.type == "optional" and self.item.type == "optional":
                 raise ValueError("nested optional parameters cannot distinguish two nulls")
+            if self.type == "matrix" and self.item.type not in ("f32", "f64"):
+                raise ValueError("matrix parameters require f32 or f64 elements")
             return self
         if self.item is not None:
             raise ValueError(f"{ctx} must not declare an item type")

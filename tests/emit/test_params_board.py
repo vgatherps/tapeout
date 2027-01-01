@@ -27,6 +27,7 @@ def registry(tmp_path_factory: pytest.TempPathFactory) -> RegistrySpec:
 
 tapeout::Register<tapeout_test::Clamp> clamp{};
 tapeout::Register<tapeout_test::Piecewise> piecewise{};
+tapeout::Register<tapeout_test::MatVec> matvec{};
 
 int main() { return tapeout::dump_registry(std::cout, std::cerr); }
 """)
@@ -46,6 +47,8 @@ def _graph(m: Any) -> Graph:
         g.add_output("clamped", m.Clamp(x=x, cfg=cfg))
         segments = [m.Segment(range=np.array([0, 5])), {"range": [5, 10], "cap": 6}]
         g.add_output("piecewise", m.Piecewise(x=x, segments=segments))
+        v = m.F64.external_tensor("v", (3,))
+        g.add_output("product", m.MatVec(x=v, weights=np.array([[1, 2, 3], [4, 5, 6]])))
     return g
 
 
@@ -122,6 +125,29 @@ def test_container_params_reach_node(board: tuple[Server, str], m: Any) -> None:
     for values in (list(timestamps), timestamps):
         with pytest.raises(ValueError, match="expected float"):
             m.Segment(range=values)
+
+
+def test_matrix_param_is_row_major_on_the_wire(board: tuple[Server, str], m: Any) -> None:
+    server, params = board
+    with server.start(params) as b:
+        b.set(v=[1, 2, 4])
+        b.call()
+        assert b.get("product") == [17, 38]
+
+    ragged = [[1, 2, 3], [4, 5]]
+    with Graph():
+        v = m.F64.external_tensor("v", (3,))
+        with pytest.raises(ValueError, match=r"weights: rows have different lengths \(3 and 2\)"):
+            m.MatVec(x=v, weights=[np.array(row) for row in ragged])
+        with pytest.raises(ValueError, match=r"cannot encode matrix shape \(0, 3\)"):
+            m.MatVec(x=v, weights=np.empty((0, 3)))
+        with pytest.raises(ValueError, match="two-dimensional matrix"):
+            m.MatVec(x=v, weights=np.empty((2, 0, 3)))
+    records = json.loads(params)
+    records[2]["value"] = ragged
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        server.exchange([], params=json.dumps(records))
+    assert "[1]: expected 3 values like row 0, got 2" in exc.value.stderr
 
 
 def test_stale_nested_field_type_fails_build(tmp_path: Path, registry: RegistrySpec) -> None:

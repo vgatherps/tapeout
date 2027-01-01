@@ -16,6 +16,8 @@ Pass a generated model for a struct parameter. In type-checked code, use models 
 
 For `std::vector` or `std::array` parameters, pass a list or tuple. NumPy arrays also work at runtime, but type checkers expect a sequence. The model stores a tuple. For example, `Segment(range=[0, 5])` has `range == (0, 5)` and `cap is None` because `cap` is optional. A fixed array needs exactly the declared number of elements. See the [parameter tests](../../../tests/emit/test_params_board.py).
 
+For a `ParamMatrix`, pass rows of equal length, such as `weights=[[1, 2, 3], [4, 5, 6]]`. NumPy arrays work at runtime for the matrix or individual rows. In type-checked code, use lists or call `.tolist()` on the array.
+
 Generated factories take `Tensor1D[T]` for vectors and `Tensor2D[T]` for matrices. A tensor `EventOut` returns `Tensor1D[T, Event]` or `Tensor2D[T, Event]`. Pass it directly to an event input to run the handler when the output fires. You can also pass an external or use `RollingTensor(x=data.trigger_like(tick), window=100)` to sample `data` when `tick` fires. The factory infers the template argument `n` from `data` and passes `window` to `init` at board creation. See the [tensor registry tests](../../../tests/emit/test_tensor_registry.py).
 
 For `ListIn<double, "values">`, pass a sequence of scalar edges such as `ListSum(values=[bid, ask, bid])`. To use every element of a vector `x`, pass `list(x)`. A template length in `ListIn<double, "values", N>` is inferred from the count, including zero. With no other edges, `ListSum(values=[])` needs `with Graph()` or `graph=g`. See the [list tests](../../../tests/emit/test_list_board.py).
