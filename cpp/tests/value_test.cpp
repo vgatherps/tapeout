@@ -28,41 +28,25 @@ TEST_CASE("Unit is always valid") {
     using Unit = tapeout::Value<tapeout::Unit>;
     CHECK(Unit::is_valid(tapeout::Unit{}));
     CHECK(Unit::is_valid(Unit::invalid()));
-    CHECK(Unit::name == "Unit");
-    CHECK(Unit::always_loadable);
-    CHECK_FALSE(Unit::pass_by_value);
 }
 
 TEST_CASE_TEMPLATE("a floating point invalidation leaves a readable NaN", T, double, float) {
-    using Value = tapeout::Value<T>;
     T storage = 1;
-    Value::invalidate(storage);
-    CHECK_FALSE(Value::is_valid(storage));
-    CHECK(Value::always_loadable);
-    CHECK_FALSE(Value::has_fields);
-    CHECK(Value::pass_by_value);
+    tapeout::Value<T>::invalidate(storage);
+    CHECK_FALSE(tapeout::Value<T>::is_valid(storage));
 }
 
-static_assert(tapeout::Value<double>::name == "F64");
-static_assert(tapeout::Value<float>::name == "F32");
-static_assert(tapeout::Value<double>::pass_by_value);
-static_assert(tapeout::Value<float>::pass_by_value);
-static_assert(!tapeout::Value<tapeout::Unit>::pass_by_value);
+static_assert(tapeout::Value<double>::name == "F64" && tapeout::Value<float>::name == "F32");
+static_assert(tapeout::Value<tapeout::Unit>::name == "Unit");
+static_assert(tapeout::Value<double>::always_loadable && !tapeout::Value<double>::has_fields);
+static_assert(tapeout::Value<tapeout::Unit>::always_loadable && !tapeout::Value<tapeout::Unit>::pass_by_value);
+static_assert(tapeout::Value<double>::pass_by_value && tapeout::Value<float>::pass_by_value);
 
 namespace value_fixture {
 
-struct Reading {
-    double sample;
-};
-struct Quote {
-    double bid;
-    double ask;
-};
-struct LargeByValue {
-    double a;
-    double b;
-    double c;
-};
+struct Reading { double sample; };
+struct Quote { double bid, ask; };
+struct LargeByValue { double a, b, c; };
 struct NonTrivialByValue {
     double v;
     NonTrivialByValue() = default;
@@ -81,9 +65,7 @@ struct PointerName {};
 struct BadOptIn {};
 struct FinalSpec {};
 struct ThrowingIsValid {};
-struct ThrowingDestructor {
-    ~ThrowingDestructor() noexcept(false) {}
-};
+struct ThrowingDestructor { ~ThrowingDestructor() noexcept(false) {} };
 struct WithoutInvalidate {};
 struct ByValueInvalidate {};
 
@@ -109,30 +91,22 @@ struct tapeout::ValueSpec<Quote> {
 TAPEOUT_TYPE(value_fixture::Reading, "value_test.cpp");
 TAPEOUT_TYPE(value_fixture::Quote, "value_test.cpp", TAPEOUT_FIELD(Quote, bid), TAPEOUT_FIELD(Quote, ask));
 
-template <>
-struct tapeout::AlwaysLoadable<Quote> : std::true_type {};
-template <>
-struct tapeout::PassByValue<Quote> : std::true_type {};
+template <> struct tapeout::AlwaysLoadable<Quote> : std::true_type {};
+template <> struct tapeout::PassByValue<Quote> : std::true_type {};
 
-TEST_CASE("an opaque value defaults to the declared short name") {
-    using Value = tapeout::Value<Reading>;
-    CHECK(Value::name == "Reading");
-    CHECK_FALSE(Value::always_loadable);
-    CHECK_FALSE(Value::has_fields);
-    CHECK_FALSE(Value::pass_by_value);
+static_assert(tapeout::Value<Reading>::name == "Reading");
+static_assert(!tapeout::Value<Reading>::always_loadable && !tapeout::Value<Reading>::has_fields &&
+              !tapeout::Value<Reading>::pass_by_value);
+static_assert(tapeout::Value<Quote>::name == "Top");
+static_assert(tapeout::Value<Quote>::always_loadable && tapeout::Value<Quote>::has_fields &&
+              tapeout::Value<Quote>::pass_by_value);
+
+TEST_CASE("custom ValueSpec invalidation and validity work for opaque and capability-composed types") {
     Reading reading{42};
-    CHECK(Value::is_valid(reading));
-    Value::invalidate(reading);
-    CHECK_FALSE(Value::is_valid(reading));
-}
-
-TEST_CASE("capabilities compose with a custom registry name") {
-    using Value = tapeout::Value<Quote>;
-    CHECK(Value::name == "Top");
-    CHECK(Value::always_loadable);
-    CHECK(Value::has_fields);
-    CHECK(Value::pass_by_value);
-    CHECK_FALSE(Value::is_valid(Value::invalid()));
+    CHECK(tapeout::Value<Reading>::is_valid(reading));
+    tapeout::Value<Reading>::invalidate(reading);
+    CHECK_FALSE(tapeout::Value<Reading>::is_valid(reading));
+    CHECK_FALSE(tapeout::Value<Quote>::is_valid(tapeout::Value<Quote>::invalid()));
 }
 
 template <class T>
@@ -142,53 +116,34 @@ struct ValidSpec {
     static bool is_valid(const T&) noexcept { return true; }
 };
 
-template <>
-struct tapeout::ValueSpec<LargeByValue> : ValidSpec<LargeByValue> {};
-template <>
-struct tapeout::PassByValue<LargeByValue> : std::true_type {};
-
-template <>
-struct tapeout::ValueSpec<NonTrivialByValue> : ValidSpec<NonTrivialByValue> {};
-template <>
-struct tapeout::PassByValue<NonTrivialByValue> : std::true_type {};
-
-template <>
-struct tapeout::ValueSpec<MoveOnlyByValue> : ValidSpec<MoveOnlyByValue> {};
-template <>
-struct tapeout::PassByValue<MoveOnlyByValue> : std::true_type {};
+template <> struct tapeout::ValueSpec<LargeByValue> : ValidSpec<LargeByValue> {};
+template <> struct tapeout::PassByValue<LargeByValue> : std::true_type {};
+template <> struct tapeout::ValueSpec<NonTrivialByValue> : ValidSpec<NonTrivialByValue> {};
+template <> struct tapeout::PassByValue<NonTrivialByValue> : std::true_type {};
+template <> struct tapeout::ValueSpec<MoveOnlyByValue> : ValidSpec<MoveOnlyByValue> {};
+template <> struct tapeout::PassByValue<MoveOnlyByValue> : std::true_type {};
 
 template <>
 struct tapeout::ValueSpec<RuntimeName> : ValidSpec<RuntimeName> {
     static inline const std::string_view name = "RuntimeName";
 };
-
 template <>
 struct tapeout::ValueSpec<PointerName> : ValidSpec<PointerName> {
     static constexpr const char* name = "PointerName";
 };
-
-template <>
-struct tapeout::ValueSpec<FinalSpec> final : ValidSpec<FinalSpec> {};
-
-template <>
-struct tapeout::ValueSpec<BadOptIn> : ValidSpec<BadOptIn> {};
-template <>
-struct tapeout::AlwaysLoadable<BadOptIn> : std::integral_constant<int, 1> {};
-
+template <> struct tapeout::ValueSpec<FinalSpec> final : ValidSpec<FinalSpec> {};
+template <> struct tapeout::ValueSpec<BadOptIn> : ValidSpec<BadOptIn> {};
+template <> struct tapeout::AlwaysLoadable<BadOptIn> : std::integral_constant<int, 1> {};
 template <>
 struct tapeout::ValueSpec<ThrowingIsValid> : ValidSpec<ThrowingIsValid> {
     static bool is_valid(const ThrowingIsValid&) { return true; }
 };
-
-template <>
-struct tapeout::ValueSpec<ThrowingDestructor> : ValidSpec<ThrowingDestructor> {};
-
+template <> struct tapeout::ValueSpec<ThrowingDestructor> : ValidSpec<ThrowingDestructor> {};
 template <>
 struct tapeout::ValueSpec<WithoutInvalidate> {
     static WithoutInvalidate invalid() noexcept { return {}; }
     static bool is_valid(const WithoutInvalidate&) noexcept { return true; }
 };
-
 template <>
 struct tapeout::ValueSpec<ByValueInvalidate> : ValidSpec<ByValueInvalidate> {
     static void invalidate(ByValueInvalidate) noexcept {}

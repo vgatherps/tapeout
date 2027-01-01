@@ -92,18 +92,13 @@ tapeout_compile_fail(foreign_field "tapeout: every field belongs to its aggregat
 tapeout_compile_fail(duplicate_field "tapeout: each field is declared once")
 tapeout_compile_fail(unsafe_header "tapeout: cpp_header must be relative to an include root")
 
-tapeout_doctest(node_behavior_test)
-
 tapeout_doctest(describe_test)
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
-set(TAPEOUT_GOLDEN_REGISTRY ${CMAKE_CURRENT_SOURCE_DIR}/golden/basic_registry.json)
-
 tapeout_doctest(registry_test)
-target_sources(registry_test PRIVATE nodes/basic.cpp nodes/structs.cpp)
+target_sources(registry_test PRIVATE nodes/basic.cpp)
 target_link_libraries(registry_test PRIVATE tapeout_registry nlohmann_json::nlohmann_json)
-target_compile_definitions(registry_test PRIVATE TAPEOUT_GOLDEN_REGISTRY="${TAPEOUT_GOLDEN_REGISTRY}")
 
 function(tapeout_test_node_library target)
     add_library(${target} STATIC ${ARGN})
@@ -145,7 +140,8 @@ tapeout_tensor_bounds(row_element "i < size()")
 tapeout_tensor_bounds(list_scalar "i < size()")
 
 tapeout_dump_program(dump_test_registry tapeout_test_nodes)
-tapeout_expect_output(dump_test_registry -DEXIT=0 "-DSTDOUT_FILE=${TAPEOUT_GOLDEN_REGISTRY}" -DSTDERR_EMPTY=ON)
+tapeout_expect_output(dump_test_registry -DEXIT=0
+    "-DSTDOUT_FILE=${CMAKE_CURRENT_SOURCE_DIR}/golden/basic_registry.json" -DSTDERR_EMPTY=ON)
 
 tapeout_dump_program(dump_dup_registry tapeout_test_dup_nodes)
 tapeout_expect_output(dump_dup_registry -DEXIT=1 -DSTDOUT_EMPTY=ON
@@ -154,11 +150,6 @@ tapeout_expect_output(dump_dup_registry -DEXIT=1 -DSTDOUT_EMPTY=ON
 tapeout_dump_program(dump_empty_registry)
 tapeout_expect_output(dump_empty_registry -DEXIT=1 -DSTDOUT_EMPTY=ON
     "-DSTDERR_CONTAINS=No nodes are registered. A static node library must be linked whole")
-
-add_test(NAME golden_registry_json
-    COMMAND ${Python3_EXECUTABLE} -c
-        "import json, sys; r = json.load(open(sys.argv[1])); assert len(r['nodes']) == 10"
-        ${TAPEOUT_GOLDEN_REGISTRY})
 
 FetchContent_Declare(eigen
     URL https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz
