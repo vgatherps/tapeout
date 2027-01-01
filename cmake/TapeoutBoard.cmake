@@ -1,3 +1,11 @@
+# Let tapeout/algebraic.hpp reorder the arithmetic it covers. See that header for details.
+function(_tapeout_algebraic_options target)
+    target_compile_options(${target} PRIVATE
+        $<$<CXX_COMPILER_ID:Clang,AppleClang>:-fno-signed-zeros>
+        $<$<CXX_COMPILER_ID:GNU>:-fopenmp-simd>)
+    target_compile_definitions(${target} PRIVATE $<$<CXX_COMPILER_ID:GNU>:TAPEOUT_OPENMP_SIMD>)
+endfunction()
+
 function(tapeout_add_board target)
     cmake_parse_arguments(PARSE_ARGV 1 board "" "DIRECTORY" "NODES")
     if(NOT DEFINED board_DIRECTORY OR board_UNPARSED_ARGUMENTS OR board_KEYWORDS_MISSING_VALUES)
@@ -21,6 +29,7 @@ function(tapeout_add_board target)
         VISIBILITY_INLINES_HIDDEN ON
         INTERPROCEDURAL_OPTIMIZATION OFF)
     target_compile_options(${target} PRIVATE -fno-lto -O2)
+    _tapeout_algebraic_options(${target})
     set_property(SOURCE "${directory}/create.cpp" TARGET_DIRECTORY ${target} APPEND PROPERTY COMPILE_OPTIONS -O0)
 
     if(_tapeout_board_type STREQUAL "SHARED")

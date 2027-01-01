@@ -19,6 +19,7 @@ function(tapeout_add_node_library)
     add_library(${node_TARGET} STATIC ${node_SOURCES})
     set_target_properties(${node_TARGET} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_link_libraries(${node_TARGET} PUBLIC tapeout_registry)
+    _tapeout_algebraic_options(${node_TARGET})
 
     set(dump ${node_TARGET}_dump_registry)
     tapeout_dump_program(${dump} ${node_TARGET})
