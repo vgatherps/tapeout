@@ -1,6 +1,6 @@
 """Lower resolved calls and storage routes to addressable C++ expressions."""
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from itertools import chain
 
 from tapeout.emit._cpp import (
@@ -402,11 +402,25 @@ class Render:
         """Return the fully qualified C++ type (including NTTP arguments) for instance ``i``."""
         return self._node_cpp_types[i]
 
+    def _entry_flags(self, entry: Entry) -> Iterator[ExternalRef | OutputRef]:
+        for name in entry.clears:
+            yield ExternalRef(name)
+        for call in entry.plan.all_nodes():
+            op = self.spec.calls[call]
+            if isinstance(op, Method):
+                for port in self.bound.methods[call].ports:
+                    if port.access == "write" and port.is_event:
+                        yield OutputRef(op.instance, port.name)
+
     def _init_flags(self) -> dict[ExternalRef | OutputRef, int]:
-        """Assign contiguous flag indices to externals first, then internal event outputs."""
-        flags: dict[ExternalRef | OutputRef, int] = {
-            ExternalRef(name): i for i, name in enumerate(self.spec.externals)
-        }
+        """Keep flags cleared by the same group together, including internal events."""
+        flags: dict[ExternalRef | OutputRef, int] = {}
+        for name, entry in self.spec.entries.items():
+            if name != "all":
+                for flag in self._entry_flags(entry):
+                    flags.setdefault(flag, len(flags))
+        for name in self.spec.externals:
+            flags.setdefault(ExternalRef(name), len(flags))
         for i, node in self.bound.nodes.items():
             for method in node.methods:
                 for port in method.ports:
@@ -414,7 +428,7 @@ class Render:
                         flags.setdefault(OutputRef(i, port.name), len(flags))
         return flags
 
-    def _init_constexpr_constants(self) -> None:
+    def _init_constexpr_constants(self, members: dict[Root | int, str]) -> None:
         """Emit in-place inline constexpr holders in board_layout.hpp for ConstOut nodes."""
         listed = {
             ref.base.node_id for refs in self.lists.values() for ref in refs
@@ -425,7 +439,7 @@ class Render:
                 continue
             self._constant_nodes.add(i)
             if i in listed:
-                self.members.append(f"Const{i} c{i} = Const{i}::make();")
+                members[i] = f"Const{i} c{i} = Const{i}::make();"
             init_m = node.methods[0]
             outs = [port for port in init_m.ports if port.access == "write"]
             args: list[str] = []
@@ -451,12 +465,43 @@ class Render:
                 f"// ConstOut node {node.name} (outputs: {out_names})",
             ])
 
+    def _storage_order(self) -> Iterator[Root | int]:
+        """Visit reads, state and writes in the named plans before the full plan."""
+        for name in sorted(self.spec.entries, key=lambda key: key == "all"):
+            for call in self.spec.entries[name].plan.all_nodes():
+                op = self.spec.calls[call]
+                if op is None:
+                    continue
+                if isinstance(op, Copy):
+                    yield self.bound.resolve(op.source).base
+                    yield op.target.base
+                    continue
+                ports = self.bound.methods[call].ports
+                instance = self.spec.instances[op.instance]
+                for port in ports:
+                    if port.access != "read":
+                        continue
+                    source = instance.reads[port.name]
+                    if isinstance(source, Ref):
+                        yield self.bound.resolve(source).base
+                        continue
+                    for ref in source:
+                        root = self.bound.resolve(ref).base
+                        if isinstance(root, OutputRef) and root.node_id in self._constant_nodes:
+                            yield root.node_id  # Board copy for a list
+                        else:
+                            yield root
+                yield op.instance
+                for port in ports:
+                    if port.access == "write":
+                        output = OutputRef(op.instance, port.name)
+                        dest = self.spec.in_place.get(output)
+                        yield dest.base if dest else output
+
     def _init_storage_members(self) -> None:
-        """Partition storage roots into constants, temps, scalars, and buffers."""
         spec = self.spec
-        self._init_constexpr_constants()
-        scalars: list[str] = []
-        buffers: list[str] = []
+        members: dict[Root | int, str] = {}
+        self._init_constexpr_constants(members)
         for index, (root, t) in enumerate(self.cpp.items()):
             if root in spec.in_place or root in self._values:
                 continue
@@ -475,9 +520,18 @@ class Render:
                 self.init_members.append(member)
             else:
                 self._values[root] = name
-                (buffers if buffer else scalars).append(member)
-        self.members.extend(sorted(scalars))
-        self.members.extend(buffers)
+                members[root] = member
+        for i, node in self.bound.nodes.items():
+            if node.has_state:
+                size = self.bound.map_sizes.get(i)
+                extent = f"[{size}]" if size else ""
+                members[i] = f"union {{ {self.node_cpp_type(i)} state{i}{extent}; }};"
+        for key in self._storage_order():
+            if declaration := members.pop(key, None):
+                self.members.append(declaration)
+        self.members.extend(members.values())
+        if any(node.has_state for node in self.bound.nodes.values()):
+            self.members.append("std::size_t constructed = 0;")
 
     def _list_entry(self, ref: Ref) -> str:
         ref = self.bound.resolve(ref)
@@ -564,15 +618,8 @@ class Render:
     def flag(self, base: ExternalRef | OutputRef) -> str:
         return f"b->flags[{self.flags[base]}]"
 
-    def clear_flags(self, entry: Entry) -> list[str]:
-        flags = {self.flag(ExternalRef(name)) for name in entry.clears}
-        for call in entry.plan.all_nodes():
-            op = self.spec.calls[call]
-            if isinstance(op, Method):
-                for port in self.bound.methods[call].ports:
-                    if port.access == "write" and port.is_event:
-                        flags.add(self.flag(OutputRef(op.instance, port.name)))
-        return sorted(flags)
+    def clear_flags(self, entry: Entry) -> list[int]:
+        return sorted({self.flags[flag] for flag in self._entry_flags(entry)})
 
     def locals(self, chunk: Chunk, entry: int) -> list[str]:
         slots = self.layout.entries[entry].slots

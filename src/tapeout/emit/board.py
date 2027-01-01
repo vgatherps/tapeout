@@ -16,13 +16,6 @@ def _includes(headers: set[str]) -> list[str]:
 
 
 def _layout(render: Render, namespace: str) -> str:
-    states = []
-    for i, node in render.bound.nodes.items():
-        if node.has_state:
-            t = render.node_cpp_type(i)
-            size = render.bound.map_sizes.get(i)
-            extent = f"[{size}]" if size else ""
-            states.append(f"    union {{ {t} state{i}{extent}; }};")
     return "\n".join([
         "#pragma once",
         "#include <algorithm>",
@@ -38,8 +31,6 @@ def _layout(render: Render, namespace: str) -> str:
         *render.constants,
         "struct Board {",
         *(f"    {member}" for member in render.members),
-        *(["    std::size_t constructed = 0;"] if states else []),
-        *states,
         "",
         "    Board();",
         "    ~Board();",
