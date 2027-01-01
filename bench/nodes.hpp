@@ -18,6 +18,14 @@ struct AddOutOfLine {
     using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, AddOutOfLine, compute)>;
 };
 
+struct Multiply {
+    static void compute(tapeout::In<double, "a"> a, tapeout::In<double, "b"> b,
+                        tapeout::EphemeralOut<double, "result"> result) {
+        result.set(*a * *b);
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(compute, Multiply, compute)>;
+};
+
 struct ConstLeaf {
     static ConstLeaf init(tapeout::Param<double, "weight"> weight,
                           tapeout::Out<double, "result"> result) {
@@ -136,6 +144,7 @@ struct RunCounter {
 
 TAPEOUT_TYPE(bench::Add, "nodes.hpp");
 TAPEOUT_TYPE(bench::AddOutOfLine, "nodes.hpp");
+TAPEOUT_TYPE(bench::Multiply, "nodes.hpp");
 TAPEOUT_TYPE(bench::ConstLeaf, "nodes.hpp");
 TAPEOUT_TYPE(bench::RunningSum, "nodes.hpp");
 TAPEOUT_TYPE(bench::Emit, "nodes.hpp");

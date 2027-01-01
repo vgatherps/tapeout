@@ -3,6 +3,7 @@
 
 static const tapeout::Register<bench::Add> add{};
 static const tapeout::Register<bench::AddOutOfLine> add_out_of_line{};
+static const tapeout::Register<bench::Multiply> multiply{};
 static const tapeout::Register<bench::ConstLeaf> const_leaf{};
 static const tapeout::Register<bench::RunningSum> running_sum{};
 static const tapeout::Register<bench::Emit> emit{};
