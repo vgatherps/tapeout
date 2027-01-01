@@ -34,11 +34,15 @@ class Access:
     triggers: tuple[EventId, ...] = ()
 
 
+# An event opens an if block; None closes it.
+type Statement = NodeItem | EventId | None
+
+
 @dataclass(frozen=True)
 class Chunk:
-    """Run calls, then go to next unless event is false. A None target returns."""
+    """Run the body, then go to next unless event is false. A None target returns."""
 
-    calls: tuple[NodeId, ...]
+    body: tuple[Statement, ...]
     next: int | None
     event: EventId | None = None
     skip: int | None = None
@@ -62,27 +66,44 @@ class Layout:
 
 
 def chunks(plan: ExecutionPlan, access: Mapping[NodeId, Access | None]) -> tuple[Chunk, ...]:
-    """Lower a validated schedule. Only explicit None bindings are synthetic."""
-    blocks: list[tuple[tuple[NodeId, ...], EventId | None]] = []
+    """Keep a guard inline until a cut splits its body."""
+    blocks: list[tuple[tuple[Statement, ...], EventId | None]] = []
     skips: dict[int, int] = {}
-    calls: list[NodeId] = []
+    body: list[Statement] = []
     pending: list[EventId] = []
-    opened: list[int] = []
-    cut = False
+    inline: list[tuple[int, EventId]] = []
+    outlined: list[int] = []
+    cut_depth: int | None = None
     stack: list[Iterator[ExecutionItem]] = [iter(plan.root)]
+
+    def split() -> None:
+        # Only open guards span this boundary. Completed if blocks stay intact.
+        start = 0
+        for offset, event in inline:
+            outlined.append(len(blocks))
+            blocks.append((tuple(body[start:offset]), event))
+            start = offset + 1
+        inline.clear()
+        if start < len(body):
+            blocks.append((tuple(body[start:] if start else body), None))
+        body.clear()
+
     while stack:
         try:
             item = next(stack[-1])
         except StopIteration:
             stack.pop()
+            if cut_depth is not None and cut_depth > len(stack):
+                cut_depth = None
             if pending:
-                pending.pop()  # Empty frame, including any cuts inside it.
-                continue
-            if calls:
-                blocks.append((tuple(calls), None))
-                calls.clear()
-            if opened:
-                skips[opened.pop()] = len(blocks)
+                pending.pop()  # No real calls in this frame.
+            elif inline:
+                inline.pop()
+                body.append(None)
+            else:
+                split()
+                if outlined:
+                    skips[outlined.pop()] = len(blocks)
             continue
         if isinstance(item, ExecutionFrame):
             pending.append(item.event_id)
@@ -90,21 +111,20 @@ def chunks(plan: ExecutionPlan, access: Mapping[NodeId, Access | None]) -> tuple
         elif isinstance(item, NodeItem):
             if access[item.node_id] is None:
                 continue
-            # Delay tests until the first real call. The first test terminates the
-            # preceding run, unless a frame exit already closed it at a join.
+            if cut_depth is not None:
+                split()
+                cut_depth = None
+            # Delay openings so a leading cut lands before the event test.
             for event in pending:
-                opened.append(len(blocks))
-                blocks.append((tuple(calls), event))
-                calls.clear()
+                if len(inline) == 128:  # Stay below Clang's bracket nesting limit.
+                    split()
+                inline.append((len(body), event))
+                body.append(event)
             pending.clear()
-            if cut and calls:
-                blocks.append((tuple(calls), None))
-                calls.clear()
-            cut = False
-            calls.append(item.node_id)
+            body.append(item)
         elif isinstance(item, CutContinuation):
-            if not pending:
-                cut = True
+            if cut_depth is None:
+                cut_depth = len(stack)
         else:
             raise TypeError(f"Unknown execution item: {item!r}")
 
@@ -117,7 +137,23 @@ def chunks(plan: ExecutionPlan, access: Mapping[NodeId, Access | None]) -> tuple
     )
 
 
-# Lexicographic order is execution order: chunk index, then call index within it.
+def walk(runs: tuple[Chunk, ...]) -> Iterator[tuple[int, Statement]]:
+    """Include both inline and cross-chunk guards in execution order."""
+    ends: list[int | None] = []
+    for i, run in enumerate(runs):
+        while ends and ends[-1] == i:
+            ends.pop()
+            yield i, None
+        for item in run.body:
+            yield i, item
+        if run.event is not None:
+            ends.append(run.skip)
+            yield i, run.event
+    for _ in ends:
+        yield len(runs), None
+
+
+# The chunk index tells whether a lifetime crosses a function boundary.
 type _Position = tuple[int, int]
 
 
@@ -154,12 +190,13 @@ def _lifetimes(
     lives: dict[OutputRef, _Lifetime] = {}
     tested: dict[EventId, int] = {}
     implied: dict[EventId, _Guards] = {}
-    frames: list[tuple[int | None, _Guards]] = []
+    frames: list[_Guards] = []
     guards: _Guards = 0
-    for i, run in enumerate(runs):
-        while frames and frames[-1][0] == i:
-            _, guards = frames.pop()
-        for j, call in enumerate(run.calls):
+    for j, (i, item) in enumerate(walk(runs)):
+        if item is None:
+            guards = frames.pop()
+        elif isinstance(item, NodeItem):
+            call = item.node_id
             action = access[call]
             assert action is not None
             # A fired flag proves only the guards common to all physical writers,
@@ -190,11 +227,10 @@ def _lifetimes(
                 else:
                     start = i, j
                     lives[value] = _Lifetime(value, start, start, guards)
-
-        if run.event is not None:
-            frames.append((run.skip, guards))
-            bit = tested.setdefault(run.event, len(tested))
-            guards = (_bits(guards) | _bits(implied.get(run.event, 0)), bit)
+        else:
+            frames.append(guards)
+            bit = tested.setdefault(item, len(tested))
+            guards = (_bits(guards) | _bits(implied.get(item, 0)), bit)
     return lives
 
 

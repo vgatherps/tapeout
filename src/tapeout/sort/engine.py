@@ -40,8 +40,8 @@ class SortError(ValueError):
 class CutConfig:
     """Weight thresholds controlling continuation-cut insertion.
 
-    Thresholds count accumulated node weights since the previous cut or legitimate
-    frame exit. Weight-0 nodes never trigger a cut and add 0 to the accumulator.
+    Thresholds count accumulated node weights since the previous cut, including
+    work inside event frames. Weight-0 nodes never trigger a cut.
     """
 
     transition_threshold: int = 10
@@ -159,7 +159,6 @@ class _IndexedGraph:
         initial_in_degree: list[int] = [0] * num_nodes
         reverse_deps: list[list[int]] = [[] for _ in range(num_nodes)]
         weights: list[int] = [1] * num_nodes
-        materializes: list[bool] = [True] * num_nodes
         exec_classes: list[ExecutionClass] = [ExecutionClass.OPAQUE_CALL] * num_nodes
         handler_event: list[int] = [-1] * num_nodes
         triggered_by_node: list[tuple[int, ...]] = [()] * num_nodes
@@ -176,7 +175,6 @@ class _IndexedGraph:
             hints = graph.execution_hints.get(nid)
             if hints is not None:
                 weights[idx] = hints.weight
-                materializes[idx] = hints.materializes
                 exec_classes[idx] = hints.execution_class
 
             node_type = graph.node_types[nid]
@@ -204,7 +202,6 @@ class _IndexedGraph:
         self.initial_in_degree = initial_in_degree
         self.reverse_deps = reverse_deps
         self.weights = weights
-        self.materializes = materializes
         self.exec_classes = exec_classes
         self.handler_event = handler_event
         self.triggered_by_node = triggered_by_node
@@ -213,7 +210,7 @@ class _IndexedGraph:
 
 
 class _CutTracker:
-    """Continuation-cut weight and epoch accounting across frame entries and exits."""
+    """Accumulate weight in execution order across event frames."""
 
     def __init__(self, config: CutConfig) -> None:
         self._config = config
@@ -247,19 +244,6 @@ class _CutTracker:
         self.weight_since_last_cut += node_weight
         self.prev_live_count = live_count
 
-    def on_frame_enter(self) -> int:
-        saved = self.weight_since_last_cut
-        self.weight_since_last_cut = 0
-        return saved
-
-    def on_frame_exit(self, saved_weight: int, *, has_materializing: bool) -> None:
-        if has_materializing:
-            self.weight_since_last_cut = 0
-            self.prev_live_count = 0
-            self.cut_epoch += 1
-        else:
-            self.weight_since_last_cut = saved_weight
-
 
 class _SortView:
     """Thin read-only `SortView` facade passed to schedulers."""
@@ -285,12 +269,6 @@ class _SortView:
         if idx is None:
             return 1
         return self._indexed.weights[idx]
-
-    def materializes(self, node: NodeId) -> bool:
-        idx = self._indexed.node_to_idx.get(node)
-        if idx is None:
-            return True
-        return self._indexed.materializes[idx]
 
     def cut_epoch(self) -> int:
         return self._cut_tracker.cut_epoch
@@ -326,23 +304,19 @@ class _ActiveFrame:
     __slots__ = (
         "frame_idx",
         "event_idx",
-        "saved_weight",
         "items",
         "ready_free",
         "offered",
         "outstanding",
-        "has_materializing",
     )
 
-    def __init__(self, frame_idx: int, event_idx: int, saved_weight: int = 0) -> None:
+    def __init__(self, frame_idx: int, event_idx: int) -> None:
         self.frame_idx = frame_idx
         self.event_idx = event_idx
-        self.saved_weight = saved_weight
         self.items: list[ExecutionItem] = []
         self.ready_free: deque[int] = deque()
         self.offered: set[int] = set()
         self.outstanding: int = 0
-        self.has_materializing: bool = False
 
 
 class _SortEngine:
@@ -499,8 +473,6 @@ class _SortEngine:
             self._cut_tracker.on_cut()
 
         frame.items.append(NodeItem(node_id))
-        if indexed.materializes[node_idx]:
-            frame.has_materializing = True
 
         self._scheduled[node_idx] = True
         self._scheduled_count += 1
@@ -523,12 +495,7 @@ class _SortEngine:
         scheduler: Scheduler,
     ) -> _ActiveFrame:
         new_frame_idx = self._event_index.enter_frame(parent_frame.frame_idx, ev_idx)
-        saved_weight = self._cut_tracker.on_frame_enter()
-        child = _ActiveFrame(
-            frame_idx=new_frame_idx,
-            event_idx=ev_idx,
-            saved_weight=saved_weight,
-        )
+        child = _ActiveFrame(frame_idx=new_frame_idx, event_idx=ev_idx)
         self._offer_ready(self._pull_ready_for_frame(child), child, scheduler)
         return child
 
@@ -544,12 +511,6 @@ class _SortEngine:
                 event_id=self._indexed.idx_to_event[finished.event_idx],
                 items=tuple(finished.items),
             )
-        )
-        if finished.has_materializing:
-            parent.has_materializing = True
-            self._live_tracker.clear_all()
-        self._cut_tracker.on_frame_exit(
-            finished.saved_weight, has_materializing=finished.has_materializing
         )
 
     def _plain_call_place(self, node_idx: int) -> int:

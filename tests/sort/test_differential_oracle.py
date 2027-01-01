@@ -193,10 +193,6 @@ class RefSortView:
         hints = self._hints.get(node)
         return 1 if hints is None else hints.weight
 
-    def materializes(self, node: NodeId) -> bool:
-        hints = self._hints.get(node)
-        return True if hints is None else hints.materializes
-
     def cut_epoch(self) -> int:
         return self._tracker.cut_epoch()
 
@@ -426,20 +422,13 @@ def brute_force_breadboard_oracle(
         hints = graph.execution_hints.get(nid)
         return 1 if hints is None else hints.weight
 
-    def node_materializes(nid: NodeId) -> bool:
-        hints = graph.execution_hints.get(nid)
-        return True if hints is None else hints.materializes
-
     prev_live = 0
 
-    def run_frame(
-        f_idx: int, cur_ev: EventId | None, saved_weight: int
-    ) -> tuple[list[ExecutionItem], bool]:
+    def run_frame(f_idx: int, cur_ev: EventId | None) -> list[ExecutionItem]:
         nonlocal weight_since_cut, prev_live
         items: list[ExecutionItem] = []
         ready_free: deque[NodeId] = deque()
         offered: set[NodeId] = set()
-        has_mat = False
 
         def offer(nodes: Sequence[NodeId]) -> None:
             to_sched: list[NodeId] = []
@@ -534,20 +523,10 @@ def brute_force_breadboard_oracle(
                 if next_ev is not None:
                     child_idx = len(frames)
                     frames.append((f_idx, next_ev))
-                    parent_weight = weight_since_cut
-                    weight_since_cut = 0
-                    child_items, child_mat = run_frame(child_idx, next_ev, parent_weight)
+                    child_items = run_frame(child_idx, next_ev)
                     items.append(
                         ExecutionFrame(event_id=next_ev, items=tuple(child_items))
                     )
-                    if child_mat:
-                        has_mat = True
-                        tracker.clear_all()
-                        weight_since_cut = 0
-                        prev_live = 0
-                        tracker.notify_cut()
-                    else:
-                        weight_since_cut = parent_weight
                     continue
                 break
 
@@ -572,8 +551,6 @@ def brute_force_breadboard_oracle(
                 tracker.notify_cut()
 
             items.append(NodeItem(nid))
-            if node_materializes(nid):
-                has_mat = True
             scheduled.add(nid)
             tracker.mark_node_scheduled(nid)
             weight_since_cut += w
@@ -601,10 +578,9 @@ def brute_force_breadboard_oracle(
             if newly_ready:
                 offer(newly_ready)
 
-        del saved_weight
-        return items, has_mat
+        return items
 
-    root_items, _ = run_frame(0, None, 0)
+    root_items = run_frame(0, None)
     return ExecutionPlan(
         root=tuple(root_items),
         node_types=dict(graph.node_types),
@@ -632,15 +608,8 @@ def _make_seeded_differential_graph(seed: int) -> ExecutionGraph:
         hint_roll = rng.random()
         if hint_roll < 0.5:
             g.set_hints(n(i), ExecutionHints.inline())
-        elif hint_roll < 0.65:
-            g.set_hints(n(i), ExecutionHints.synthetic())
         elif hint_roll < 0.72:
-            g.set_hints(
-                n(i),
-                ExecutionHints(
-                    execution_class=ExecutionClass.INLINE, weight=0, materializes=True
-                ),
-            )
+            g.set_hints(n(i), ExecutionHints.synthetic())
 
         if rng.random() < 0.65:
             ed = edge(next_edge)

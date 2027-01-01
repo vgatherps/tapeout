@@ -124,23 +124,16 @@ def test_sort_engine_rejects_second_run() -> None:
 
 def test_sort_view_exposes_minimal_read_only_surface() -> None:
     g = GraphBuilder().node(1).hints(1, ExecutionHints.inline()).build()
-    observed: list[tuple[ExecutionClass, int, bool, int]] = []
+    observed: list[tuple[ExecutionClass, int, int]] = []
 
     class _InspectingFifo(FifoScheduler):
         def add_ready(self, nodes: list[NodeId], view: SortView) -> None:
             for nid in nodes:
-                observed.append(
-                    (
-                        view.execution_class(nid),
-                        view.weight(nid),
-                        view.materializes(nid),
-                        view.cut_epoch(),
-                    )
-                )
+                observed.append((view.execution_class(nid), view.weight(nid), view.cut_epoch()))
             super().add_ready(nodes, view)
 
     topological_sort_with_scheduler(g, _InspectingFifo())
-    assert observed == [(ExecutionClass.INLINE, 1, True, 0)]
+    assert observed == [(ExecutionClass.INLINE, 1, 0)]
 
 
 # ===== Basic DAGs & Cycles =====
@@ -201,7 +194,7 @@ def test_internal_event_chain_deep_nesting_10_levels() -> None:
     assert render(plan.root) == expected
 
 
-def test_split_frame_reentry_and_no_explicit_cut_on_legitimate_exit() -> None:
+def test_split_frame_reentry() -> None:
     plan = (
         GraphBuilder()
         .node(1)
@@ -374,26 +367,23 @@ def test_non_producer_triggering_internal_event_before_registered_producer() -> 
     assert render(plan.root) == "N1 N2 E1{N3}"
 
 
-# ===== Weight-0 Free Queue & Trivial vs Legitimate Frames =====
+# ===== Weight-0 Free Queue & Cuts Across Frames =====
 
 
 def test_weight_zero_free_queue_emits_before_scheduler() -> None:
-    copy_hints = ExecutionHints(
-        execution_class=ExecutionClass.INLINE, weight=0, materializes=True
-    )
     plan = (
         GraphBuilder()
         .node(1)
         .node(2, [1])
         .node(3, [1])
-        .hints(3, copy_hints)
+        .hints(3, ExecutionHints.synthetic())
         .node(4, [1])
         .sort()
     )
     assert render(plan.root) == "N1 N3 N2 N4"
 
 
-def test_trivial_synthetic_frame_does_not_reset_cut_tracking() -> None:
+def test_zero_weight_frames_do_not_reset_cut_tracking() -> None:
     b = GraphBuilder()
     b.node(1)
     for i in range(2, 16):
@@ -405,23 +395,10 @@ def test_trivial_synthetic_frame_does_not_reset_cut_tracking() -> None:
     for i in range(17, 26):
         b.node(i, [i - 1])
 
-    plan_trivial = b.sort()
-    trivial_cuts = sum(1 for item in plan_trivial.root if isinstance(item, CutContinuation))
-    assert trivial_cuts == 1
-
-    g_legit = b.build()
-    g_legit.set_hints(
-        n(100),
-        ExecutionHints(
-            execution_class=ExecutionClass.INLINE, weight=0, materializes=True
-        ),
-    )
-    plan_legit = topological_sort_with_scheduler(g_legit, FifoScheduler())
-    legit_cuts = sum(1 for item in plan_legit.root if isinstance(item, CutContinuation))
-    assert legit_cuts == 0
+    assert sum(isinstance(item, CutContinuation) for item in b.sort().root) == 1
 
 
-def test_frame_entry_resets_cut_weight_so_child_handler_has_no_leading_cut() -> None:
+def test_handler_counts_towards_the_same_cut_as_its_producer() -> None:
     b = GraphBuilder()
     b.node(1)
     for i in range(2, 22):
@@ -432,11 +409,11 @@ def test_frame_entry_resets_cut_weight_so_child_handler_has_no_leading_cut() -> 
     plan = b.sort()
     frame_e1 = plan.find_root_frame(e(1))
     assert frame_e1 is not None
-    assert frame_e1.items == (NodeItem(n(22)),)
+    assert frame_e1.items == (CutContinuation(), NodeItem(n(22)))
     assert not any(isinstance(item, CutContinuation) for item in plan.root)
 
 
-def test_trivial_frame_after_21_calls_restores_parent_weight_and_still_cuts() -> None:
+def test_cut_waits_for_real_work_after_a_synthetic_frame() -> None:
     b = GraphBuilder()
     b.node(1)
     for i in range(2, 22):
@@ -557,15 +534,8 @@ def _make_random_graph(rng: random.Random, num_nodes: int, num_ext: int) -> Exec
         hint_roll = rng.random()
         if hint_roll < 0.35:
             g.set_hints(n(i), ExecutionHints.inline())
-        elif hint_roll < 0.50:
-            g.set_hints(n(i), ExecutionHints.synthetic())
         elif hint_roll < 0.60:
-            g.set_hints(
-                n(i),
-                ExecutionHints(
-                    execution_class=ExecutionClass.INLINE, weight=0, materializes=True
-                ),
-            )
+            g.set_hints(n(i), ExecutionHints.synthetic())
 
     return g
 

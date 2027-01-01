@@ -8,6 +8,7 @@ from tapeout.emit.bindings import BoardSpec, Method
 from tapeout.emit.render import Render
 from tapeout.emit.storage import Chunk
 from tapeout.registry import RegistrySpec
+from tapeout.sort.types import NodeItem
 
 
 def _includes(headers: set[str]) -> list[str]:
@@ -152,16 +153,26 @@ def _chunk_file(
             lines.append(f"TAPEOUT_CHUNK void chunk_{i}_0(Board*) {{}}")
             continue
         lines.append(f"TAPEOUT_CHUNK void chunk_{i}_{j}([[maybe_unused]] Board* b) {{")
-        if chunk.calls:
+        if chunk.body:
             # No wrapper or escaped local remains alive at a mandatory tail transfer.
             lines.append("    {")
             lines.extend(f"        {decl}" for decl in render.locals(chunk, i))
-            for call in chunk.calls:
-                op = render.spec.calls[call]
+            indent = "        "
+            for item in chunk.body:
+                if item is None:
+                    indent = indent[:-4]
+                    lines.append(indent + "}")
+                    continue
+                if not isinstance(item, NodeItem):
+                    flag = render.flag(render.spec.events[item])
+                    lines.append(f"{indent}if ({flag}) {{")
+                    indent += "    "
+                    continue
+                op = render.spec.calls[item.node_id]
                 if isinstance(op, Method):
                     headers.add(render.node_headers[op.instance])
                     headers.update(render.nttp_headers[op.instance])
-                lines.append(f"        {render.invoke(call, i)}")
+                lines.append(indent + render.invoke(item.node_id, i))
             lines.append("    }")
         if chunk.event is not None:
             flag = render.flag(render.spec.events[chunk.event])
@@ -182,10 +193,18 @@ def _chunk_file(
         "#include <tapeout/detail/chunk.hpp>",
         *_includes(headers - render.headers),
         "",
+        "#if defined(__GNUC__) && !defined(__clang__)",
+        "// GCC cannot infer that a later event flag implies the flag guarding a local's write.",
+        "#pragma GCC diagnostic push",
+        '#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"',
+        "#endif",
         f"namespace {namespace} {{",
         *(f"TAPEOUT_CHUNK void {name}(Board*);" for name in sorted(successors)),
         *lines,
         f"}}  // namespace {namespace}",
+        "#if defined(__GNUC__) && !defined(__clang__)",
+        "#pragma GCC diagnostic pop",
+        "#endif",
         "",
     ])
 

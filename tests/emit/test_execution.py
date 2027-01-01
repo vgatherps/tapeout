@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+from tapeout import Graph, NodeCall
+from tapeout.compile import compile_board
 from tapeout.emit import (
     BoardSpec,
     Buffer,
@@ -14,7 +16,7 @@ from tapeout.emit import (
     Ref,
     emit_board,
 )
-from tapeout.ir.refs import ExternalRef, OutputRef
+from tapeout.ir.refs import EventRef, ExternalRef, OutputRef
 from tapeout.registry import load_registry_schema
 from tapeout.sort import (
     CutContinuation,
@@ -26,7 +28,7 @@ from tapeout.sort import (
     PlainNode,
     restrict_to,
 )
-from tests.emit import REGISTRY_PATH, compile_cpp, frame, plan
+from tests.emit import REGISTRY_PATH, compile_cpp, dump_registry, frame, plan
 
 
 def test_alert_logs_price_and_samples_counter(tmp_path: Path) -> None:
@@ -180,6 +182,106 @@ def test_alert_logs_price_and_samples_counter(tmp_path: Path) -> None:
             assert(!*last.fired && !*total.fired);
         }
     """, board=files)
+
+
+def test_deep_event_chain_recovers_after_a_handler_throws(tmp_path: Path) -> None:
+    (tmp_path / "relay.hpp").write_text("""\
+#pragma once
+#include <stdexcept>
+#include <tapeout/node.hpp>
+struct Relay {
+    static void on_x(tapeout::EventIn<double, "x"> x, tapeout::EventOut<double, "y"> y) {
+        if (*x == -1) throw std::runtime_error("relay failed");
+        if (*x == 0) return;
+        *y = *x + 1;
+        y.trigger();
+    }
+    using tapeout_methods = tapeout::methods<TAPEOUT_METHOD(event, Relay, on_x)>;
+};
+TAPEOUT_TYPE(Relay, "relay.hpp");
+""")
+    registry = dump_registry(tmp_path, """\
+#include "relay.hpp"
+#include <tapeout/registry.hpp>
+#include <iostream>
+tapeout::Register<Relay> relay{};
+int main() { return tapeout::dump_registry(std::cout, std::cerr); }
+""")
+    g = Graph()
+    g.declare_scalar_external("start", "F64")
+    event = EventRef(ExternalRef("start"), ExternalRef("start"))
+    for _ in range(300):
+        relay = g.add_node(NodeCall("Relay", events=(("x", event),)))
+        end = OutputRef(relay, "y")
+        event = EventRef(end, end)
+    g.add_output_ref("end", event, type_name="F64")
+    compile_cpp(tmp_path, """
+        #include <host.hpp>
+        int main() {
+            Host host(lookup("board"));
+            auto start = host.input("start");
+            auto end = host.output("end");
+            auto send = [&](double x) {
+                *static_cast<double*>(start.data) = x;
+                start.mark();
+                host.run();
+            };
+            expect_runtime_error([&] { send(-300); }, "relay failed");
+            send(2);
+            assert(*end.fired && value(end) == 302);
+            send(0);
+            assert(!*end.fired && value(end) == 302);
+        }
+    """, board=compile_board(g, load_registry_schema(registry), shared=False))
+
+
+def test_values_survive_a_cut_inside_a_conditional_handler(tmp_path: Path) -> None:
+    tick = EventId(0)
+    outer, local, sample, inner, save, total = map(NodeId, range(6))
+    graph = ExecutionGraph(
+        nodes={outer: [], local: [outer], sample: [outer], inner: [sample],
+               save: [inner], total: [outer, local]},
+        node_types={i: EventHandler(tick) if i == sample else PlainNode()
+                    for i in (outer, local, sample, inner, save, total)},
+        external_events={tick},
+    )
+    main = plan(graph, NodeItem(outer), NodeItem(local),
+                frame(tick, sample, inner, CutContinuation(), save), NodeItem(total))
+    x = Ref(ExternalRef("x"))
+    twice = Ref(OutputRef(outer, "output"))
+    last = Ref(OutputRef(sample, "last"))
+    four = Ref(OutputRef(inner, "output"))
+    spec = BoardSpec(
+        instances={
+            outer: Instance("Add", {"a": x, "b": x}),
+            local: Instance("Add", {"a": x, "b": twice}),
+            sample: Instance("EventLogger", {"log": twice}),
+            inner: Instance("Add", {"a": last, "b": last}),
+            save: Instance("Add", {"a": four, "b": four}),
+            total: Instance("Add", {"a": twice, "b": Ref(OutputRef(local, "output"))}),
+        },
+        externals={"x": "F64"}, buffers={}, events={tick: ExternalRef("x")},
+        calls={i: Method(i, "on_log" if i == sample else "compute") for i in graph.nodes},
+        outputs={
+            "inside": Ref(OutputRef(save, "output")),
+            "after": Ref(OutputRef(total, "output")),
+        },
+        entries={"all": Entry(main, ("x",))}, propagation=main,
+    )
+    compile_cpp(tmp_path, """
+        #include <host.hpp>
+        int main() {
+            Host host(lookup("board"));
+            auto x = host.input("x");
+            *static_cast<double*>(x.data) = 2;
+            x.mark();
+            host.run();
+            assert(value(host.output("inside")) == 16 && value(host.output("after")) == 10);
+            *static_cast<double*>(x.data) = 3;
+            host.run();
+            assert(value(host.output("inside")) == 16 && value(host.output("after")) == 15);
+        }
+    """, board=emit_board(load_registry_schema(REGISTRY_PATH), spec, shared=False, chunks_per_tu=1))
 
 
 def test_throwing_producer_does_not_replay_its_trigger(tmp_path: Path) -> None:

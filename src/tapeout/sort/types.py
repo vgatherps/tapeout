@@ -24,34 +24,23 @@ class ExecutionClass(Enum):
 
 @dataclass(frozen=True, slots=True)
 class ExecutionHints:
-    """Execution hints for live-variable tracking, splitting, and frame classification.
+    """Execution hints for live-variable tracking and splitting.
 
-    The safe default is real work (`OPAQUE_CALL`, `weight=1`, `materializes=True`): an
-    unhinted node conservatively clobbers registers, counts toward continuation cuts, and
-    keeps its enclosing frame legitimate.
+    An unhinted node conservatively clobbers registers and counts toward continuation cuts.
     """
 
     execution_class: ExecutionClass = ExecutionClass.OPAQUE_CALL
     weight: int = 1
-    materializes: bool = True
 
     @classmethod
     def inline(cls) -> ExecutionHints:
         """Hints for an inline (non-clobbering) weight-1 node."""
-        return cls(
-            execution_class=ExecutionClass.INLINE,
-            weight=1,
-            materializes=True,
-        )
+        return cls(execution_class=ExecutionClass.INLINE)
 
     @classmethod
     def synthetic(cls) -> ExecutionHints:
         """Hints for a synthetic ordering/marker node that does not materialize."""
-        return cls(
-            execution_class=ExecutionClass.INLINE,
-            weight=0,
-            materializes=False,
-        )
+        return cls(execution_class=ExecutionClass.INLINE, weight=0)
 
 
 @dataclass(frozen=True, slots=True)

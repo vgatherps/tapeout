@@ -6,7 +6,7 @@ from typing import cast
 
 import pytest
 
-from tapeout.emit.storage import Access, Chunk, TensorSlot, chunks, plan_storage
+from tapeout.emit.storage import Access, Chunk, TensorSlot, chunks, plan_storage, walk
 from tapeout.ir.refs import OutputRef
 from tapeout.sort.types import (
     CutContinuation,
@@ -48,18 +48,19 @@ def _executed(schedule: ExecutionPlan, fired: set[EventId]) -> Iterator[NodeId]:
             todo.extend(reversed(item.items))
 
 
-def _taken(runs: tuple[Chunk, ...], fired: set[EventId]) -> Iterator[Chunk]:
-    index: int | None = 0 if runs else None
-    while index is not None:
-        run = runs[index]
-        yield run
-        taken = run.event is None or run.event in fired
-        target = run.next if taken else run.skip
-        assert target is None or target > index
-        index = target
+def _taken(runs: tuple[Chunk, ...], fired: set[EventId]) -> Iterator[tuple[int, NodeId]]:
+    enabled = [True]
+    for index, item in walk(runs):
+        if isinstance(item, NodeItem):
+            if enabled[-1]:
+                yield index, item.node_id
+        elif item is None:
+            enabled.pop()
+        else:
+            enabled.append(enabled[-1] and item in fired)
 
 
-def test_continuations_preserve_cuts_and_prune_empty_frames_before_splitting() -> None:
+def test_cuts_split_real_calls_but_not_empty_frames() -> None:
     schedule = plan(
         cut,
         call(1),
@@ -73,14 +74,12 @@ def test_continuations_preserve_cuts_and_prune_empty_frames_before_splitting() -
     )
     access: dict[NodeId, Access | None] = dict.fromkeys(schedule.all_nodes(), Access())
     access[NodeId(9)] = None
-    assert chunks(schedule, access) == (
-        Chunk((NodeId(1), NodeId(2)), 1, EventId(0), 5),
-        Chunk((NodeId(3),), 2, EventId(1), 4),
-        Chunk((NodeId(4),), 3),
-        Chunk((NodeId(5),), 4),
-        Chunk((NodeId(6),), 5),
-        Chunk((NodeId(7), NodeId(8)), None),
-    )
+    runs = chunks(schedule, access)
+    taken = list(_taken(runs, {EventId(0), EventId(1)}))
+    assert [node for _, node in taken] == list(range(1, 9))
+    owners = {node: index for index, node in taken}
+    assert owners[NodeId(1)] == owners[NodeId(2)]
+    assert owners[NodeId(4)] != owners[NodeId(5)]
     assert not chunks(plan(cut, frame(1, call(9)), cut), access)
 
 
@@ -100,7 +99,7 @@ def test_leading_adjacent_and_reopened_tests_match_tree_on_every_mask() -> None:
     for mask in range(8):
         fired = {EventId(i) for i in range(3) if mask & (1 << i)}
         expected = [node for node in _executed(schedule, fired) if access[node] is not None]
-        assert [node for run in _taken(runs, fired) for node in run.calls] == expected
+        assert [node for _, node in _taken(runs, fired)] == expected
 
 
 def test_deep_frames_are_iterative() -> None:
@@ -114,7 +113,7 @@ def test_deep_frames_are_iterative() -> None:
     runs = layout.entries[0].chunks
     all_fired = set(map(EventId, range(2000)))
     for fired in (set[EventId](), all_fired, all_fired - {EventId(1000)}):
-        actual = [node for run in _taken(runs, fired) for node in run.calls]
+        actual = [node for _, node in _taken(runs, fired)]
         assert actual == list(_executed(schedule, fired))
 
 
@@ -181,7 +180,7 @@ def test_transitive_implication_uses_all_physical_writers_not_the_join() -> None
     }
     layout = plan_storage([schedule], access, {a: "f64", b: "f64", c: "f64"})
     assert layout.off_board == {a}
-    assert layout.entries[0].slots.keys() == {a}
+    assert not layout.entries[0].slots
 
 
 def test_multiple_trigger_writers_do_not_make_a_shared_payload_ephemeral() -> None:
@@ -198,7 +197,34 @@ def test_sparse_reopened_event_reuses_its_guard() -> None:
     schedule = plan(frame(event, call(0)), frame(event, call(1)))
     access = {NodeId(0): Access(writes=(a,)), NodeId(1): Access(reads=(a,))}
     layout = plan_storage([schedule], access, {a: "f64"})
+    assert layout.off_board == {a}
+    assert not layout.entries[0].slots
+
+
+def test_values_live_across_a_split_frame_do_not_alias_its_scratch() -> None:
+    schedule = plan(call(0), frame(1, call(1), cut, call(2)), call(3))
+    access = {
+        NodeId(0): Access(writes=(a, b)),
+        NodeId(1): Access(reads=(a,), writes=(c,)),
+        NodeId(2): Access(reads=(c,)),
+        NodeId(3): Access(reads=(a, b)),
+    }
+    kinds = dict.fromkeys((a, b, c), "f64")
+    layout = plan_storage([schedule], access, kinds)
+    assert layout.off_board == {a, b, c}
+    slots = layout.entries[0].slots
+    assert slots.keys() == {a, b, c}
+    assert len(set(slots.values())) == 3
+    _compare_updates([schedule], access, kinds)
+
+
+def test_many_short_frames_split_without_losing_a_live_input() -> None:
+    schedule = plan(call(0), *(frame(i % 3, call(i)) for i in range(1, 201)), cut, call(201))
+    access = {NodeId(i): Access(reads=(a,)) for i in range(1, 202)}
+    access[NodeId(0)] = Access(writes=(a,))
+    layout = plan_storage([schedule], access, {a: "f64"})
     assert layout.entries[0].slots.keys() == {a}
+    _compare_updates([schedule], access, {a: "f64"})
 
 
 def test_sibling_guards_imply_the_shared_tick_but_not_each_other() -> None:
@@ -305,7 +331,7 @@ def test_shared_writer_has_one_lifetime_per_entry() -> None:
         NodeId(1): Access(reads=(a, a)),
         NodeId(2): Access(writes=(a,)),  # Not scheduled.
     }
-    plans = [plan(), plan(call(0), call(1)), plan(frame(0, call(0)), frame(3, call(1)))]
+    plans = [plan(), plan(call(0), call(1)), plan(frame(0, call(0)), cut, frame(3, call(1)))]
     layout = plan_storage(plans, access, {a: "f64"})
     empty, local, split = layout.entries
     assert not empty.chunks and not empty.slots and not local.slots
@@ -375,25 +401,24 @@ def _compare_updates(
                 actual = []
                 scratch: dict[int, int] = {}
                 fired = external.copy()
-                for run in _taken(entry.chunks, fired):
-                    local: dict[OutputRef, int] = {}
-                    for node in run.calls:
-                        fired.update(emitted[node])
-                        for value in access[node].reads:
-                            if value not in layout.off_board:
-                                actual.append(persistent[value])
-                            elif value in slots:
-                                actual.append(scratch[slots[value]])
-                            else:
-                                actual.append(local[value])
-                        for value in access[node].writes:
-                            stamp = base + node
-                            if value not in layout.off_board:
-                                persistent[value] = stamp
-                            elif value in slots:
-                                scratch[slots[value]] = stamp
-                            else:
-                                local[value] = stamp
+                local: dict[tuple[int, OutputRef], int] = {}
+                for index, node in _taken(entry.chunks, fired):
+                    fired.update(emitted[node])
+                    for value in access[node].reads:
+                        if value not in layout.off_board:
+                            actual.append(persistent[value])
+                        elif value in slots:
+                            actual.append(scratch[slots[value]])
+                        else:
+                            actual.append(local[index, value])
+                    for value in access[node].writes:
+                        stamp = base + node
+                        if value not in layout.off_board:
+                            persistent[value] = stamp
+                        elif value in slots:
+                            scratch[slots[value]] = stamp
+                        else:
+                            local[index, value] = stamp
                 assert actual == expected
 
 

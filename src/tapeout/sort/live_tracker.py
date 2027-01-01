@@ -12,8 +12,8 @@ class LiveVariableTracker:
     """Tracks register-live edges and persistent storage-frontier edges in O(1).
 
     Invariants:
-    - `live_edges`: produced edges currently hot in registers (cleared on opaque calls,
-      `CutContinuation` boundaries, and legitimate frame exits).
+    - `live_edges`: produced edges currently hot in registers (cleared on opaque calls
+      and `CutContinuation` boundaries).
     - `storage_frontier_edges`: produced edges with at least one unscheduled consumer
       (never cleared by opaque calls, cuts, or frame exits).
     - `remaining_xor[e]`: bitwise XOR of all unscheduled consumer indices of edge `e`.

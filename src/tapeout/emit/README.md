@@ -68,7 +68,7 @@ For outputs with a [shape function](../codegen/README.md#tensor-output-shapes), 
 
 ## Execution and storage
 
-Supply an `ExecutionPlan` with `CutContinuation` markers where the sorter wants to split straight-line work. Only the sorter owns that decision. Tail calls bound the number of active frames, not the stack space needed by one chunk. `chunks_per_tu` changes file grouping only.
+The sorter counts work across event frames and marks chunk boundaries with `CutContinuation`. A frame that fits in one chunk becomes an `if` block. A frame that spans a cut branches around its chunks when its flag is clear. Tail calls bound the number of active frames, not the stack space needed by one chunk. `chunks_per_tu` changes file grouping only.
 
 [`plan_storage`](storage.py) lowers validated runtime plans to forward continuations. Each nonempty entry starts at chunk 0. After its calls, follow `next` unless `event` is present and false, in which case follow `skip`. A missing target returns. Every writer of a flag must precede its first test.
 
