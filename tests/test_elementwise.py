@@ -1,4 +1,4 @@
-"""Tensor operators run the same handwritten functions as scalar operators."""
+"""Tensor operator handlers and scalar operator mapping."""
 
 import operator
 import sys
@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from tapeout import ExternalRef, Graph, NodeCall, OutputRef, Tensor, active_graph
+from tapeout import ExternalRef, Graph, NodeCall, OutputRef, Tensor, active_graph, order
 from tapeout.codegen import MagicSpec, binary_op, generate_bundle, unary_op
 from tapeout.codegen.magic_spec import BINARY_DUNDERS, REFLECTED_DUNDERS, UNARY_DUNDERS
 from tests.compile.test_compile_board import _registry_with_constant_f64
@@ -109,6 +109,18 @@ def test_shared_calls_and_literal(m: Any) -> None:
         ]
 
 
+def test_order_materializes_lazy_tensors_left_to_right(m: Any) -> None:
+    with Graph():
+        a, b = m.F64.external("a"), m.F64.external("b")
+        x, y = Tensor.from_1d([a, b]), Tensor.from_1d([b, a])
+        assert order(x, y)[0] is x
+        assert order(y, x)[0] is x
+        column = m.F64.external_tensor("matrix", (2, 2))[:, 1]
+        assert order(column, y)[0] is y
+        split = column.split()
+        assert order(split, column)[0] is split
+
+
 def test_operand_identity_and_order_match_scalars(m: Any) -> None:
     with Graph():
         a, b = m.F64.external("a"), m.F64.external("b")
@@ -179,6 +191,96 @@ def test_nested_field_reads_record_the_same_types_as_scalars(
     assert recorded[0] == recorded[1] == {"trading::Price", "trading::Quote", "trading::Spread"}
 
 
+def test_tensor_handler_replaces_same_shape_operator(monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = _rich_registry_dict()
+    registry["nodes"].append({
+        "name": "AddVectors", "cpp_type": "AddVectors", "has_state": False,
+        "nttp_params": [
+            {"name": "n", "cpp_type": "std::size_t", "type": "u64", "source": "inferred"}
+        ],
+        "methods": [{"kind": "compute", "name": "compute", "ports": [
+            {**_port("a", "read", "tensor", "F64"), "ndim": 1, "dims": ["n"]},
+            {**_port("b", "read", "tensor", "F64"), "ndim": 1, "dims": ["n"]},
+            {**_port("out", "write", "tensor", "F64"), "ndim": 1, "dims": ["n"]},
+        ]}],
+    })
+    spec = MagicSpec(
+        types={"F64": (_ADD, binary_op("__sub__", "element_ops:sub_f64", rhs="float"))},
+        tensors={"F64": {"__add__": "element_ops:add_vectors"}},
+    )
+    m = _bindings(registry, spec, monkeypatch)
+    exec(_render_typed_ops(m.__name__), vars(m))
+
+    def add_vectors(a: Any, b: Any) -> object:
+        if a.ndim != 1 or a.shape[0] < 4:
+            return NotImplemented
+        return m.AddVectors(a=a, b=b)
+
+    m.add_vectors = add_vectors
+    foreign = m.F64.external_tensor("other", (3,), graph=Graph())
+    with Graph():
+        big = m.F64.external_tensor("big", (4,))
+        big2 = m.F64.external_tensor("big2", (4,))
+        small = m.F64.external_tensor("small", (3,))
+        small2 = m.F64.external_tensor("small2", (3,))
+        assert (big + big2).ref == m.AddVectors(a=big, b=big2).ref
+        assert (small + small2).ref == m.Add.map(a=small, b=small2).ref
+        assert (big + 1.0).ref == m.Add.map(a=big, b=m.ConstantF64(1)).ref
+
+        with pytest.raises(TypeError, match="unsupported operand type.*-.*'F64' and 'F64'"):
+            _ = big - big
+
+        for wrong, message in [
+            (small[:2], r"shape \(2,\).*expected.*\(3,\)"),
+            (m.F32.external_tensor("f32", (3,)), "F32.*expected.*F64"),
+            (foreign, "another Graph"),
+            (small.trigger_like(big), "event trigger"),
+        ]:
+            m.add_vectors = lambda a, b, wrong=wrong: wrong
+            with pytest.raises(TypeError, match=rf"operator \+.*{message}"):
+                _ = small + small
+
+
+def test_tensor_handler_uses_scalar_result_type(monkeypatch: pytest.MonkeyPatch) -> None:
+    diff = binary_op("__sub__", "element_ops:price_diff", returns="trading::Spread")
+    spec = MagicSpec(
+        types={"trading::Price": (diff,)},
+        tensors={"trading::Price": {"__sub__": "element_ops:diff_tensors"}},
+    )
+    m = _bindings(_rich_registry_dict(), spec, monkeypatch)
+    m.price_diff = lambda x, y: m.PriceDiff(a=x, b=y)
+    with Graph():
+        a = m.Price.external_tensor("a", (2,))
+        b = m.Price.external_tensor("b", (2,))
+        m.diff_tensors = lambda x, y: m.PriceDiff.map(a=x, b=y)
+        assert (a - b).ref == m.PriceDiff.map(a=a, b=b).ref
+        m.diff_tensors = lambda x, y: x
+        with pytest.raises(TypeError, match="returned trading::Price.*expected trading::Spread"):
+            _ = a - b
+
+
+def test_tensor_override_preserves_scalar_alias_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = MagicSpec(types={"F64": (_ADD,)}, tensors={"F64": {"__add__": "element_ops:add"}})
+    m = _bindings(_rich_registry_dict(), spec, monkeypatch)
+    m.add_f64 = lambda x, y: x.trigger_like(m.Unit.external("tick")) if x.ref == y.ref else x
+    m.add = lambda x, y: m.Add.map(a=x, b=m.ConstantF64(1))
+    g = Graph()
+    a = m.F64.external_tensor("a", (2,), graph=g)
+    b = m.F64.external_tensor("b", (2,), graph=g)
+    assert (a + b).ref == m.Add.map(a=a, b=m.ConstantF64(1, graph=g)).ref
+    assert active_graph() is None
+    with pytest.raises(TypeError, match="plain scalar"):
+        _ = a + a.split()
+
+    event_sum: Any = type("EventSum", (m.F64,), {
+        "__add__": lambda x, y: x.trigger_like(m.Unit.external("tick")),
+    })
+    c = event_sum.external_tensor("c", (2,), graph=g)
+    d = event_sum.external_tensor("d", (2,), graph=g)
+    with pytest.raises(TypeError, match="plain scalar"):
+        _ = c + d
+
+
 def test_every_operator_runs_its_own_function(monkeypatch: pytest.MonkeyPatch) -> None:
     registry = _rich_registry_dict()
     binary = sorted(d.strip("_") for d in BINARY_DUNDERS - {"__matmul__"})
@@ -196,28 +298,43 @@ def test_every_operator_runs_its_own_function(monkeypatch: pytest.MonkeyPatch) -
                   reflected=f"__r{name}__" if name in reflected else None)
         for name in binary
     ] + [unary_op(f"__{name}__", f"element_ops:run_{name}") for name in unary]
-    m = _bindings(registry, MagicSpec(types={"F64": tuple(methods)}), monkeypatch)
+    hooks = {f"__{name}__": f"element_ops:tensor_{name}" for name in (*binary, *unary)}
+    spec = MagicSpec(types={"F64": tuple(methods)}, tensors={"F64": hooks})
+    m = _bindings(registry, spec, monkeypatch)
 
     def in_order(node: Any) -> Callable[[Any, Any], Any]:
         return lambda a, b: node(a=a, b=b)
 
+    def swapped(node: Any) -> Callable[[Any, Any], Any]:
+        return lambda a, b: node.map(a=b, b=a)
+
     for name in binary:
-        setattr(m, f"run_{name}", in_order(getattr(m, f"Op_{name}")))
+        node = getattr(m, f"Op_{name}")
+        setattr(m, f"run_{name}", in_order(node))
+        setattr(m, f"tensor_{name}", swapped(node))
     for name in unary:
         setattr(m, f"run_{name}", getattr(m, f"Op_{name}"))
+        setattr(m, f"tensor_{name}", lambda x, name=name: getattr(m, f"Op_{name}").map(x).tag(name))
 
     with Graph():
         t = m.F64.external_tensor("t", (2,))
+        u = m.F64.external_tensor("u", (2,))
         s = m.F64.external("s")
         for name in binary:
             run, node = getattr(operator, f"__{name}__"), getattr(m, f"Op_{name}")
+            assert run(t, u).ref == node.map(a=u, b=t).ref, name
             assert run(t, s).ref == node.map(a=t, b=s).ref, name
             if name in reflected:
                 assert run(s, t).ref == node.map(a=s, b=t).ref, name
         for name in unary:
             node = getattr(m, f"Op_{name}")
-            assert getattr(operator, f"__{name}__")(t).ref == node.map(t).ref, name
+            result = getattr(operator, f"__{name}__")(t)
+            assert result.ref == node.map(t).ref and result.has_tag(name), name
 
+        m.tensor_pos = lambda x: x
+        m.tensor_or = lambda x, y: y
+        for result in (+t, u | t.trigger_like(u)):
+            assert result.spec == t.spec and not result.is_event
 
 
 def test_parameters_and_template_arguments_are_kept(monkeypatch: pytest.MonkeyPatch) -> None:
