@@ -17,6 +17,7 @@ from tapeout.ir.nodes import (
     TensorSlice,
     TensorSpec,
     TensorTranspose,
+    TriggerGroupDecl,
     canonical_structural_value,
     per_element,
 )
@@ -59,6 +60,7 @@ __all__ = [
     "TensorSlice",
     "TensorSpec",
     "TensorTranspose",
+    "TriggerGroupDecl",
     "active_graph",
     "canonical_structural_value",
     "data_node_id",

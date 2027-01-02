@@ -23,11 +23,13 @@ from tapeout.ir.nodes import (
     TensorSlice,
     TensorSpec,
     TensorTranspose,
+    TriggerGroupDecl,
 )
 from tapeout.ir.refs import EventRef, ExternalRef, OutputRef
 from tapeout.prep import (
     DecodedParamStruct,
     GraphLoadError,
+    GraphPrepError,
     GraphSnapshot,
     NodeDef,
     NodeRegistry,
@@ -36,6 +38,7 @@ from tapeout.prep import (
     load_graph_dict,
     load_graph_json,
     load_registry,
+    prepare_graph,
     snapshot_from_graph,
 )
 from tapeout.registry import StructuralScalar
@@ -94,7 +97,8 @@ def test_real_generated_constant_counter_and_add_through_live_and_wire_snapshots
         c = m.Constant(const_cfg).tag("cfg").unique_name("const_0")
         cnt = m.Counter(trigger=tick, new_value=px, initial=1.25).tag("stateful")
         g.add_output("sum", m.Add(a=c, b=cnt))
-        g.add_trigger_group("main", [px, tick])
+        g.add_trigger_group("main", [px, tick], slow=True)
+        g.declare_trigger_group("all", ["tick", "px"], slow=True)
 
     live = snapshot_from_graph(g)
     wire = load_graph_json(g.to_json())
@@ -105,7 +109,10 @@ def test_real_generated_constant_counter_and_add_through_live_and_wire_snapshots
     assert live.tags == wire.tags
     assert live.unique_names == wire.unique_names
     assert live.outputs == wire.outputs
-    assert live.trigger_groups == wire.trigger_groups
+    assert live.trigger_groups == wire.trigger_groups == (
+        TriggerGroupDecl("main", ("px", "tick"), slow=True),
+        TriggerGroupDecl("all", ("tick", "px"), slow=True),
+    )
     assert len(live.nodes) == len(wire.nodes) == 3
 
     live_const, wire_const = live.nodes[0], wire.nodes[0]
@@ -117,6 +124,45 @@ def test_real_generated_constant_counter_and_add_through_live_and_wire_snapshots
 
     assert live.nodes[1] == wire.nodes[1]
     assert live.nodes[2] == wire.nodes[2]
+
+
+@pytest.mark.parametrize(
+    ("name", "members", "slow", "reason"),
+    [
+        ("all", [], False, "reserved"),
+        ("all", ["x"], True, "no externals or all"),
+        ("empty", [], True, "at least one"),
+        ("", ["x"], False, "name"),
+        ("__timer__tick", ["x"], False, "reserved"),
+        ("existing", ["y"], True, "duplicate trigger group"),
+        ("twice", ["x", "x"], False, "duplicate external"),
+        ("missing", ["z"], True, "unknown external"),
+        ("invalid", ["x"], 1, "slow"),
+    ],
+)
+def test_rejected_trigger_groups(
+    basic_registry: NodeRegistry, name: str, members: list[str], slow: bool, reason: str
+) -> None:
+    g = Graph()
+    g.declare_scalar_external("x", "F64")
+    g.declare_scalar_external("y", "F64")
+    g.declare_trigger_group("existing", ["x"])
+    wire = g.to_dict()
+    wire["trigger_groups"].append({"name": name, "externals": members, "slow": slow})
+    with pytest.raises(ValueError, match=reason) as live_error:
+        g.declare_trigger_group(name, members, slow=slow)
+    with pytest.raises(GraphPrepError, match=reason) as wire_error:
+        prepare_graph(load_graph_json(json.dumps(wire)), basic_registry)
+    assert f"trigger group {name!r}" in str(live_error.value)
+    if not isinstance(wire_error.value, GraphLoadError):
+        assert f"trigger group {name!r}" in str(wire_error.value)
+
+
+def test_wire_group_requires_slow() -> None:
+    wire = Graph().to_dict()
+    wire["trigger_groups"].append({"name": "legacy", "externals": ["x"]})
+    with pytest.raises(GraphLoadError, match="slow"):
+        load_graph_dict(wire)
 
 
 def test_wire_round_trip_all_ir_node_kinds() -> None:

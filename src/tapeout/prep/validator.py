@@ -49,9 +49,6 @@ from tapeout.types.slice_utils import broadcast_shape
 PTRDIFF_MAX = (1 << 63) - 1
 MAX_TENSOR_ELEMENTS = 1 << 62
 
-_RESERVED_TRIGGER_GROUP_NAMES: frozenset[str] = frozenset({"all"})
-_RESERVED_TRIGGER_GROUP_PREFIX = "__timer__"
-
 # Known exact byte sizes for C++ primitive value types (resolved strictly by cpp_type on
 # non-struct TypeDefs). Opaque user types with unknown C++ sizeof(T) map to None.
 # For struct types, the sum of field byte sizes is strictly a lower bound (padded C++
@@ -614,35 +611,11 @@ class _GraphValidator:
                     )
                 seen_unique_names[uname] = node_id
 
-        seen_groups: set[str] = set()
-        for group_name, ext_names in self.snapshot.trigger_groups:
-            if not group_name:
-                raise GraphValidationError("trigger group name must be non-empty")
-            if group_name in _RESERVED_TRIGGER_GROUP_NAMES:
-                raise GraphValidationError(f"trigger group name {group_name!r} is reserved")
-            if group_name.startswith(_RESERVED_TRIGGER_GROUP_PREFIX):
-                raise GraphValidationError(
-                    f"trigger group name {group_name!r} uses reserved prefix "
-                    f"{_RESERVED_TRIGGER_GROUP_PREFIX!r}"
-                )
-            if group_name in seen_groups:
-                raise GraphValidationError(f"duplicate trigger group {group_name!r}")
-            seen_groups.add(group_name)
-            if not ext_names:
-                raise GraphValidationError(
-                    f"trigger group {group_name!r} must contain at least one external"
-                )
-            seen_exts: set[str] = set()
-            for ext_name in ext_names:
-                if ext_name in seen_exts:
-                    raise GraphValidationError(
-                        f"trigger group {group_name!r} lists duplicate external {ext_name!r}"
-                    )
-                seen_exts.add(ext_name)
-                if ext_name not in self.snapshot.externals_by_name:
-                    raise GraphValidationError(
-                        f"trigger group {group_name!r} references unknown external {ext_name!r}"
-                    )
+        for group in self.snapshot.trigger_groups:
+            try:
+                group.validate(self.snapshot.externals_by_name)
+            except ValueError as exc:
+                raise GraphValidationError(str(exc)) from exc
 
     def _validate_refs_and_toposort(self) -> list[int]:
         nodes = self.snapshot.nodes

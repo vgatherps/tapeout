@@ -257,7 +257,8 @@ def serialize_graph(graph: Graph) -> _GraphRecord:
         outputs.append(out_entry)
 
     trigger_groups: list[_Record] = [
-        {"name": name, "externals": list(exts)} for name, exts in graph.trigger_groups.items()
+        {"name": group.name, "externals": list(group.externals), "slow": group.slow}
+        for group in graph.trigger_groups.values()
     ]
 
     result: _GraphRecord = {

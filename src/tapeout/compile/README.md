@@ -119,6 +119,14 @@ that includes them. Input writes are immediate, so groups don't provide snapshot
 isolation. Include the inputs whose updates you need, or run `all`.
 See the [overlapping groups test](../../../tests/compile/test_compile_board.py).
 
+If you have many groups that rarely run, use `graph.add_trigger_group("prices", [px], slow=True)`
+to generate less C++ code. The board reads a table of operations instead of calling a
+function compiled for that group, so the group runs more slowly. Floating-point results
+can differ slightly, because the compiler can't optimize across nodes in a slow group.
+Use `graph.set_all_group_slow()` for the default `all` group and
+`graph.set_all_group_slow(False)` to undo it. To try this for every group, including `all`,
+pass `groups_cold=True` to `compile_board`, `lower_board`, or `lower_schedule`.
+
 When one gather reads another, propagation and initialization both fill the selected slot
 before copying from it, regardless of graph ID order. A slot with a fixed value
 needs no more copies after initialization. Reading it alongside `last` therefore

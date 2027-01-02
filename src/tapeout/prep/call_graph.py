@@ -525,8 +525,8 @@ def _collect_external_events(
         if isinstance(out_decl.ref, EventRef) and isinstance(out_decl.ref.trigger, ExternalRef):
             external_events.add(out_decl.ref.trigger)
 
-    for _, ext_names in validated.snapshot.trigger_groups:
-        external_events.update(ExternalRef(name) for name in ext_names)
+    for group in validated.snapshot.trigger_groups:
+        external_events.update(ExternalRef(name) for name in group.externals)
 
     return frozenset(external_events)
 

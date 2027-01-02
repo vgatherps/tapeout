@@ -129,6 +129,40 @@ class ExternalDecl:
         return self.shape is not None
 
 
+@dataclass(frozen=True, slots=True)
+class TriggerGroupDecl:
+    name: str
+    externals: tuple[str, ...]
+    slow: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.slow, bool):
+            raise ValueError(f"trigger group {self.name!r}: slow must be a bool")
+
+    def validate(self, externals: Mapping[str, ExternalDecl]) -> None:
+        group = f"trigger group {self.name!r}"
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError(f"{group}: name must be a non-empty string")
+        if self.name.startswith("__timer__"):
+            raise ValueError(f"{group} uses reserved prefix '__timer__'")
+        seen: set[str] = set()
+        for name in self.externals:
+            if not isinstance(name, str) or not name:
+                raise ValueError(f"{group}: external name must be a non-empty string")
+            if name in seen:
+                raise ValueError(f"{group} lists duplicate external {name!r}")
+            if name not in externals:
+                raise ValueError(f"{group} references unknown external {name!r}")
+            seen.add(name)
+        if self.name == "all":
+            if not self.slow:
+                raise ValueError(f"{group} is reserved for the default group; use slow=True")
+            if seen and len(seen) != len(externals):
+                raise ValueError(f"{group} must list no externals or all of them")
+        elif not seen:
+            raise ValueError(f"{group} must contain at least one external")
+
+
 @dataclass(frozen=True, init=False)
 class OutputDecl:
     """Registered named graph output declaration."""
