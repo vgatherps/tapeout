@@ -7,7 +7,6 @@ import struct
 from collections.abc import Hashable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any
 
 from pydantic import SerializerFunctionWrapHandler, StrictStr, model_serializer
 from pydantic.dataclasses import dataclass as pydantic_dataclass
@@ -171,7 +170,7 @@ class DecodedParamStruct:
         object.__setattr__(self, "fields", tuple(sorted(self.fields)))
 
     @model_serializer(mode="wrap")
-    def _serialize(self, handler: SerializerFunctionWrapHandler) -> Any:
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> object:
         return self.as_dict() if _wire_dump.get() else handler(self)
 
     def as_dict(self) -> dict[str, Hashable]:
@@ -188,7 +187,7 @@ class DecodedParamStruct:
         return any(k == key for k, _ in self.fields)
 
 
-def canonical_structural_value(value: Any) -> Hashable:
+def canonical_structural_value(value: object) -> Hashable:
     """Return a type- and signed-zero-preserving hashable key for IR params/NTTP values."""
     import dataclasses
 
@@ -265,7 +264,7 @@ def _canonical_output_shapes(
 
 @dataclass(frozen=True)
 class PerElement:
-    values: Any
+    values: object
 
     def check_shape(self, node: str, shape: tuple[int, ...] | None) -> None:
         if shape is None:
@@ -287,7 +286,7 @@ class PerElement:
             )
 
 
-def per_element(values: Any) -> PerElement:
+def per_element(values: object) -> PerElement:
     """Give each element of a mapped node its own parameter, in input shape order."""
     return PerElement(values)
 
@@ -375,7 +374,7 @@ class NodeCall:
         object.__setattr__(self, "tensor_events", tuple(sorted(self.tensor_events)))
         object.__setattr__(self, "nttp_args", tuple(sorted(self.nttp_args)))
 
-    def _identity_key(self) -> tuple[Any, ...]:
+    def _identity_key(self) -> tuple[Hashable, ...]:
         return (
             self.definition,
             self.inputs,

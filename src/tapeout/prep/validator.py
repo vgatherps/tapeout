@@ -6,7 +6,6 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any
 
 from tapeout.ir.nodes import (
     DimIndex,
@@ -787,7 +786,7 @@ class _GraphValidator:
         ports: NodeCallPortMaps,
     ) -> ResolvedFamilyCall:
         """Check wiring against producers before unifying inputs with the family declaration."""
-        provided: dict[str, Any] = {}
+        provided: dict[str, StructuralValue] = {}
         for key, value in node.nttp_args:
             if key in provided:
                 raise GraphValidationError(

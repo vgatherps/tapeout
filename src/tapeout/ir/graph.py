@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, overload
+from types import MappingProxyType, TracebackType
+from typing import TYPE_CHECKING, cast, overload
 
 from tapeout.ir.nodes import (
     ExternalDecl,
@@ -31,10 +31,13 @@ from tapeout.registry.contracts import (
 from tapeout.registry.structural import ValueType
 
 if TYPE_CHECKING:
+    from tapeout.ir.serialize import _GraphRecord
     from tapeout.types.edge import Edge
     from tapeout.types.links import External, Value
     from tapeout.types.scalar import ExternalFactory, Scalar, ScalarFactory
     from tapeout.types.tensor import Tensor
+
+    type _ExternalTensor = Tensor[Scalar[Value], tuple[int, ...], External]
 
 _active_graph: Graph | None = None
 _active_graph_depth: int = 0
@@ -118,7 +121,7 @@ class Graph:
         self._map_expr_groups: dict[tuple[object, ...], int] = {}
         self._dedup: dict[GraphNode, int] = {}
         self._unique_names: dict[str, int] = {}
-        self._unique_name_handles: dict[str, Any] = {}
+        self._unique_name_handles: dict[str, object] = {}
         self._outputs: dict[str, OutputDecl] = {}
         self._ref_to_output_name: dict[Link, str] = {}
         self._trigger_groups: dict[str, tuple[str, ...]] = {}
@@ -136,7 +139,12 @@ class Graph:
         _active_graph_depth += 1
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
         global _active_graph, _active_graph_depth
         _active_graph_depth -= 1
         if _active_graph_depth == 0:
@@ -277,7 +285,7 @@ class Graph:
     def node_state(self, node_id: int) -> MutableNodeState:
         return self._node_states[node_id]
 
-    def register_unique_name(self, node_id: int, name: str, *, handle: Any = None) -> None:
+    def register_unique_name(self, node_id: int, name: str, *, handle: object = None) -> None:
         self._check_ambient()
         if not name:
             raise ValueError("unique_name must be non-empty")
@@ -459,7 +467,7 @@ class Graph:
         name: str,
         element_type: type[ScalarFactory[E]],
         shape: tuple[int],
-        **nttp_args: Any,
+        **nttp_args: object,
     ) -> Tensor[E, tuple[int], External]: ...
 
     @overload
@@ -469,7 +477,7 @@ class Graph:
         name: str,
         element_type: type[ScalarFactory[E]],
         shape: tuple[int, int],
-        **nttp_args: Any,
+        **nttp_args: object,
     ) -> Tensor[E, tuple[int, int], External]: ...
 
     @overload
@@ -479,7 +487,7 @@ class Graph:
         element_type: type[ScalarFactory[E]],
         shape: tuple[int],
         /,
-        **nttp_args: Any,
+        **nttp_args: object,
     ) -> Tensor[E, tuple[int], External]: ...
 
     @overload
@@ -489,15 +497,15 @@ class Graph:
         element_type: type[ScalarFactory[E]],
         shape: tuple[int, int],
         /,
-        **nttp_args: Any,
+        **nttp_args: object,
     ) -> Tensor[E, tuple[int, int], External]: ...
 
     def add_external_tensor(
         self,
         /,
-        *args: Any,
-        **kwargs: Any,
-    ) -> Any:
+        *args: object,
+        **kwargs: object,
+    ) -> _ExternalTensor:
         """Declare a typed 1D or 2D tensor external input over any generated element type."""
         from tapeout.types.scalar import Scalar
         from tapeout.types.tensor import Tensor
@@ -507,14 +515,17 @@ class Graph:
                 f"add_external_tensor() takes 3 positional arguments but {len(args)} were given"
             )
         nttp_args = dict(kwargs)
-        bound: list[Any] = list(args)
+        bound = args
         for param_name in ("name", "element_type", "shape")[len(args) :]:
             if param_name not in nttp_args:
                 raise TypeError(
                     f"add_external_tensor() missing required argument: {param_name!r}"
                 )
-            bound.append(nttp_args.pop(param_name))
-        name, element_type, shape = bound
+            bound += (nttp_args.pop(param_name),)
+        # Recover the overloads' argument types after binding positional and keyword arguments.
+        name, element_type, shape = cast(
+            "tuple[str, type[ScalarFactory[Scalar[Value]]], tuple[int, ...]]", bound
+        )
 
         cls_obj: object = element_type
         if not (isinstance(cls_obj, type) and issubclass(cls_obj, Scalar)):
@@ -523,7 +534,8 @@ class Graph:
             )
         ext_tensor_fn = getattr(element_type, "_make_external_tensor", None)
         if ext_tensor_fn is not None:
-            return ext_tensor_fn(name, shape, self, **nttp_args)
+            tensor: _ExternalTensor = ext_tensor_fn(name, shape, self, **nttp_args)
+            return tensor
         if nttp_args:
             raise TypeError(
                 f"add_external_tensor received unexpected template arg(s) "
@@ -590,7 +602,7 @@ class Graph:
             names.append(ext._binding.trigger.name)
         self.declare_trigger_group(name, names)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> _GraphRecord:
         from tapeout.ir.serialize import serialize_graph
 
         return serialize_graph(self)

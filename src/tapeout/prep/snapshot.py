@@ -7,7 +7,7 @@ from collections.abc import Hashable, Mapping
 from dataclasses import dataclass, field
 from itertools import chain
 from types import MappingProxyType
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -46,9 +46,8 @@ from tapeout.registry._json import loads_strict_json
 
 SUPPORTED_GRAPH_SCHEMA_VERSION = 2
 
-_WIRE_STRICT = ConfigDict(strict=True, extra="forbid")
 type _NonEmptyStr = Annotated[str, Field(min_length=1)]
-type _WireTypeField = dict[str, Any]
+type _WireTypeField = dict[str, object]
 
 
 # ===== Public Immutable Snapshot Types =====
@@ -111,7 +110,7 @@ def snapshot_from_graph(graph: Graph) -> GraphSnapshot:
     )
 
 
-def _freeze_value(raw: Any, *, allow_mapping: bool, context: str) -> Hashable:
+def _freeze_value(raw: object, *, allow_mapping: bool, context: str) -> Hashable:
     """Convert JSON/NumPy param values into immutable, hashable Python values."""
     if raw is None or isinstance(raw, (bool, str)):
         return raw
@@ -146,16 +145,23 @@ def _decode_wire_type(raw: _WireTypeField, *, context: str) -> ValueType:
 # ===== Declarative Pydantic v2 Wire Models (graph.json v2) =====
 
 
-class _WireExternalRef(BaseModel):
-    model_config = _WIRE_STRICT
+class _WireModel(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    if TYPE_CHECKING:
+        # Mypy copies these BaseModel fields into every model's generated replace signature.
+        __pydantic_extra__: dict[str, object] | None = Field(init=False)
+        __pydantic_private__: dict[str, object] | None = Field(init=False)
+
+
+class _WireExternalRef(_WireModel):
     ext: _NonEmptyStr
 
     def to_ir(self) -> ExternalRef:
         return ExternalRef(self.ext)
 
 
-class _WireOutputRef(BaseModel):
-    model_config = _WIRE_STRICT
+class _WireOutputRef(_WireModel):
     node: int
     port: _NonEmptyStr
 
@@ -166,14 +172,12 @@ class _WireOutputRef(BaseModel):
 type _WireEndpoint = _WireExternalRef | _WireOutputRef
 
 
-class _WireEventBody(BaseModel):
-    model_config = _WIRE_STRICT
+class _WireEventBody(_WireModel):
     trigger: _WireEndpoint
     data: _WireEndpoint
 
 
-class _WireEventRef(BaseModel):
-    model_config = _WIRE_STRICT
+class _WireEventRef(_WireModel):
     event: _WireEventBody
 
     def to_ir(self) -> EventRef:
@@ -183,8 +187,7 @@ class _WireEventRef(BaseModel):
 type _WireLink = _WireEventRef | _WireEndpoint
 
 
-class _WireTensorSpec(BaseModel):
-    model_config = _WIRE_STRICT
+class _WireTensorSpec(_WireModel):
     ref: _WireEndpoint
     shape: list[int]
 
@@ -192,8 +195,7 @@ class _WireTensorSpec(BaseModel):
         return TensorSpec(ref=self.ref.to_ir(), shape=tuple(self.shape))
 
 
-class _WireEventTensorSpec(BaseModel):
-    model_config = _WIRE_STRICT
+class _WireEventTensorSpec(_WireModel):
     ref: _WireEventRef
     shape: list[int]
 
@@ -201,16 +203,14 @@ class _WireEventTensorSpec(BaseModel):
         return EventTensorSpec(ref=self.ref.to_ir(), shape=tuple(self.shape))
 
 
-class _WireDimIndex(BaseModel):
-    model_config = _WIRE_STRICT
+class _WireDimIndex(_WireModel):
     index: int
 
     def to_ir(self) -> DimSpec:
         return DimIndex(index=self.index)
 
 
-class _WireDimRange(BaseModel):
-    model_config = _WIRE_STRICT
+class _WireDimRange(_WireModel):
     start: int
     stop: int
     step: int = 1
@@ -222,8 +222,7 @@ class _WireDimRange(BaseModel):
 type _WireDim = _WireDimIndex | _WireDimRange
 
 
-class _WireNodeBase(BaseModel):
-    model_config = _WIRE_STRICT
+class _WireNodeBase(_WireModel):
     tags: list[_NonEmptyStr] = Field(default_factory=list)
     unique_names: list[_NonEmptyStr] = Field(default_factory=list)
 
@@ -238,15 +237,15 @@ class _WireNodeCall(_WireNodeBase):
     events: dict[_NonEmptyStr, _WireEventRef] = Field(default_factory=dict)
     tensor_events: dict[_NonEmptyStr, _WireEventTensorSpec] = Field(default_factory=dict)
     output_shapes: dict[_NonEmptyStr, list[int]] = Field(default_factory=dict)
-    nttp_args: dict[_NonEmptyStr, Any] = Field(default_factory=dict)
-    params: Any = None
-    per_element_params: list[Any] | None = None
+    nttp_args: dict[_NonEmptyStr, object] = Field(default_factory=dict)
+    params: object = None
+    per_element_params: list[object] | None = None
     map_shape: list[int] | None = None
     map_expr: int | None = None
 
     @model_validator(mode="before")
     @classmethod
-    def _check_params(cls, data: Any) -> Any:
+    def _check_params(cls, data: object) -> object:
         if isinstance(data, Mapping):
             if "params" in data and "per_element_params" in data:
                 raise ValueError("supply either params or per_element_params, not both")
@@ -334,8 +333,7 @@ class _WireTensorSlice(_WireNodeBase):
         )
 
 
-class _WireGatherElement(BaseModel):
-    model_config = _WIRE_STRICT
+class _WireGatherElement(_WireModel):
     tensor: _WireTensorSpec
     indices: list[int]
 
@@ -387,7 +385,7 @@ class _WireTensorTranspose(_WireNodeBase):
 
     @model_validator(mode="before")
     @classmethod
-    def _coerce_pairs(cls, data: Any) -> Any:
+    def _coerce_pairs(cls, data: object) -> object:
         if isinstance(data, Mapping):
             out = dict(data)
             for key in ("axes", "output_shape"):
@@ -417,8 +415,7 @@ type _WireNode = Annotated[
 ]
 
 
-class _WireScalarExternal(BaseModel):
-    model_config = _WIRE_STRICT
+class _WireScalarExternal(_WireModel):
     name: _NonEmptyStr
     kind: Literal["scalar"]
     type: _WireTypeField
@@ -431,8 +428,7 @@ class _WireScalarExternal(BaseModel):
         )
 
 
-class _WireTensorExternal(BaseModel):
-    model_config = _WIRE_STRICT
+class _WireTensorExternal(_WireModel):
     name: _NonEmptyStr
     kind: Literal["tensor"]
     type: _WireTypeField
@@ -451,8 +447,7 @@ type _WireExternal = Annotated[
 ]
 
 
-class _WireOutput(BaseModel):
-    model_config = _WIRE_STRICT
+class _WireOutput(_WireModel):
     name: _NonEmptyStr
     ref: _WireLink
     type: _WireTypeField
@@ -467,24 +462,22 @@ class _WireOutput(BaseModel):
         )
 
 
-class _WireTriggerGroup(BaseModel):
-    model_config = _WIRE_STRICT
+class _WireTriggerGroup(_WireModel):
     name: _NonEmptyStr
     externals: list[_NonEmptyStr]
 
 
-class _WireGraph(BaseModel):
-    model_config = _WIRE_STRICT
+class _WireGraph(_WireModel):
     schema_version: Literal[2]
     externals: list[_WireExternal]
     nodes: list[_WireNode]
     outputs: list[_WireOutput]
     trigger_groups: list[_WireTriggerGroup] = Field(default_factory=list)
-    contracts: dict[str, Any] | None = None
+    contracts: dict[str, object] | None = None
 
     @model_validator(mode="before")
     @classmethod
-    def _reject_null_contracts(cls, data: Any) -> Any:
+    def _reject_null_contracts(cls, data: object) -> object:
         if isinstance(data, Mapping) and "contracts" in data and data["contracts"] is None:
             raise ValueError(
                 "contracts must not be null (omit 'contracts' for a contract-free graph)"
@@ -495,7 +488,7 @@ class _WireGraph(BaseModel):
 # ===== Public Deserialization Entrypoints =====
 
 
-def load_graph_dict(data: Mapping[str, Any]) -> GraphSnapshot:
+def load_graph_dict(data: Mapping[str, object]) -> GraphSnapshot:
     """Deserialize a ``graph.json`` v2 dictionary into an immutable ``GraphSnapshot``."""
     # 1. Validate the entire wire schema strictly via Pydantic v2.
     if not isinstance(data, Mapping):
