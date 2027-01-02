@@ -4,7 +4,7 @@ import math
 from collections.abc import Iterator, Sequence
 from itertools import batched
 
-from tapeout.emit.bindings import Ref
+from tapeout.emit.bindings import Ref, cleared_flags
 from tapeout.emit.program import ranges
 from tapeout.emit.render import Render
 from tapeout.emit.storage import Chunk
@@ -280,7 +280,8 @@ def _groups(render: Render) -> list[str]:
         if entry.slow:
             continue
         cleanup.append(f"    case {i}:")
-        for flag, count in ranges(render.clear_flags(entry)):
+        flags = cleared_flags(render.spec, render.bound, render.flags, entry)
+        for flag, count in ranges(flags):
             if count == 1:
                 cleanup.append(f"        b->flags[{flag}] = false;")
             else:

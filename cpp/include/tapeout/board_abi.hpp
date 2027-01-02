@@ -90,8 +90,16 @@ struct Descriptor {
     void (*cleanup)(void*) noexcept;
 };
 
+// The returned instance owns its descriptor. Release both through Descriptor::destroy.
+struct Interpreter {
+    // Both output pointers must be non-null. Release creation errors before unloading the library.
+    void* (*create)(String plan, String params, const Descriptor** descriptor, char** error) noexcept;
+    void (*free_error)(char*) noexcept;
+};
+
 // These checks rule out owning strings and virtual functions. They don't prove
 // that two standard libraries lay out a type such as std::string_view alike.
+static_assert(std::is_standard_layout_v<Interpreter> && std::is_trivially_copyable_v<Interpreter>);
 static_assert(std::is_standard_layout_v<Port> && std::is_trivially_copyable_v<Port>);
 static_assert(std::is_standard_layout_v<Input> && std::is_trivially_copyable_v<Input>);
 static_assert(std::is_standard_layout_v<View> && std::is_trivially_copyable_v<View>);
@@ -103,7 +111,9 @@ static_assert(std::is_standard_layout_v<Array<const Descriptor*>> &&
 
 }  // namespace tapeout::abi
 
+// All three symbols expose Descriptor. Change their versions together.
 extern "C" {
 extern const tapeout::abi::Descriptor tapeout_board_v4;
+extern const tapeout::abi::Interpreter tapeout_interpreter_v4;
 extern const tapeout::abi::Array<const tapeout::abi::Descriptor*> tapeout_boards_v4;
 }

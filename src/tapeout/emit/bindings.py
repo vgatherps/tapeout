@@ -192,6 +192,20 @@ class BoardSpec:
 
 
 @dataclass(frozen=True)
+class Construct:
+    instance: int
+
+
+def construction_steps(spec: BoardSpec) -> Iterator[Construct | NodeId]:
+    """Place copies after their producers, before the next initializer can read them."""
+    yield from spec.init_copies.get(0, ())
+    for boundary, i in enumerate(spec.instances, start=1):
+        yield Construct(i)
+        yield from spec.init_copies.get(boundary, ())
+    yield from spec.propagation.all_nodes()
+
+
+@dataclass(frozen=True)
 class BoundBoard:
     nodes: Mapping[int, NodeSpec]
     methods: Mapping[NodeId, MethodSpec]
@@ -246,6 +260,42 @@ class BoundBoard:
                 raise ValueError(f"unknown field {vt.format_display()}.{part} in {ref}")
             vt = self._fields[vt.family, part]
         return vt
+
+
+def _entry_flags(spec: BoardSpec, bound: BoundBoard, entry: Entry) -> Iterator[Endpoint]:
+    for name in entry.clears:
+        yield ExternalRef(name)
+    for call in entry.plan.all_nodes():
+        op = spec.calls[call]
+        if isinstance(op, Method):
+            for port in bound.methods[call].ports:
+                if port.access == "write" and port.is_event:
+                    yield OutputRef(op.instance, port.name)
+
+
+def flag_indices(
+    spec: BoardSpec, bound: BoundBoard, order: list[str], has_slow: bool,
+) -> dict[Endpoint, int]:
+    """Keep flags cleared by the same group together, including internal events."""
+    flags: dict[Endpoint, int] = {}
+    for name in order:
+        if name != "all" or has_slow:
+            for flag in _entry_flags(spec, bound, spec.entries[name]):
+                flags.setdefault(flag, len(flags))
+    for name in spec.externals:
+        flags.setdefault(ExternalRef(name), len(flags))
+    for i, node in bound.nodes.items():
+        for method in node.methods:
+            for port in method.ports:
+                if port.access == "write" and port.is_event:
+                    flags.setdefault(OutputRef(i, port.name), len(flags))
+    return flags
+
+
+def cleared_flags(
+    spec: BoardSpec, bound: BoundBoard, flags: Mapping[Endpoint, int], entry: Entry,
+) -> list[int]:
+    return sorted({flags[flag] for flag in _entry_flags(spec, bound, entry)})
 
 
 def _check_schedule(spec: BoardSpec, board: BoundBoard) -> None:

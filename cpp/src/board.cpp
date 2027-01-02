@@ -13,14 +13,18 @@ void Board::throw_error(char* message, decltype(abi::Descriptor::free_error) fre
     throw std::runtime_error(error.get());
 }
 
+Board::Board(Descriptor descriptor, void* instance)
+    : board_(instance, Destroy{std::move(descriptor)}) {}
+
 Board::Board(Descriptor descriptor, std::string_view params)
-    : board_(nullptr, Destroy{std::move(descriptor)}) {
+    : Board(std::move(descriptor), nullptr) {
     char* error = nullptr;
     board_.reset(api().create(params.data(), params.size(), &error));
     if (!board_) throw_error(error, api().free_error);
 }
 
-Board Board::load(const std::filesystem::path& path, std::string_view params) {
+template <class T>
+static std::shared_ptr<const T> load_symbol(const std::filesystem::path& path, const char* symbol) {
     if (path.empty()) throw std::invalid_argument("empty board path");
     // A bare filename is relative to the caller's directory, not the loader's search path.
     auto* handle = dlopen(std::filesystem::absolute(path).c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -31,10 +35,23 @@ Board Board::load(const std::filesystem::path& path, std::string_view params) {
     std::shared_ptr<void> library(handle, dlclose);
 
     dlerror();
-    auto* descriptor = static_cast<const abi::Descriptor*>(dlsym(handle, "tapeout_board_v4"));
+    auto* descriptor = static_cast<const T*>(dlsym(handle, symbol));
     if (const char* error = dlerror()) throw std::runtime_error(path.string() + ": " + error);
     if (!descriptor) throw std::runtime_error(path.string() + ": null board descriptor");
-    return Board(Descriptor(library, descriptor), params);
+    return {std::move(library), descriptor};
+}
+
+Board Board::load(const std::filesystem::path& path, std::string_view params) {
+    return Board(load_symbol<abi::Descriptor>(path, "tapeout_board_v4"), params);
+}
+
+Board Board::interpret(const std::filesystem::path& path, std::string_view plan, std::string_view params) {
+    auto library = load_symbol<abi::Interpreter>(path, "tapeout_interpreter_v4");
+    const abi::Descriptor* descriptor;
+    char* error = nullptr;
+    auto* board = library->create(abi::String::from(plan), abi::String::from(params), &descriptor, &error);
+    if (!board) throw_error(error, library->free_error);
+    return Board(Descriptor(std::move(library), descriptor), board);
 }
 
 Board Board::from_catalog(std::span<const abi::Descriptor* const> catalog,

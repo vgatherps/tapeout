@@ -51,16 +51,17 @@ inline constexpr bool is_nttp = false;
 template <class T, FixedString Name, T... Probes>
 inline constexpr bool is_nttp<Nttp<T, Name, Probes...>> = true;
 
-template <FixedString Name, class Owner, class T>
-struct Field {
+template <FixedString Name, class Owner, auto Member>
+struct Field;
+
+template <FixedString Name, class Owner, class T, T Owner::*Member>
+struct Field<Name, Owner, Member> {
+    static_assert(!std::is_function_v<T>, "tapeout: a field must name a data member");
     using owner = Owner;
     using type = T;
     static constexpr std::string_view name = Name.view();
+    static constexpr auto member = Member;
 };
-
-template <FixedString Name, class Owner, class Receiver, class T>
-    requires (std::is_same_v<Owner, Receiver> && !std::is_function_v<T>)
-auto field(T Receiver::*) -> Field<Name, Owner, T>;
 
 template <class T, FixedString Name, FixedString Header, class... Fields>
 struct TypeDeclaration {
@@ -142,7 +143,7 @@ using nttp_params_of = typename CppType<T>::nttp_params;
 
 #define TAPEOUT_DETAIL_STRINGIFY(token) #token
 #define TAPEOUT_FIELD(Owner, member) \
-    decltype(::tapeout::detail::field<TAPEOUT_DETAIL_STRINGIFY(member), Owner>(&Owner::member))
+    ::tapeout::detail::Field<TAPEOUT_DETAIL_STRINGIFY(member), Owner, &Owner::member>
 #define TAPEOUT_TYPE(Type, Header, ...) \
     template <> \
     struct tapeout::CppType<Type> \

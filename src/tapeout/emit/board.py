@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from itertools import batched
 
 from tapeout.emit.abi import abi_files, chunk_functions
-from tapeout.emit.bindings import BoardSpec, Fused, Method
+from tapeout.emit.bindings import BoardSpec, Construct, Fused, Method, construction_steps
 from tapeout.emit.render import Render
 from tapeout.emit.slow import slow_file
 from tapeout.emit.storage import Chunk
@@ -58,16 +58,11 @@ def _layout(render: Render, namespace: str) -> str:
 
 
 def _initializers(render: Render) -> Iterator[str]:
-    spec = render.spec
-    for call in spec.init_copies.get(0, ()):
-        yield render.invoke(call, None)
-    for boundary, i in enumerate(spec.instances, start=1):
-        if not render.bound.nodes[i].has_immutable_outputs:
-            yield render.initialize(i)
-        for call in spec.init_copies.get(boundary, ()):
-            yield render.invoke(call, None)
-    for call in spec.propagation.all_nodes():
-        if stmt := render.invoke(call, None):
+    for step in construction_steps(render.spec):
+        if isinstance(step, Construct):
+            if not render.bound.nodes[step.instance].has_immutable_outputs:
+                yield render.initialize(step.instance)
+        elif stmt := render.invoke(step, None):
             yield stmt
     for i in render.cleanups:
         if any(m.kind == "compute" for m in render.bound.nodes[i].methods):

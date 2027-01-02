@@ -299,6 +299,47 @@ void append_shared_keys(std::string& error, const std::vector<T>& sorted, KeyOf 
 
 }  // namespace
 
+#ifdef TAPEOUT_INTERPRETER
+nlohmann::json detail::interp::tagged_argument(const NttpValueDesc& value) {
+    return to_tagged_json(value);
+}
+
+namespace {
+void strip_metadata(Json& value) {
+    if (value.is_object()) {
+        // A literal can have user fields named doc or cpp_header.
+        if (value.value("kind", "") == "literal") return;
+        value.erase("cpp_header");
+        value.erase("doc");
+    }
+    if (value.is_structured()) {
+        for (auto& child : value) strip_metadata(child);
+    }
+}
+
+template <class T>
+nlohmann::json declaration(const T& desc) {
+    auto result = to_json(desc);
+    strip_metadata(result);
+    return result;
+}
+}  // namespace
+
+nlohmann::json detail::interp::contract(const NodeDesc& node) {
+    auto result = declaration(node);
+    // Family reflection leaves these dimensions to the shape function. Bind checks the concrete extents.
+    if (!node.nttp_params.empty()) {
+        for (auto& method : result.at("methods")) {
+            for (auto& port : method.at("ports")) {
+                if (port.contains("shape_fn")) std::fill(port.at("dims").begin(), port.at("dims").end(), nullptr);
+            }
+        }
+    }
+    return result;
+}
+nlohmann::json detail::interp::contract(const TypeDesc& type) { return declaration(type); }
+#endif
+
 void add_entry(DescribeFn describe) {
     registry_entries().push_back(describe);
 }

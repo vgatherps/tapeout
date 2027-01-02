@@ -253,18 +253,7 @@ std::vector<PortTypeArgDesc> value_type_args() {
 }
 
 template <class T>
-void add_value_type(NodeDesc& node, std::vector<std::string_view>& seen_templates, std::vector<const void*>& seen) {
-    if constexpr (CppType<T>::is_template) {
-        if (std::find(seen_templates.begin(), seen_templates.end(), CppType<T>::name) != seen_templates.end()) {
-            return;
-        }
-        seen_templates.push_back(CppType<T>::name);
-    } else {
-        if (std::find(seen.begin(), seen.end(), &type_tag<T>) != seen.end()) {
-            return;
-        }
-        seen.push_back(&type_tag<T>);
-    }
+TypeDesc describe_value_type() {
     TypeDesc type{std::string(Value<T>::name), std::string(CppType<T>::name), std::string(CppType<T>::header),
                   std::is_copy_assignable_v<T>, Value<T>::has_fields ? "struct" : "opaque", {}, {}};
     if constexpr (CppType<T>::is_template) {
@@ -277,7 +266,23 @@ void add_value_type(NodeDesc& node, std::vector<std::string_view>& seen_template
                                     std::string(Value<field_type<I, T>>::name)}), ...);
         }(std::make_index_sequence<field_count<T>>{});
     }
-    node.value_types.push_back(std::move(type));
+    return type;
+}
+
+template <class T>
+void add_value_type(NodeDesc& node, std::vector<std::string_view>& seen_templates, std::vector<const void*>& seen) {
+    if constexpr (CppType<T>::is_template) {
+        if (std::find(seen_templates.begin(), seen_templates.end(), CppType<T>::name) != seen_templates.end()) {
+            return;
+        }
+        seen_templates.push_back(CppType<T>::name);
+    } else {
+        if (std::find(seen.begin(), seen.end(), &type_tag<T>) != seen.end()) {
+            return;
+        }
+        seen.push_back(&type_tag<T>);
+    }
+    node.value_types.push_back(describe_value_type<T>());
     if constexpr (Value<T>::has_fields) {
         [&]<std::size_t... I>(std::index_sequence<I...>) {
             (add_value_type<field_type<I, T>>(node, seen_templates, seen), ...);

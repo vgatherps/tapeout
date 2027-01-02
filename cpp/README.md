@@ -67,3 +67,28 @@ Native boards pass whole external tensors, gathers and node outputs directly to 
 `board.name()`, `inputs()`, `outputs()` and `groups()` borrow the [C++20 descriptor](include/tapeout/board_abi.hpp). A port lists its registry type, C++ RTTI name, element size and alignment, element count (zero for scalars) and whether the output is an event. Type arguments follow declaration order: a `Grid<Rows, Cols>` with three rows and five columns reports `Grid<3,5>` for both scalars and buffers. Creation and group errors throw `std::runtime_error`. Only the exported symbol names use C linkage.
 
 See the [downstream CMake application](../tests/emit/test_cmake.py) and [library lifetime tests](../tests/emit/test_loader.py).
+
+## Run a graph without compiling a board
+
+[Build an interpreter library](../CONTRIBUTING.md#building-a-node-library-in-another-project)
+once for your nodes. Pass the JSON text from [`plan_board`](../src/tapeout/compile/README.md)
+and the same parameter array you use with a compiled board:
+
+```cpp
+auto board = tapeout::Board::interpret(library_path, plan_text, params);
+auto px = board.input<double>("px");
+auto update = board.group("all");
+px.set(101.5);
+update();
+```
+
+Use plans from a trusted source. Python validates the graph. The loader checks the registry
+contracts against the library, constructs the nodes and propagates their initial values.
+A missing template specialization is a load error. `ConstantF32` and `ConstantF64` accept
+any literal without a separate registration. Regenerate plans when you change the registry.
+
+All groups run through the same tables as slow groups on compiled boards. Events and
+cleanup follow the rules above. The arena must fit in 4 GiB. This version accepts scalar
+graphs only. To run a plan from the command line, use
+`tapeout_server --interpret LIBRARY PLAN [PARAMS_FILE]`. See the
+[interpreter tests](../tests/emit/test_interpreter.py).

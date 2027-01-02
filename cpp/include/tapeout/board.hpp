@@ -23,6 +23,8 @@ public:
         return load(std::filesystem::path(path ? path : ""), params);
     }
     static Board load(std::nullptr_t, std::string_view = "[]") = delete;
+    static Board interpret(const std::filesystem::path& library, std::string_view plan,
+                           std::string_view params = "[]");
 
     // Only a caller of linked() needs the generated catalog symbols.
     static Board linked(std::string_view name, std::string_view params = "[]") {
@@ -164,6 +166,7 @@ private:
     const abi::Descriptor& api() const noexcept { return *board_.get_deleter().api; }
     abi::View bind_output(std::size_t index, bool event) const;
     Board(Descriptor descriptor, std::string_view params);
+    Board(Descriptor descriptor, void* instance);
     [[noreturn]] static void throw_error(char* message, decltype(abi::Descriptor::free_error) free_error);
     static Board from_catalog(std::span<const abi::Descriptor* const> catalog,
                               std::string_view name, std::string_view params);
