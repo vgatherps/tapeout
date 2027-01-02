@@ -38,6 +38,7 @@ from tapeout.registry import (
     ValueType,
     coerce_value_type_input,
     map_error,
+    map_expr_error,
     mapped_node_spec,
     resolve_node_family,
     validate_value_type,
@@ -897,6 +898,15 @@ class _GraphValidator:
                     f"mapped {node.definition!r} requires at least one tensor input", node_id=nid
                 )
             node_def = NodeDef(mapped_node_spec(node_def.spec, node.map_shape, tensor_ports))
+        if node.map_expr is not None:
+            if node.map_shape is None:
+                raise GraphValidationError(
+                    f"map_expr node {node.definition!r} must be mapped", node_id=nid
+                )
+            if reason := map_expr_error(node_def.spec):
+                raise GraphValidationError(
+                    f"map_expr cannot fuse {node.definition!r}: {reason}", node_id=nid
+                )
         self.node_defs[nid] = node_def
         if node_def.params is None and node.params is not None:
             raise GraphValidationError(

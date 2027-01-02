@@ -69,6 +69,7 @@ Keeping wire declarations and C++ structural invariants here guarantees that `co
 [`map_error` and `mapped_node_spec`](mapping.py) describe which scalar nodes can run
 elementwise and which ports become tensors. Mapping requires an input and an output.
 Nodes with tensor or list ports, event outputs or `ConstOut` cannot be mapped.
+`map_expr_error` also rules out state and methods other than `compute` in a shared loop.
 The registry still describes the original scalar methods.
 
 For template inputs and outputs without a shape function, registration tries two examples

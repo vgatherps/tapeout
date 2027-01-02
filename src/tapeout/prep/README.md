@@ -78,6 +78,7 @@ For `NodeCall.map_shape`, each tensor input must have the same rank as the resul
 Each dimension must match the result or be 1. Validation checks the original scalar
 registry contract, then records the [mapped ports](../registry/mapping.py) in `ValidatedGraph.node_defs`.
 Two calls of the same node can map different inputs or use different shapes.
+`NodeCall.map_expr` groups mapped, stateless nodes whose only method is `compute`.
 See the [mapping errors](../../../tests/prep/test_mapping.py).
 
 `PreparedGraph.external_events` includes inputs named only in a trigger group.

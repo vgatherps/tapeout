@@ -148,6 +148,8 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
             payload["params"] = encode_wire_value(node.params)
         if node.map_shape is not None:
             payload["map_shape"] = list(node.map_shape)
+        if node.map_expr is not None:
+            payload["map_expr"] = node.map_expr
         payload.update(meta)
         return payload
 

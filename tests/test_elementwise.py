@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from tapeout import ExternalRef, Graph, NodeCall, OutputRef, Tensor, active_graph, order
+from tapeout import ExternalRef, Graph, NodeCall, OutputRef, Tensor, active_graph, map_expr, order
 from tapeout.codegen import MagicSpec, OpMethod, OpOverload, binary_op, generate_bundle, unary_op
 from tapeout.codegen.magic_spec import BINARY_DUNDERS, REFLECTED_DUNDERS, UNARY_DUNDERS
 from tapeout.registry import load_registry_schema
@@ -104,6 +104,73 @@ def test_tensor_operators_match_map(m: Any, shape: tuple[int, ...]) -> None:
         quiet = (t < s) & flag
         assert quiet.element_type is m.FancyBool and quiet.shape == shape
         assert quiet.ref == m.BoolAnd.map(a=flag, b=m.Less.map(a=t, b=s)).ref
+
+
+def test_map_expr_uses_scalar_operators(m: Any) -> None:
+    with Graph() as g:
+        x = +m.F64.external_tensor("x", (3,))
+        y = m.F64.external_tensor("y", (3,))
+        m.F64._to_tensor_add = lambda a, b: a
+        assert (x + y).ref == x.ref
+        result = map_expr(operator.add, x, y)
+        assert isinstance(result.ref, OutputRef)
+        call = g.nodes[result.ref.node_id]
+        assert isinstance(call, NodeCall) and call.definition == "Add"
+
+
+def test_map_expr_shares_whole_expressions_only(m: Any) -> None:
+    def spread(a: Any, b: Any) -> Any:
+        return -(a - b)
+
+    with Graph():
+        x = m.F64.external_tensor("x", (3,))
+        y = m.F64.external_tensor("y", (3,))
+        a = map_expr(spread, x, y)
+        assert map_expr(spread, x, y).ref == a.ref
+        assert map_expr(spread, y, x).ref != a.ref
+        assert (-(x - y)).ref != a.ref
+
+
+@pytest.mark.parametrize("has_output", [True, False])
+def test_map_expr_keeps_unused_checks(monkeypatch: pytest.MonkeyPatch, has_output: bool) -> None:
+    registry = _rich_registry_dict()
+    ports = [_port("x", "read", "scalar", "F64")]
+    if has_output:
+        ports.append(_port("out", "write", "scalar", "F64"))
+    registry["nodes"].append({
+        "name": "Check", "cpp_type": "Check", "has_state": False, "always_live": True,
+        "methods": [{"kind": "compute", "name": "compute", "ports": ports}],
+    })
+    m = _bindings(registry, MagicSpec(types={}), monkeypatch)
+
+    def checked(a: Any) -> Any:
+        m.Check(x=m.Neg(a))
+        return m.Add(a=a, b=a)
+
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (3,))
+        if not has_output:
+            with pytest.raises(TypeError, match="Check.*at least one output"):
+                map_expr(checked, x)
+            return
+        g.add_output("result", map_expr(checked, x))
+        calls = [n for n in g.nodes.values() if isinstance(n, NodeCall)]
+        assert [n.definition for n in calls] == ["Neg", "Check", "Add"]
+        assert calls[0].map_expr is not None
+        assert all(n.map_expr == calls[0].map_expr for n in calls)
+
+
+def test_map_expr_diagnoses_captured_edges_and_smaller_results(m: Any) -> None:
+    with Graph():
+        x = m.F64.external_tensor("x", (3, 1))
+        y = m.F64.external_tensor("y", (3, 4))
+        offset = m.F64.external("offset")
+        with pytest.raises(TypeError, match="map_expr.*pass graph values as arguments"):
+            map_expr(lambda a: a + offset, x)
+        with pytest.raises(TypeError, match="map_expr.*pass graph values as arguments"):
+            map_expr(lambda a: y + a, x)
+        with pytest.raises(TypeError, match=r"result 2 has shape \(3, 1\), expected \(3, 4\)"):
+            map_expr(lambda a, b: (a + b, a + a), x, y)
 
 
 def test_named_method_runs_on_each_element(m: Any) -> None:
@@ -458,6 +525,8 @@ def test_parameters_and_template_arguments_are_kept(monkeypatch: pytest.MonkeyPa
     m.neg_f64 = lambda x: m.Gain(x=x, gain=0.5)
     with Graph() as g:
         t = m.F64.external_tensor("t", (2,))
+        with pytest.raises(TypeError, match=r"Gain.*runtime parameters.*RuntimeConstant.*\.map"):
+            map_expr(m.neg_f64, t)
         (-t, m.Gain.map(x=t, gain=0.5))
         scaled, expected = g.nodes.values()
         assert scaled == expected and isinstance(scaled, NodeCall) and scaled.params == 0.5

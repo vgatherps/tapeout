@@ -20,7 +20,7 @@ from tapeout.registry.family import (
     resolve_port_type,
     validate_value_type,
 )
-from tapeout.registry.mapping import map_error, mapped_node_spec
+from tapeout.registry.mapping import map_error, map_expr_error, mapped_node_spec
 from tapeout.registry.schema import (
     F32_MAX,
     I64_MAX,
@@ -117,6 +117,7 @@ __all__ = [
     "format_abi_type",
     "load_registry_schema",
     "map_error",
+    "map_expr_error",
     "mapped_node_spec",
     "normalize_f32",
     "resolve_node_family",

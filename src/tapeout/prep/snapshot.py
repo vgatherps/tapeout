@@ -242,6 +242,7 @@ class _WireNodeCall(_WireNodeBase):
     params: Any = None
     per_element_params: list[Any] | None = None
     map_shape: list[int] | None = None
+    map_expr: int | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -285,6 +286,7 @@ class _WireNodeCall(_WireNodeBase):
             nttp_args=tuple(nttp_pairs),
             params=params,
             map_shape=tuple(self.map_shape) if self.map_shape is not None else None,
+            map_expr=self.map_expr,
         )
 
 
