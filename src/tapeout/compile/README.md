@@ -27,7 +27,8 @@ LoweredSchedule  (construction order, init_copies, full + per-trigger-group Exec
 - `plan_board(graph, registry, name="board")` returns JSON for
   [`Board::interpret`](../../../cpp/README.md#run-a-graph-without-compiling-a-board).
   Pass `export_params_json(graph)` separately. Every group runs as a slow group,
-  regardless of the graph's `slow` settings. Plans currently support scalar graphs.
+  regardless of the graph's `slow` settings. Plans support scalar and tensor ports,
+  fields, lists, gathers, mapped nodes and `map_expr`.
 - **`lower_board(graph, registry, ...)`**: Stops at a `check_board`-validated `BoardSpec`.
 - **`lower_schedule(prepared, gather_plan=None, ...)`**: Lowers a `PreparedGraph` into an
   `ExecutionGraph`, construction order, `init_copies`, and sorted entry plans.

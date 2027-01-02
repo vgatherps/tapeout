@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace tapeout::detail::interp {
@@ -196,7 +197,10 @@ struct Arena {
     ~Arena() { if (bytes && mapping) munmap(mapping, bytes); }
 };
 
+using List = std::variant<std::vector<std::uint32_t>, std::vector<ListTensor<1>>, std::vector<ListTensor<2>>>;
+
 struct Tables {
+    std::vector<List> lists;
     std::vector<p::Call> calls;
     std::vector<p::Arg> args;
     std::vector<p::Copy> copies;
@@ -263,22 +267,89 @@ char* run(void* ptr) noexcept {
     } catch (...) { return board_error(); }
 }
 
+struct Shape {
+    std::uint32_t dims[2]{};
+    std::size_t rank() const { return dims[1] ? 2 : dims[0] ? 1 : 0; }
+    std::size_t size() const { return std::size_t{dims[0]} * (dims[1] ? dims[1] : 1); }
+    std::size_t elements() const { return dims[0] ? size() : 1; }
+    p::Call call(decltype(p::Call::invoke) fn, Offset state, Offset first, std::int32_t ran) const {
+        return {fn, state, first, ran, {dims[0] ? dims[0] : 1, dims[1] ? dims[1] : 1}};
+    }
+    bool operator==(const Shape&) const = default;
+};
+
+Shape shape(const Json& value) {
+    Shape result;
+    if (value.is_null()) return result;
+    const auto& dims = array(value);
+    if (dims.empty() || dims.size() > 2) throw std::invalid_argument("invalid tensor rank");
+    for (std::size_t i = 0; i < dims.size(); ++i) {
+        auto extent = number(dims[i]);
+        if (!extent || extent > UINT32_MAX) throw std::invalid_argument("invalid tensor extent");
+        result.dims[i] = static_cast<std::uint32_t>(extent);
+    }
+    return result;
+}
+
 struct Slot {
     const Type* type;
     abi::String abi_type;
     Offset offset;
     bool immutable, temporary;
+    Shape shape;
+
+    Offset reserve(Arena& arena) const {
+        auto storage = type->storage;
+        if (shape.size() >= (32 + storage.size - 1) / storage.size)
+            storage.alignment = std::max<std::size_t>(storage.alignment, 32);
+        return arena.reserve(storage, shape.elements());
+    }
 
     abi::Port port(abi::String name, bool event) const {
         return {name, abi_type, abi::String::from(type->rtti), type->storage.size,
-                type->storage.alignment, 0, event};
+                type->storage.alignment, shape.size(), event};
     }
 };
+
+struct Address : Slot {
+    std::size_t step;
+};
+
+bool fits(const PortDimDesc& declared, std::size_t size) {
+    auto extent = std::get<std::size_t>(declared);
+    return extent == std::dynamic_extent || extent == size;
+}
+
+bool fits(const PortDesc& port, Shape actual) {
+    if (actual.rank() != port.dims.size()) return false;
+    for (std::size_t i = 0; i < actual.rank(); ++i)
+        if (!fits(port.dims[i], actual.dims[i])) return false;
+    return true;
+}
+
+std::string shape_error(Shape actual, const PortDesc& port) {
+    auto format = [](std::size_t rank, auto extent) {
+        std::string result = "(";
+        for (std::size_t i = 0; i < rank; ++i) {
+            if (i) result += ", ";
+            const std::size_t n = extent(i);
+            result += n == std::dynamic_extent ? "*" : std::to_string(n);
+        }
+        return result + (rank == 1 ? ",)" : ")");
+    };
+    return "the graph passes shape " + format(actual.rank(), [&](auto i) { return actual.dims[i]; }) +
+           ", the library declares " + format(port.dims.size(), [&](auto i) {
+               return std::get<std::size_t>(port.dims[i]);
+           });
+}
 
 struct State {
     Id id;
     const Node& node;
-    Offset offset, param = 0;
+    Offset offset;
+    Shape map;
+    bool per_element;
+    Offset param = 0;
     std::int32_t ran = -1;
 };
 
@@ -289,14 +360,19 @@ struct Loader {
     std::vector<State> states{};
     Objects temporary{};
 
-    Slot address(const Json& at) const {
-        auto result = slots.at(number(at.is_array() ? at.at(0) : at));
+    Address address(const Json& at) const {
+        auto slot = slots.at(number(at.is_array() ? at.at(0) : at));
+        Address result{slot, slot.type->storage.size};
         if (!at.is_array()) return result;
-        for (const auto& field : array(at.at(1))) {
+        if (!at.at(1).is_null()) {
+            result.offset += number(at.at(1)) * result.step;
+            result.shape = shape(at.at(2));
+        }
+        for (const auto& field : array(at.at(3))) {
             const auto& name = text(field);
             const auto& fields = result.type->fields;
             auto it = std::ranges::find(fields, name, &Type::Field::name);
-            if (it == fields.end()) throw std::invalid_argument("invalid field " + name);
+            if (result.shape.rank() || it == fields.end()) throw std::invalid_argument("invalid field " + name);
             result.offset += it->offset;
             result.type = it->type;
             result.abi_type = abi::String::from(result.type->name);
@@ -306,9 +382,39 @@ struct Loader {
 
     void copy(Tables& code, const Json& spec) const {
         auto src = address(spec.at(0)), dst = address(spec.at(1));
+        auto count = number(spec.at(2)), read = number(spec.at(3)), write = number(spec.at(4));
         if (dst.immutable || src.type != dst.type || !src.type->copy)
             throw std::invalid_argument("invalid gather copy");
-        code.copies.push_back({src.type->copy, src.offset, dst.offset, 1, 0, 0});
+        p::Copy op{src.type->copy, src.offset, dst.offset, narrow(count), 0, 0};
+        const bool projected = spec.at(0).is_array() && !array(spec.at(0).at(3)).empty();
+        if (count > 1 && (read != 1 || write != 1 || projected)) {
+            op.source_step = narrow(src.step * read);
+            op.target_step = narrow(dst.step * write);
+        }
+        code.copies.push_back(op);
+    }
+
+    template <class T>
+    void list(Tables& code, p::Arg& out, const Json::array_t& members, const PortDesc& port, const Type* type) const {
+        auto& table = code.lists.emplace_back().emplace<std::vector<T>>();
+        table.reserve(members.size());
+        for (const auto& ref : members) {
+            auto value = address(ref);
+            if (value.type != type)
+                throw std::invalid_argument("invalid list member for port " + port.name);
+            if (!fits(port, value.shape))
+                throw std::invalid_argument("list port " + port.name + ": " + shape_error(value.shape, port));
+            auto offset = value.offset;
+            if constexpr (std::is_same_v<T, std::uint32_t>) {
+                table.push_back(offset);
+            } else {
+                auto& item = table.emplace_back();
+                item.offset = offset;
+                std::copy_n(value.shape.dims, value.shape.rank(), item.dims);
+            }
+        }
+        out.list = table.data();
+        out.dims[0] = static_cast<std::uint32_t>(members.size());
     }
 
     void allocate(const Json& plan, Parameters& input) {
@@ -325,11 +431,15 @@ struct Loader {
             auto index = number(record.at(1));
             auto& node = checked.at(index);
             if (!node) node = &check_definition(definitions[index], plan.at("declarations"), id, literals);
-            auto& state = states.emplace_back(State{id, *node, arena.reserve(node->state)});
+            auto map = shape(record.at(3));
+            if (map.size() > UINT32_MAX) throw std::length_error("node mapping exceeds 32 bits");
+            const bool per_element = node->load && map.rank() && input.per_element(id);
+            auto& state = states.emplace_back(State{id, *node, arena.reserve(node->state, map.elements()),
+                                                    map, per_element});
             for (std::size_t i = 0; i < node->methods.size(); ++i) {
                 if (node->methods[i].kind != MethodKind::cleanup) continue;
                 state.ran = static_cast<std::int32_t>(board.cleanups.size());
-                board.cleanups.push_back({node->calls[i], state.offset, 0, -1});
+                board.cleanups.push_back(map.call(node->calls[map.rank() != 0][i], state.offset, 0, -1));
             }
         }
         std::vector<std::pair<const Type*, abi::String>> values;
@@ -351,21 +461,24 @@ struct Loader {
         for (const auto& row : rows) {
             auto [type, name] = values.at(number(row.at(0)));
             const bool immutable = row.at(1).get<bool>(), temp = row.at(2).get<bool>();
-            auto offset = immutable || temp ? 0 : arena.reserve(type->storage);
-            slots.push_back({type, name, offset, immutable, temp});
+            auto dims = shape(row.at(3));
+            if (immutable && dims.rank()) throw std::invalid_argument("invalid tensor constant");
+            auto& slot = slots.emplace_back(Slot{type, name, 0, immutable, temp, dims});
+            if (!immutable && !temp) slot.offset = slot.reserve(arena);
         }
         const auto start = arena.size;
         for (const auto& index : scratch) {
             auto slot = slots.at(number(index));
-            slot.offset = arena.reserve(slot.type->storage);
+            slot.offset = slot.reserve(arena);
             slot.temporary = false;
             slots.push_back(slot);
         }
         board.descriptor.scratch_bytes = arena.size - start;
         board.descriptor.board_bytes = arena.size;
         for (auto& slot : slots)
-            if (slot.temporary) slot.offset = arena.reserve(slot.type->storage);
-        for (auto& state : states) state.param = arena.reserve(state.node.param);
+            if (slot.temporary) slot.offset = slot.reserve(arena);
+        for (auto& s : states)
+            s.param = arena.reserve(s.node.param, s.per_element ? s.map.elements() : 1);
         auto* base = arena.allocate();
         board.ran.resize((board.cleanups.size() + 63) / 64);
         board.summary.resize((board.ran.size() + 63) / 64);
@@ -374,8 +487,8 @@ struct Loader {
             if (!s.node.load) continue;
             auto* p = base + s.param;
             auto& live = temporary.live.emplace_back(Lifetime{p, s.node.param});
-            s.node.load(p, input, s.id);
-            live.count = 1;
+            const auto dims = s.per_element ? s.map : Shape{};
+            s.node.load(p, input, s.id, dims.dims[0], dims.dims[1], live.count);
         }
         input.finish(plan.at("dead_params").get<std::vector<Id>>());
         board.objects.live.reserve(rows.size() + states.size());
@@ -384,8 +497,8 @@ struct Loader {
             if (slot.immutable) continue;
             auto& objects = slot.temporary ? temporary : board.objects;
             auto& live = objects.live.emplace_back(Lifetime{base + slot.offset, slot.type->storage});
-            slot.type->construct(live.data);
-            live.count = 1;
+            for (; live.count < slot.shape.elements(); ++live.count)
+                slot.type->construct(live.data + live.count * live.storage.size);
         }
         for (std::size_t i = 0; i < states.size(); ++i) {
             auto& s = states[i];
@@ -403,7 +516,8 @@ struct Loader {
         }
     }
 
-    Offset arguments(Tables& code, const State& s, std::size_t method, const Json& args) const {
+    Offset arguments(Tables& code, const State& s, std::size_t method, const Json& args,
+                     Shape map) const {
         auto first = narrow(code.args.size());
         const auto& desc = s.node.methods.at(method);
         for (std::size_t j = 0; j < desc.ports.size(); ++j) {
@@ -411,15 +525,42 @@ struct Loader {
             auto& out = code.args.emplace_back();
             if (port.kind == PortKind::param) {
                 out.offset = s.param;
+                if (s.per_element) {
+                    out.dims[0] = 1;
+                    out.dims[1] = map.dims[0];
+                }
                 continue;
             }
             const auto& arg = args.at(j);
+            auto stale = [&](const std::string& reason) {
+                throw std::invalid_argument("node " + std::to_string(s.id) + " (" + std::string(s.node.key.cpp_type) +
+                                            ") " + desc.name + " port " + port.name + ": " + reason +
+                                            "; rebuild the library and registry together");
+            };
+            if (port.length) {
+                const auto& members = array(arg);
+                if (members.size() > UINT32_MAX || !fits(*port.length, members.size())) stale("list length mismatch");
+                auto type = s.node.types[method][j];
+                if (port.dims.empty()) list<Offset>(code, out, members, port, type);
+                else if (port.dims.size() == 1) list<ListTensor<1>>(code, out, members, port, type);
+                else list<ListTensor<2>>(code, out, members, port, type);
+                continue;
+            }
+            bool mapped = map.rank() != 0;
             auto value = address(arg.is_array() ? arg.at(0) : arg);
             if (s.node.types[method][j] != value.type || (port.access == PortAccess::write && value.immutable))
-                throw std::invalid_argument("node " + std::to_string(s.id) + " " + desc.name + " port " +
-                                            port.name + ": value type mismatch");
+                stale("value type mismatch");
             out.offset = value.offset;
             if (arg.is_array()) out.flag_or_count = narrow(number(arg.at(1)));
+            if (mapped && value.shape.rank()) {
+                if (value.shape != map) stale("map shape mismatch");
+                const auto& strides = array(arg.at(2));
+                for (std::size_t k = 0; k < map.rank(); ++k)
+                    if (map.dims[k] > 1) out.dims[k] = narrow(number(strides[k]));
+            } else {
+                if (!fits(port, value.shape)) stale(shape_error(value.shape, port));
+                std::copy_n(value.shape.dims, 2, out.dims);
+            }
         }
         return first;
     }
@@ -433,8 +574,12 @@ struct Loader {
             auto kind = s.node.methods.at(method).kind;
             if (kind != MethodKind::compute && kind != MethodKind::event)
                 throw std::invalid_argument("invalid method");
-            auto first = arguments(code, s, method, row.at(2));
-            code.calls.push_back({s.node.calls[method], s.offset, first, s.ran});
+            auto map = shape(row.at(3));
+            auto fn = s.node.calls[map.rank() != 0][method];
+            if (!fn || (s.node.state.size && map != s.map)) throw std::invalid_argument("invalid node mapping");
+            auto first = arguments(code, s, method, row.at(2), map);
+            auto& op = code.calls.emplace_back(map.call(fn, s.offset, first, s.ran));
+            op.members = narrow(number(row.at(4)));
         }
         for (const auto& row : array(plan.at("copies"))) copy(code, row);
     }
@@ -475,10 +620,10 @@ struct Loader {
             auto index = number(row.at(1));
             const auto& s = states.at(index);
             if (s.node.constant) continue;
-            p::Call op{nullptr, s.offset, 0, -1};
+            auto op = s.map.call(nullptr, s.offset, 0, -1);
             for (std::size_t m = 0; m < s.node.methods.size(); ++m)
                 if (s.node.methods[m].kind == MethodKind::init)
-                    op.first = arguments(code, s, m, records[index].at(2));
+                    op.first = arguments(code, s, m, records[index].at(2), s.map);
             std::size_t count = 0;
             auto& completed = s.node.state.size ? board.objects.live.emplace_back(
                 Lifetime{board.memory.base + s.offset, s.node.state}).count : count;

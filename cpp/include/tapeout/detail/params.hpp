@@ -416,6 +416,11 @@ public:
     Parameters(Parameters&&) = delete;
     Parameters& operator=(Parameters&&) = delete;
 
+    bool per_element(Id id) const {
+        auto it = values_.find(id);
+        return it != values_.end() && it->second.per_element;
+    }
+
     template <class T>
     T take(Id id) {
         auto [value, per_element, path] = pop(id);
