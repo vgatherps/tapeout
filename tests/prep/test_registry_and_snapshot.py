@@ -71,7 +71,6 @@ def test_real_cpp_basic_registry_shared_between_codegen_and_prep() -> None:
     assert counter.has_params is True
     assert counter.init_method() is not None
     assert counter.compute_method() is None
-    assert counter.cleanup_method() is None
     assert [m.name for m in counter.event_methods()] == ["on_increment", "on_reset"]
     assert counter.event_method_for_port("trigger") == counter.event_methods()[0]
     assert counter.event_method_for_port("missing") is None

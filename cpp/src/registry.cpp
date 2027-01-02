@@ -56,6 +56,7 @@ std::string_view method_kind_name(MethodKind kind) {
         case MethodKind::init: return "init";
         case MethodKind::compute: return "compute";
         case MethodKind::event: return "event";
+        case MethodKind::cleanup: return "cleanup";
     }
     return {};
 }

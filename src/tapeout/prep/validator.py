@@ -753,32 +753,19 @@ class _GraphValidator:
         resolved: ResolvedFamilyCall,
     ) -> None:
         """Validate concrete write shapes and record readable outputs and runtime event ports."""
-        write_shapes: dict[str, tuple[int, ...] | None] = {}
-        for method in node_def.methods:
-            for pspec in method.ports:
-                if pspec.access != "write" or pspec.name in write_shapes:
-                    continue
-                if pspec.is_tensor:
-                    write_shapes[pspec.name] = self._validate_tensor_port_decl(
-                        pspec,
-                        resolved_shape=resolved.port_shapes[pspec.name],
-                        value_type=resolved.port_types[pspec.name],
-                        context=f"write port {pspec.name!r} on {node.definition!r}",
-                        node_id=nid,
-                        port=pspec.name,
-                    )
-                else:
-                    write_shapes[pspec.name] = None
-
-        for method in node_def.methods:
-            if method.kind == "cleanup":
-                continue
-            for pspec in method.ports:
-                if pspec.access == "write":
-                    self.node_output_types[(nid, pspec.name)] = ValueTypeInfo(
-                        value_type=resolved.port_types[pspec.name],
-                        shape=write_shapes[pspec.name],
-                    )
+        for name, pspec in node_def.all_write_ports().items():
+            value_type = resolved.port_types[name]
+            shape = None
+            if pspec.is_tensor:
+                shape = self._validate_tensor_port_decl(
+                    pspec,
+                    resolved_shape=resolved.port_shapes[name],
+                    value_type=value_type,
+                    context=f"write port {name!r} on {node.definition!r}",
+                    node_id=nid,
+                    port=name,
+                )
+            self.node_output_types[(nid, name)] = ValueTypeInfo(value_type=value_type, shape=shape)
 
         for method in node_def.methods:
             if method.kind not in ("compute", "event"):

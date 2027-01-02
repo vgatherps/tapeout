@@ -155,6 +155,10 @@ consteval bool verify_method_contract() {
         static_assert(std::is_void_v<typename sig::result>,
                       "tapeout: specialization compute/event method must return void");
     }
+    if constexpr (ExpectedKind == MethodKind::cleanup) {
+        static_assert(std::is_nothrow_invocable_v<decltype(tag::pointer), Node&>,
+                      "tapeout: cleanup is noexcept");
+    }
     static_assert(sig::template matches_ports<ExpectedPorts...>(),
                   "tapeout: specialization method port types/names do not match registry family contract");
     return true;
