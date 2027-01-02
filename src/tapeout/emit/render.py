@@ -45,7 +45,13 @@ type Root = ExternalRef | OutputRef | BufferRef
 
 def _param_matches(t: str, params: ParamsSpec) -> str:
     if params.is_struct:
+        assert params.cpp_type is not None
         return f"std::is_same_v<{t}, {cpp_type(params.cpp_type)}>"
+    if params.item is not None:
+        check = f"tapeout::detail::param_kind<{t}> == tapeout::detail::ParamKind::{params.type}"
+        if params.type == "array":
+            check += f" && std::tuple_size_v<{t}> == {params.length}"
+        return check + " && " + _param_matches(f"{t}::value_type", params.item)
     return f'tapeout::detail::param_scalar<{t}>().name == "{params.type}"'
 
 
@@ -120,6 +126,7 @@ def _render_nttp_literal(spec: NttpParamSpec, val: StructuralValue) -> str:
         fval = field_map[f.name]
         lit = _render_scalar_literal(fval)
         if fval.kind in ("i64", "u64"):
+            assert f.cpp_type is not None
             lit = _render_typed_integer(f.cpp_type, lit)
         inits.append(f".{fname} = {lit}")
     return f"{t}{{{', '.join(inits)}}}"
@@ -177,6 +184,7 @@ class Render:
             base_cpp = cpp_type(node.cpp_type)
             if node.params is not None:
                 for struct in node.params.param_structs():
+                    assert struct.cpp_type is not None
                     self.param_structs.setdefault(cpp_type(struct.cpp_type), struct)
             if node.nttp_params:
                 resolved = bound.resolved_nttp_args[i]
@@ -304,6 +312,7 @@ class Render:
                     struct_arities.add((struct_cpp, len(np_spec.fields)))
                     for f in np_spec.fields:
                         fname = field_name(f.name, f"NTTP struct {np_spec.cpp_type!r}")
+                        assert f.cpp_type is not None
                         expected_field_cpp = _declared_scalar_cpp_type(f.cpp_type)
                         fmsg = f"NTTP struct {np_spec.cpp_type} field {fname} ({f.type}) mismatch"
                         checks.append(

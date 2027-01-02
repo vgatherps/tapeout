@@ -11,6 +11,7 @@ from tapeout.codegen.magic_gen import render_type_methods, resolve_magic_spec
 from tapeout.codegen.magic_spec import MagicSpec, load_magic_spec
 from tapeout.codegen.nodes_gen import add_shape_imports, generate_nodes_code, render_node_block
 from tapeout.codegen.params_gen import (
+    PARAM_PYTHON_TYPE,
     collect_param_structs,
     generate_params_code,
     render_param_struct,
@@ -63,16 +64,15 @@ def generate_bundle(
     stdlib_imports: list[str] = []
     if (
         has_types
-        or param_structs
         or any(
-            node.params is not None
+            (node.params is not None and node.params.type in PARAM_PYTHON_TYPE)
             or any(not np_spec.is_struct for np_spec in ports.explicit_nttp_params)
             or len(ports.outputs) > 1
             for node, ports in resolved
         )
     ):
         stdlib_imports.append("import builtins as _to_b")
-    if param_structs or has_struct_type_nttp:
+    if has_struct_type_nttp:
         stdlib_imports.append("from typing import Any as _to_Any")
     if has_types:
         stdlib_imports.append("from typing import Generic as _to_Generic")

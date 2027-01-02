@@ -99,8 +99,9 @@ struct ParamsDesc {
     std::string cpp_type;
     std::string cpp_header;
     std::string type;
-    std::vector<ParamsDesc> fields;
+    std::vector<ParamsDesc> fields;  // Named struct fields or a container's one unnamed item.
     std::string name{};
+    std::size_t length = 0;
 
     friend bool operator==(const ParamsDesc&, const ParamsDesc&) = default;
 };
@@ -183,15 +184,26 @@ NttpValueDesc to_nttp_value_desc(const T& v) {
 
 template <class T>
 ParamsDesc params_desc(std::string_view name = {}) {
-    constexpr auto scalar = param_scalar<T>();
-    if constexpr (!scalar.name.empty()) {
+    constexpr auto kind = param_kind<T>;
+    if constexpr (kind == ParamKind::scalar) {
+        constexpr auto scalar = param_scalar<T>();
         return {std::string(scalar.cpp_type), {}, std::string(scalar.name), {}, std::string(name)};
-    } else {
+    } else if constexpr (kind == ParamKind::structure) {
         ParamsDesc desc{std::string(CppType<T>::name), std::string(CppType<T>::header), "struct", {}, std::string(name)};
         visit_param_fields<T>([&]<auto... Names, class... Types>(rfl::Literal<Names...>*, rfl::Tuple<Types*...>*) {
             desc.fields.reserve(sizeof...(Types));
             (desc.fields.push_back(params_desc<Types>(Names.string_view())), ...);
         });
+        return desc;
+    } else {
+        ParamsDesc desc{{}, {}, {}, {}, std::string(name)};
+        if constexpr (kind == ParamKind::list) desc.type = "list";
+        if constexpr (kind == ParamKind::optional) desc.type = "optional";
+        if constexpr (kind == ParamKind::array) {
+            desc.type = "array";
+            desc.length = std::tuple_size_v<T>;
+        }
+        desc.fields.push_back(params_desc<typename T::value_type>());
         return desc;
     }
 }

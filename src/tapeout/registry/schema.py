@@ -47,6 +47,8 @@ SUPPORTED_SCHEMA_VERSION = 2
 
 NTTP_SCALAR_TYPES: frozenset[str] = frozenset({"f64", "f32", "i64", "u64", "bool"})
 SCALAR_PARAM_TYPES = NTTP_SCALAR_TYPES | {"string"}
+_PARAM_CONTAINERS = frozenset({"list", "array", "optional"})
+_PARAM_TYPES = SCALAR_PARAM_TYPES | _PARAM_CONTAINERS | {"struct"}
 
 type TypeKind = Literal["builtin", "struct", "opaque"]
 type NttpSource = Literal["explicit", "inferred"]
@@ -244,9 +246,11 @@ class ParamsSpec(BaseModel):
     """Type of a runtime parameter or one of its fields."""
 
     model_config = _SCHEMA_CFG
-    cpp_type: _NonEmptyStr
+    cpp_type: _NonEmptyStr | None = None
     type: _NonEmptyStr
     fields: _OptSeq[ParamFieldSpec] = ()
+    item: ParamsSpec | None = None
+    length: Annotated[int, Field(gt=0)] | None = None
     cpp_header: str | None = None
 
     @property
@@ -255,9 +259,12 @@ class ParamsSpec(BaseModel):
 
     @property
     def python_struct_name(self) -> str:
+        assert self.cpp_type is not None
         return unqualified_cpp_name(self.cpp_type)
 
     def param_structs(self) -> Iterator[ParamsSpec]:
+        if self.item is not None:
+            yield from self.item.param_structs()
         for field in self.fields:
             yield from field.param_structs()
         if self.is_struct:
@@ -272,8 +279,21 @@ class ParamsSpec(BaseModel):
 
     @model_validator(mode="after")
     def _check_params(self) -> ParamsSpec:
-        ctx = f"params {self.cpp_type!r}"
-        _validate_cpp_header(self.cpp_header, context=ctx)
+        ctx = f"params {self.cpp_type or self.type!r}"
+        if (self.type == "array") != (self.length is not None):
+            raise ValueError(f"{ctx}: only arrays require a positive length")
+        if self.type in _PARAM_CONTAINERS:
+            if self.item is None:
+                raise ValueError(f"{ctx} requires an item type")
+            if self.fields or self.cpp_type is not None or self.cpp_header is not None:
+                raise ValueError(f"{ctx} must not declare fields, cpp_type or cpp_header")
+            if self.type == "optional" and self.item.type == "optional":
+                raise ValueError("nested optional parameters cannot distinguish two nulls")
+            return self
+        if self.item is not None:
+            raise ValueError(f"{ctx} must not declare an item type")
+        if self.cpp_type is None:
+            raise ValueError(f"{ctx} requires cpp_type")
         if not self.is_struct:
             if self.type not in SCALAR_PARAM_TYPES:
                 raise ValueError(f"{ctx} has unsupported parameter type {self.type!r}")
@@ -283,6 +303,7 @@ class ParamsSpec(BaseModel):
             if self.cpp_header is not None:
                 raise ValueError(f"{ctx}: scalar params must not declare cpp_header")
             return self
+        _validate_cpp_header(self.cpp_header, context=ctx)
         if not self.fields:
             raise ValueError(f"{ctx} of type 'struct' 'fields' must be a non-empty list")
         seen: set[str] = set()
@@ -302,6 +323,7 @@ class NttpParamSpec(ParamsSpec):
     """Named C++20 non-type template parameter declared on a templated C++ node or value type."""
 
     name: _NonEmptyStr
+    cpp_type: _NonEmptyStr
     source: NttpSource | None = None
 
     @model_validator(mode="after")
@@ -427,7 +449,11 @@ class PortSpec(BaseModel):
                 f"port {self.name!r} has invalid kind {self.kind!r} for access={self.access!r}"
             )
         if self.is_param:
-            if self.type != "struct" and self.type not in SCALAR_PARAM_TYPES:
+            if self.type == "optional":
+                raise ValueError(
+                    f"param port {self.name!r}: put the optional value in a struct field"
+                )
+            if self.type not in _PARAM_TYPES:
                 raise ValueError(
                     f"param port {self.name!r} has unsupported parameter type {self.type!r}"
                 )
@@ -849,15 +875,11 @@ class RegistrySpec(BaseModel):
         params_by_cpp: dict[str, tuple[str, ParamsSpec]] = {}
 
         def _check_param_cpp_agreement(owner: str, pspec: ParamsSpec) -> None:
-            sig = (pspec.type, tuple((f.name, f.type, f.cpp_type) for f in pspec.fields))
+            assert pspec.cpp_type is not None
             prev_entry = params_by_cpp.get(pspec.cpp_type)
             if prev_entry is not None:
                 prev_owner, prev_spec = prev_entry
-                prev_sig = (
-                    prev_spec.type,
-                    tuple((f.name, f.type, f.cpp_type) for f in prev_spec.fields),
-                )
-                if prev_sig != sig:
+                if prev_spec.type != pspec.type or prev_spec.fields != pspec.fields:
                     raise ValueError(
                         f"{prev_owner} and {owner} declare conflicting "
                         f"parameter schemas for C++ type {pspec.cpp_type!r}"
@@ -943,7 +965,7 @@ class RegistrySpec(BaseModel):
                         )
             owner = f"node {node.name!r}"
             if node.params is not None:
-                if not node.params.is_struct:
+                if node.params.type in SCALAR_PARAM_TYPES:
                     _check_param_cpp_agreement(owner, node.params)
                 for struct in node.params.param_structs():
                     _check_param_cpp_agreement(owner, struct)

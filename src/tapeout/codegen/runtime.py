@@ -6,10 +6,11 @@ import math
 from collections.abc import Callable, Hashable, Mapping
 from collections.abc import Sequence as Sequence
 from types import MappingProxyType
+from typing import Annotated as Annotated
 from typing import Any, Protocol, cast
 
 import numpy as np
-from pydantic import BaseModel
+from pydantic import AfterValidator, BaseModel, BeforeValidator, TypeAdapter, ValidationInfo
 
 from tapeout.ir.graph import Graph, resolve_graph
 from tapeout.ir.nodes import EventTensorSpec as EventTensorSpec
@@ -87,7 +88,7 @@ def map_call[D: tuple[int, ...]](
     outputs: MappingProxyType[str, ValueType] | tuple[str, ...],
     *ports: tuple[str, Scalar[Any] | Tensor[Any, D, Any], type[Any], bool],
     nttp: tuple[tuple[str, Any, str | type[Any]], ...] = (),
-    param: tuple[str, Any, str | type[Any]] | None = None,
+    param: tuple[str, Any, str | type[Any] | TypeAdapter[Hashable]] | None = None,
 ) -> tuple[Graph, int, D]:
     """Validate against the scalar definition, then wire one call at the common shape."""
     node, type_contracts = contracts
@@ -339,8 +340,50 @@ def validate_scalar_param(name: str, value: Any, param_type: str) -> Any:
             raise ValueError(f"unsupported scalar param type {param_type!r}")
 
 
-def validate_param(name: str, value: Any, expected: str | type[Any]) -> Hashable:
-    """Strictly validate a scalar or Pydantic BaseModel runtime param."""
+def _leaf(validate: Callable[..., object]) -> BeforeValidator:
+    def check(value: Any, info: ValidationInfo) -> object:
+        return validate(info.field_name or info.context, value, as_value_error=True)
+
+    return BeforeValidator(check)
+
+
+def _sequence(value: Any) -> Any:
+    # Keep inner array shapes and NumPy scalar types for their own validators.
+    return list(value) if isinstance(value, np.ndarray) and value.ndim else value
+
+
+F64 = Annotated[float, _leaf(validate_f64)]
+F32 = Annotated[float, _leaf(validate_f32)]
+I64 = Annotated[int, _leaf(validate_i64)]
+U64 = Annotated[int, _leaf(validate_u64)]
+BOOL = Annotated[bool, _leaf(validate_bool)]
+STRING = Annotated[str, _leaf(validate_str)]
+SEQUENCE = BeforeValidator(_sequence)
+TUPLE = AfterValidator(tuple)
+
+
+def length(n: int) -> AfterValidator:
+    def check(value: Sequence[Any]) -> Sequence[Any]:
+        if len(value) != n:
+            raise ValueError(f"expected {n} elements, got {len(value)}")
+        return value
+
+    return AfterValidator(check)
+
+
+def param_adapter(annotation: Any) -> TypeAdapter[Hashable]:
+    return TypeAdapter(annotation)
+
+
+def validate_param(
+    name: str, value: Any, expected: str | type[Any] | TypeAdapter[Hashable]
+) -> Hashable:
+    """Validate a scalar, container or generated model before recording a call."""
+    if isinstance(expected, TypeAdapter):
+        try:
+            return expected.validate_python(value, context=name)
+        except ValueError as error:
+            raise ValueError(f"param {name!r}: {error}") from error
     if isinstance(expected, str):
         validated: Hashable = validate_scalar_param(name, value, expected)
         return validated

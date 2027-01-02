@@ -55,8 +55,8 @@ void check_params(std::string& error, const std::string& node, const ParamsDesc&
     if (params.type == "struct") {
         check_spelling(error, "Parameters of node", node, params.cpp_type, false);
         check_header(error, "Parameters of node", node, params.cpp_header);
-        for (const auto& field : params.fields) check_params(error, node, field);
     }
+    for (const auto& field : params.fields) check_params(error, node, field);
 }
 
 std::string_view method_kind_name(MethodKind kind) {
@@ -109,13 +109,21 @@ Json to_tagged_json(const NttpValueDesc& val) {
 }
 
 Json to_json(const ParamsDesc& params) {
-    Json obj = params.name.empty() ? Json{{"cpp_type", params.cpp_type}, {"type", params.type}}
-                                   : Json{{"name", params.name}, {"type", params.type}, {"cpp_type", params.cpp_type}};
+    Json obj = Json::object();
+    if (!params.name.empty()) {
+        obj["name"] = params.name;
+        obj["type"] = params.type;
+    }
+    if (!params.cpp_type.empty()) obj["cpp_type"] = params.cpp_type;
+    if (params.name.empty()) obj["type"] = params.type;
     if (params.type == "struct") {
         obj["cpp_header"] = params.cpp_header;
         Json fields = Json::array();
         for (const auto& field : params.fields) fields.push_back(to_json(field));
         obj["fields"] = std::move(fields);
+    } else if (!params.fields.empty()) {
+        obj["item"] = to_json(params.fields.front());
+        if (params.type == "array") obj["length"] = params.length;
     }
     return obj;
 }

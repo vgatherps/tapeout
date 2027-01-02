@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 from tapeout import Graph
@@ -25,6 +26,7 @@ def registry(tmp_path_factory: pytest.TempPathFactory) -> RegistrySpec:
 #include <iostream>
 
 tapeout::Register<tapeout_test::Clamp> clamp{};
+tapeout::Register<tapeout_test::Piecewise> piecewise{};
 
 int main() { return tapeout::dump_registry(std::cout, std::cerr); }
 """)
@@ -42,13 +44,22 @@ def _graph(m: Any) -> Graph:
         x = m.F64.external("x")
         cfg = m.ClampConfig(band={"lo": -1, "hi": 3}, gain=m.string(scale=2), label="test")
         g.add_output("clamped", m.Clamp(x=x, cfg=cfg))
+        segments = [m.Segment(range=np.array([0, 5])), {"range": [5, 10], "cap": 6}]
+        g.add_output("piecewise", m.Piecewise(x=x, segments=segments))
     return g
 
 
 @pytest.fixture(scope="module")
-def board(tmp_path_factory: pytest.TempPathFactory, registry: RegistrySpec) -> tuple[Server, str]:
+def m(tmp_path_factory: pytest.TempPathFactory, registry: RegistrySpec) -> Any:
+    return _bindings(tmp_path_factory.mktemp("bindings"), registry)
+
+
+@pytest.fixture(scope="module")
+def board(
+    tmp_path_factory: pytest.TempPathFactory, registry: RegistrySpec, m: Any
+) -> tuple[Server, str]:
     directory = tmp_path_factory.mktemp("board")
-    graph = _graph(_bindings(directory, registry))
+    graph = _graph(m)
     saved = load_graph_json(graph.to_json())
     server = build_server(directory, compile_board(saved, registry, require_contracts=True))
     return server, export_params_json(graph)
@@ -79,6 +90,38 @@ def test_bad_nested_param_names_path(
     with pytest.raises(subprocess.CalledProcessError) as exc:
         server.exchange([], params=json.dumps(records))
     assert f"node {records[0]['node_id']}.{error}" in exc.value.stderr
+
+
+def test_container_params_reach_node(board: tuple[Server, str], m: Any) -> None:
+    server, params = board
+    with server.start(params) as b:
+        b.set(x=4)
+        b.call()
+        assert b.get("piecewise") == 4
+        b.set(x=9)
+        b.call()
+        assert b.get("piecewise") == 6
+
+    records = json.loads(params)
+    pieces = records[1]["value"]
+    del pieces[0]["cap"]
+    with server.start(json.dumps(records)) as b:
+        b.set(x=4)
+        b.call()
+        assert b.get("piecewise") == 4
+
+    pieces[1]["range"] = [5]
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        server.exchange([], params=json.dumps(records))
+    assert f"node {records[1]['node_id']}[1].range: expected 2 elements, got 1" in exc.value.stderr
+    with pytest.raises(ValueError, match="range"):
+        m.Segment(range="12")
+    with pytest.raises(ValueError, match="expected 2 elements, got 1"):
+        m.Segment(range=[1])
+    timestamps = np.array([0, 5], dtype="datetime64[ns]")
+    for values in (list(timestamps), timestamps):
+        with pytest.raises(ValueError, match="expected float"):
+            m.Segment(range=values)
 
 
 def test_stale_nested_field_type_fails_build(tmp_path: Path, registry: RegistrySpec) -> None:

@@ -12,7 +12,9 @@ A graph records only the declarations it uses, including nested field types. If 
 
 Keep methods in declaration order: their positions select the registered C++ function pointers. Only static `init` can take a parameter. An event method can omit `event_port` because its sole `event_payload` or `event_tensor_payload` input identifies the trigger. Methods may share ordinary ports, but only one method may write an `ephemeral` output.
 
-Pass a generated model for a struct parameter. Nested fields accept a model or a dictionary: `ClampConfig(band={"lo": 0, "hi": 1}, scale=2)`. See the [parameter tests](../../../tests/emit/test_params_board.py).
+Pass a generated model for a struct parameter. In type-checked code, use models for nested fields too, as in `ClampConfig(band=Band(lo=0, hi=1), scale=2)`. At runtime, nested fields also accept dictionaries.
+
+For `std::vector` or `std::array` parameters, pass a list or tuple. NumPy arrays also work at runtime, but type checkers expect a sequence. The model stores a tuple. For example, `Segment(range=[0, 5])` has `range == (0, 5)` and `cap is None` because `cap` is optional. A fixed array needs exactly the declared number of elements. See the [parameter tests](../../../tests/emit/test_params_board.py).
 
 Generated factories take `Tensor1D[T]` for vectors and `Tensor2D[T]` for matrices. A tensor `EventOut` returns `Tensor1D[T, Event]` or `Tensor2D[T, Event]`. Pass it directly to an event input to run the handler when the output fires. You can also pass an external or use `RollingTensor(x=data.trigger_like(tick), window=100)` to sample `data` when `tick` fires. The factory infers the template argument `n` from `data` and passes `window` to `init` at board creation. See the [tensor registry tests](../../../tests/emit/test_tensor_registry.py).
 

@@ -1,6 +1,6 @@
 #include <tapeout/node_rules.hpp>
 
-#include <array>
+#include <utility>
 
 namespace cf {
 
@@ -12,7 +12,7 @@ struct PairStruct {
 #ifdef TAPEOUT_CF_CONTROL
 using Pair = PairStruct;
 #else
-using Pair = std::array<double, 2>;
+using Pair = std::pair<double, double>;
 #endif
 
 }  // namespace cf

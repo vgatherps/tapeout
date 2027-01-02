@@ -164,31 +164,44 @@ constexpr auto visit_param_fields(F f) {
     return f(static_cast<rfl::field_names_t<T>*>(nullptr), static_cast<rfl::internal::ptr_tuple_t<T>*>(nullptr));
 }
 
-template <class T>
+template <class T, class... Parents>
 consteval bool check_param_type() {
-    constexpr bool scalar = !param_scalar<T>().name.empty();
-    // Tuple-like bindings do not name members. Required references cannot be reflected by aggregate initialization.
-    constexpr bool supported = scalar || (std::is_class_v<T> && std::is_aggregate_v<T> && requires { T{}; } &&
-                                          !requires { std::tuple_size<T>::value; });
-    static_assert(supported, "tapeout: a parameter must be a supported scalar or aggregate struct");
-    // C++ designated initializers can only name direct members.
-    constexpr bool has_base = requires { T{rfl::internal::cpp20::any_base<T>(0)}; };
-    static_assert(!has_base, "tapeout: parameter structs cannot have bases");
-    if constexpr (!supported || scalar || has_base) {
-        return scalar;
-    } else if constexpr (!check_cpp_type<T>()) {
+    constexpr auto kind = param_kind<T>;
+    if constexpr (kind == ParamKind::scalar) {
+        return true;
+    } else if constexpr (kind != ParamKind::structure) {
+        using Item = typename T::value_type;
+        if constexpr (kind == ParamKind::array) {
+            static_assert(std::tuple_size_v<T> > 0, "tapeout: a parameter array must have at least one element");
+        } else if constexpr (kind == ParamKind::optional) {
+            static_assert(sizeof...(Parents) > 0,
+                          "tapeout: a Param cannot be std::optional; put the optional value in a struct field");
+            static_assert(param_kind<Item> != ParamKind::optional,
+                          "tapeout: nested optional parameters cannot distinguish two nulls");
+        }
+        return check_param_type<Item, Parents..., T>();
+    } else if constexpr ((std::is_same_v<T, Parents> || ...)) {
+        static_assert(!(std::is_same_v<T, Parents> || ...), "tapeout: recursive parameter structs are not supported");
         return false;
     } else {
-        constexpr bool short_name_ok = !is_python_keyword(unqualified(CppType<T>::name));
-        static_assert(short_name_ok, "tapeout: a param struct's short name is not a Python keyword");
-        return short_name_ok && visit_param_fields<T>([]<auto... Names, class... Types>(
+        // Tuple-like bindings do not name members. Designated initializers can only name direct members.
+        constexpr bool supported = std::is_class_v<T> && std::is_aggregate_v<T> && requires { T{}; } &&
+                                   !requires { std::tuple_size<T>::value; };
+        static_assert(supported, "tapeout: unsupported runtime parameter type");
+        constexpr bool has_base = requires { T{rfl::internal::cpp20::any_base<T>(0)}; };
+        static_assert(!has_base, "tapeout: parameter structs cannot have bases");
+        if constexpr (!supported || has_base) return false;
+        else if constexpr (!check_cpp_type<T>()) return false;
+        else return visit_param_fields<T>([]<auto... Names, class... Types>(
             rfl::Literal<Names...>*, rfl::Tuple<Types*...>*) {
+            static_assert(!is_python_keyword(unqualified(CppType<T>::name)),
+                          "tapeout: a param struct's short name is not a Python keyword");
             static_assert(sizeof...(Types) > 0, "tapeout: a param struct has at least one field");
             static_assert((is_identifier(Names.string_view()) && ...),
                           "tapeout: every field of a param struct is named by an ASCII identifier");
             static_assert((!is_python_keyword(Names.string_view()) && ...),
                           "tapeout: node short names, port names and param field names are not Python keywords");
-            constexpr bool valid = (check_param_type<Types>() && ...);
+            constexpr bool valid = (check_param_type<Types, Parents..., T>() && ...);
             static_assert(valid, "tapeout: every field of a parameter struct must be a parameter type");
             return valid;
         });
