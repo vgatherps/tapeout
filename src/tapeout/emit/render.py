@@ -23,7 +23,7 @@ from tapeout.emit.bindings import (
     Ref,
     check_board,
 )
-from tapeout.emit.program import lower_program
+from tapeout.emit.program import Arg, lower_program
 from tapeout.emit.storage import Chunk, plan_storage
 from tapeout.ir.refs import ExternalRef, OutputRef
 from tapeout.registry import (
@@ -258,7 +258,8 @@ class Render:
         self.slow = frozenset(i for i, e in enumerate(spec.entries.values()) if e.slow)
         self.layout = plan_storage(
             [e.plan for e in spec.entries.values()], bound.access,
-            bound.candidates if reuse else {}, force_slots=self.slow,
+            bound.candidates if reuse else {r: bound.types[r] for r in bound.loop_locals},
+            force_slots=self.slow,
         )
         self.cleanups = {
             i: method for i, node in bound.nodes.items()
@@ -278,6 +279,8 @@ class Render:
             # The thunk sees only an offset, even when a handler reads a projected field.
             for call in self.program.calls:
                 for arg in call.args:
+                    if not isinstance(arg, Arg):
+                        continue
                     ref = arg.ref
                     if ref.fields:
                         projections[bound.types[ref.base], ref.fields] = bound.type_of(ref)
@@ -519,7 +522,7 @@ class Render:
         }
         if self.program:
             addresses = chain(
-                (arg for call in self.program.calls for arg in call.args),
+                (arg for call in self.program.calls for arg in call.args if isinstance(arg, Arg)),
                 (copy.source for copy in self.program.copies),
             )
             addressed.update(
@@ -687,8 +690,9 @@ class Render:
     def _packing(self, name: str, slots: Iterable[tuple[OutputRef, int]]) -> list[str]:
         cells: dict[int, set[tuple[str, str]]] = {}
         for root, index in slots:
-            t = self._slot_type(root)
-            align = _tensor_alignment(t) if root in self.bound.buffers else f"alignof({t})"
+            tensor = root in self.bound.buffers and root not in self.bound.loop_locals
+            t = self._slot_type(root) if tensor else self.cpp[root]
+            align = _tensor_alignment(t) if tensor else f"alignof({t})"
             cells.setdefault(index, set()).add((t, align))
 
         lines = [f"struct {name} {{"]

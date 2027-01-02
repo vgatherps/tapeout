@@ -148,8 +148,8 @@ def test_local_scratch_alignment_and_disjoint_reuse(
             assert(value(h.output("scratch")) == 65 * 5 + 1);
         }
         {
-            assert(lookup("local").board_bytes < lookup("dedicated").board_bytes);
-            assert(lookup("local").scratch_bytes == 0);
+            if (!slow_groups) assert(lookup("local").board_bytes < lookup("dedicated").board_bytes);
+            assert(lookup("local").scratch_bytes == (slow_groups ? 4 * sizeof(double) : 0));
             for (auto name : {"dedicated", "local"}) {
                 Host h(lookup(name));
                 write(h, "x", 4);
@@ -159,9 +159,10 @@ def test_local_scratch_alignment_and_disjoint_reuse(
         }
         {
             Host h(lookup("threshold"));
-            // The two lifetimes overlap, so this only fits when the 64-element tensor is local.
+            // The two lifetimes overlap. Only compiled groups keep the smaller tensor local.
             struct alignas(32) Scratch { double large[65]; };
-            assert(h.api.scratch_bytes == sizeof(Scratch));
+            auto small = slow_groups ? 64 * sizeof(double) : 0;
+            assert(h.api.scratch_bytes == sizeof(Scratch) + small);
             write(h, "x", 65);
             h.run();
             assert(value(h.output("sum64")) == 2 * 64 * 65);
@@ -170,14 +171,16 @@ def test_local_scratch_alignment_and_disjoint_reuse(
         {
             Host h(lookup("struct_scratch"));
             // The double input and Point2D output overlap in MakePoints.
-            assert(h.api.scratch_bytes == 2 * sizeof(tapeout_test::Point2D));
+            struct alignas(32) Both { double x[2]; alignas(32) tapeout_test::Point2D points[2]; };
+            assert(h.api.scratch_bytes ==
+                   (slow_groups ? sizeof(Both) : 2 * sizeof(tapeout_test::Point2D)));
             write(h, "x", 2);
             h.run();
             assert(value(h.output("total")) == 10);
         }
         {
             Host h(lookup("int_local"));
-            assert(h.api.scratch_bytes == 0);
+            assert(h.api.scratch_bytes == (slow_groups ? 2 * sizeof(std::int64_t) : 0));
             write(h, "x", 2);
             h.run();
             assert(value(h.output("total")) == 3);
@@ -246,7 +249,7 @@ def test_group_lifetime_views_and_million_elements(
         for (auto [name, split] :
              {std::pair{"views_local", false}, std::pair{"views_split", true}}) {
             Host h(lookup(name));
-            assert(split ? h.api.scratch_bytes > 0 : h.api.scratch_bytes == 0);
+            assert((split || slow_groups) ? h.api.scratch_bytes > 0 : h.api.scratch_bytes == 0);
             write(h, "a", 5);
             write(h, "b", 5, 10);
             write(h, "c", 5, 20);

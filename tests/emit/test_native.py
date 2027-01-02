@@ -85,8 +85,8 @@ void Step::compute(tapeout::EphemeralOut<Payload, "output"> out) {
 #include <step.hpp>
 void* run(void*) {
     Host b(lookup("board"));
-    assert(b.api.scratch_bytes == 0);
-    assert(b.api.board_bytes < 2 * sizeof(Payload));
+    assert(b.api.scratch_bytes == (slow_groups ? sizeof(Payload) : 0));
+    assert(b.api.board_bytes < 2 * sizeof(Payload) + b.api.scratch_bytes);
     assert(Step::constructed == 5001);
     auto last = static_cast<const Payload*>(b.output("last").data);
     assert(last->step == 5001);

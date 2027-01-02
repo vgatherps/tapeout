@@ -76,7 +76,7 @@ For outputs with a [shape function](../codegen/README.md#tensor-output-shapes), 
 
 ## Execution and storage
 
-For a `BoardSpec`, set `slow=True` on an `Entry` to run that group from the tables in `slow.cpp` instead of generating chunk functions. Slow groups support scalar methods, events and copies. Tensor ports, `ListIn`, mapped nodes and `map_expr` need compiled groups. See the [mixed board tests](../../../tests/emit/test_slow.py).
+For a `BoardSpec`, set `slow=True` on an `Entry` to run that group from the tables in `slow.cpp` instead of generating chunk functions. Slow groups use the same tensor views and `ListIn` tables as compiled groups. A `map_expr` runs all its methods for one element before moving to the next, using one scalar scratch slot for each loop-local value. See the [mixed board tests](../../../tests/emit/test_slow.py).
 
 The sorter counts work across event frames and marks chunk boundaries with `CutContinuation`. [`plan_storage`](storage.py) keeps a frame that fits in one chunk as an `if` block. The group function tests longer frames and calls chunks in order, passing the board pointer to each one. Neither cuts nor event nesting add stack frames. Every writer of a flag must precede its first test. `chunks_per_tu` changes file grouping only.
 

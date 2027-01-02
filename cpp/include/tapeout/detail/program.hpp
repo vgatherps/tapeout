@@ -26,8 +26,12 @@ struct Arg {
     const void* list = nullptr;
 };
 
+struct Index {
+    std::uint32_t row, col;
+};
+
 struct Call {
-    void (*invoke)(const Memory&, const Call&, const Arg*);
+    void (*invoke)(const Memory&, const Call&, const Arg*, Index);
     std::uint32_t state, first;
     std::int32_t ran;
     std::uint32_t shape[2]{};
@@ -63,38 +67,60 @@ T* object(std::byte* address) {
     return std::launder(reinterpret_cast<T*>(address));
 }
 
-template <class P>
-P port(const Memory& memory, const Arg& arg) {
+template <bool Mapped, class P>
+P port(const Memory& memory, const Arg& arg, Index at) {
     using Info = port_traits<P>;
     using T = typename Info::value;
-    auto* address = memory.base + arg.offset;
-    if constexpr (Info::ephemeral) {
-        // Only scratch changes type. A board value must survive a throw before the write.
-        if (arg.flag_or_count) return P{*::new (address) T};
-    }
-    if constexpr (Info::kind == PortKind::event) {
-        return P{*object<T>(address), memory.flags[arg.flag_or_count]};
+    if constexpr (requires { Info::length; }) {
+        using Entry = typename TensorTraits<T>::list_entry;
+        return P{memory.base, std::span<const Entry, Info::length>{static_cast<const Entry*>(arg.list), arg.dims[0]}};
     } else {
-        return P{*object<T>(address)};
+        using Element = typename Info::element;
+        auto* address = memory.base + arg.offset;
+        if constexpr (Info::ephemeral) {
+            // Start the scratch array once. Board values must survive a throw partway through a map.
+            if (arg.flag_or_count && !at.row && !at.col) ::new (address) Element[arg.flag_or_count];
+        }
+        auto* data = object<Element>(address);
+        if constexpr (Info::kind == PortKind::event_tensor) {
+            return tensor_port<P, T>(data, arg.dims, memory.flags[arg.flag_or_count]);
+        } else if constexpr (Tensor<T>) {
+            return tensor_port<P, T>(data, arg.dims);
+        } else if constexpr (Info::kind == PortKind::event) {
+            return P{*data, memory.flags[arg.flag_or_count]};
+        } else {
+            if constexpr (Mapped) data += at.row * arg.dims[0] + at.col * arg.dims[1];
+            return P{*data};
+        }
     }
 }
 
-template <class Tag, class... P>
-void call(const Memory& memory, const Call& op, const Arg* args) {
-    [&]<std::size_t... I>(std::index_sequence<I...>) {
+template <bool Mapped, class Tag, class... P>
+void call(const Memory& memory, const Call& op, const Arg* args, Index at) {
+    auto invoke = [&]<std::size_t... I>(Index index, std::index_sequence<I...>) {
         if constexpr (std::is_member_function_pointer_v<decltype(Tag::pointer)>) {
             auto* node = object<typename Tag::owner>(memory.base + op.state);
-            (node->*Tag::pointer)(port<P>(memory, args[op.first + I])...);
+            if constexpr (Mapped) node += index.col * op.shape[0] + index.row;
+            (node->*Tag::pointer)(port<Mapped, P>(memory, args[op.first + I], index)...);
         } else {
-            (void)Tag::pointer(port<P>(memory, args[op.first + I])...);
+            (void)Tag::pointer(port<Mapped, P>(memory, args[op.first + I], index)...);
         }
-    }(std::index_sequence_for<P...>{});
+    };
+    if constexpr (Mapped) {
+        if (op.members == 1) {
+            for (std::uint32_t col = 0; col < op.shape[1]; ++col)
+                for (std::uint32_t row = 0; row < op.shape[0]; ++row)
+                    invoke({row, col}, std::index_sequence_for<P...>{});
+            return;
+        }
+    }
+    invoke(at, std::index_sequence_for<P...>{});
 }
 
-template <class Node, std::size_t Index>
+template <class Node, std::size_t Index, bool Mapped>
 constexpr auto thunk() {
     using Tag = std::tuple_element_t<Index, typename methods_tuple<typename Node::tapeout_methods>::type>;
-    return []<class... P>(PortList<P...>) { return &call<Tag, P...>; }(ports_of<Tag>{});
+    return []<class... P>(PortList<P...>) { return &call<Mapped, Tag, P...>; }(ports_of<Tag>{});
 }
 
 template <class T>
@@ -129,7 +155,15 @@ inline void run(const Memory& memory, std::span<const Step> steps, const Call* c
                 memory.ran_summary[word / 64] |= std::uint64_t{1} << (word % 64);
                 memory.ran[word] |= std::uint64_t{1} << (op.ran % 64);
             }
-            op.invoke(memory, op, args);
+            if (op.members == 1) {
+                op.invoke(memory, op, args, {});
+            } else {
+                // map_expr admits only stateless compute methods, with no cleanup.
+                for (std::uint32_t col = 0; col < op.shape[1]; ++col)
+                    for (std::uint32_t row = 0; row < op.shape[0]; ++row)
+                        for (const auto& member : std::span(&op, op.members))
+                            member.invoke(memory, member, args, {row, col});
+            }
             break;
         }
         }

@@ -3,10 +3,12 @@
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from random import Random
+from types import ModuleType
 
 import pytest
 
-from tapeout import Graph
+from tapeout import Graph, Scalar, Value, map_expr
 from tapeout.compile import export_params_json, lower_board
 from tapeout.emit import (
     BoardSpec,
@@ -36,19 +38,31 @@ from tests.emit.server import BoardError, build_server
 from tests.emit.test_execution import _with_point_writer
 from tests.emit.test_structural_constants_emit import _dump_header
 
+pytestmark = pytest.mark.usefixtures("explicit_groups")
+
 
 @pytest.fixture(scope="module")
 def registry(tmp_path_factory: pytest.TempPathFactory) -> RegistrySpec:
     return load_registry_schema(dump_registry(tmp_path_factory.mktemp("slow"), """
         #include <nodes/basic.hpp>
         #include <nodes/cleanup.hpp>
+        #include <nodes/mapped.hpp>
+        #include <nodes/lists.hpp>
         #include <nodes/tensors.hpp>
         #include <tapeout/registry.hpp>
         #include <iostream>
         tapeout::Register<tapeout_test::TickVolume> volume{};
         tapeout::Register<tapeout_test::ThresholdAlert> alert{};
         tapeout::Register<tapeout_test::Counter> counter{};
+        tapeout::Register<tapeout_test::Add> add{};
+        tapeout::Register<tapeout_test::ScratchCount> scratch{};
+        tapeout::Register<tapeout_test::RejectNegative> check{};
         tapeout::Register<tapeout_test::ReverseThree> reverse{};
+        tapeout::Register<tapeout_test::SumTensors> sum_tensors{};
+        tapeout::Register<tapeout_test::MakeBook> make_book{};
+        tapeout::Register<tapeout_test::MidPrice> mid{};
+        tapeout::Register<tapeout_test::Quote> quote{};
+        tapeout::Register<tapeout_test::CornerDifference> difference{};
         int main() { return tapeout::dump_registry(std::cout, std::cerr); }
     """))
 
@@ -261,11 +275,130 @@ def test_many_groups_share_one_runner(tmp_path: Path) -> None:
     """, board=files)
 
 
-def test_unsupported_port_names_group_and_node(tmp_path: Path, registry: RegistrySpec) -> None:
-    nodes = generate_and_load(tmp_path, registry)
+def test_fused_throw_stops_at_current_element(tmp_path: Path, registry: RegistrySpec) -> None:
+    m = generate_and_load(tmp_path, registry)
+
+    def checked(a: Scalar[Value], b: Scalar[Value]) -> tuple[Scalar[Value], Scalar[Value]]:
+        local = m.Add(a=a, b=b)
+        doubled = m.Add(a=local, b=local)
+        return doubled, m.RejectNegative(doubled)
+
     with Graph() as graph:
-        graph.add_output("y", nodes.ReverseThree(nodes.F64.external_tensor("x", (3,))))
+        x = m.F64.external_tensor("x", (3, 2))
+        y = m.F64.external_tensor("y", (2, 1))
+        before, after = map_expr(checked, x.T, y)
+        graph.add_output("before", before)
+        graph.add_output("after", after)
+        graph.add_output("count", m.ScratchCount.map(x=x))
+        # The scalar book reuses the loop-local book's slot, including its field offsets.
+        mids = map_expr(lambda a: m.MidPrice(m.MakeBook(a)), x[:, 0])
+        book = m.MakeBook(mids[0])
+        graph.add_output("prices", m.Add(a=book.bid.price, b=book.ask.price))
+        graph.add_trigger_group("check", [x, y])
     spec = lower_board(graph, registry)
-    spec = replace(spec, entries={"reverse": replace(spec.entries["all"], slow=True)})
-    with pytest.raises(ValueError, match=r"slow group 'reverse'.*ReverseThree.*tensor port"):
-        emit_board(registry, spec)
+    check = replace(spec.entries["check"], slow=True)
+    mixed = replace(spec, entries={**spec.entries, "check": check})
+    compile_cpp(tmp_path, """
+        #include <host.hpp>
+        #include <nodes/structs.hpp>
+        #include <algorithm>
+        int main() {
+            Host h(lookup("board"));
+            assert(h.api.scratch_bytes == sizeof(double) + sizeof(tapeout_test::BBO));
+            auto x = h.input("x"), y = h.input("y");
+            double xs[] = {1, 2, 3, 4, 5, 6}, ys[] = {10, 20};
+            std::copy_n(xs, 6, static_cast<double*>(x.data));
+            std::copy_n(ys, 2, static_cast<double*>(y.data));
+            x.mark(); y.mark(); h.run();
+            double bad[] = {7, 8, 9, -50, 11, 12};
+            x.finish_cleanup();
+            std::copy_n(bad, 6, static_cast<double*>(x.data));
+            x.mark();
+            expect_runtime_error([&] { h.run("check"); }, "negative element");
+            double before[] = {34, -60, 24, 50, 26, 52};
+            double after[] = {34, 48, 24, 50, 26, 52};
+            auto data = [&](auto name) { return static_cast<const double*>(h.output(name).data); };
+            assert(std::equal(before, before + 6, data("before")));
+            assert(std::equal(after, after + 6, data("after")));
+            x.finish_cleanup();
+            xs[0] = 8;
+            std::copy_n(xs, 6, static_cast<double*>(x.data));
+            x.mark(); h.run("check"); h.run("check");
+            assert(value(h.output("prices")) == 20);
+            auto* count = data("count");
+            for (int i = 0; i < 6; ++i) assert(count[i] == 1);
+        }
+    """, board=emit_board(registry, mixed, shared=False))
+
+
+def _random_graph(m: ModuleType, rng: Random) -> Graph:
+    with Graph() as graph:
+        buy = m.F64.external("buy")
+        sell = m.F64.external("sell")
+        x = m.F64.external_tensor("x", (3, 2))
+        tick = m.Unit.external("tick")
+        volume = m.TickVolume(buy=buy, sell=sell)
+        counts = m.Counter.map(trigger=tick, new_value=x, initial=rng.randrange(10))
+        total = m.SumTensors([m.ReverseThree(x[:, 0]), counts[:, 1]])
+        values = [buy, sell, volume, counts[rng.randrange(3), rng.randrange(2)], total]
+        for _ in range(rng.randint(2, 8)):
+            values.append(m.Add(a=values[-1], b=rng.choice(values)))
+        graph.add_output("sum", values[-1])
+        graph.add_output("volume", volume)
+        graph.add_output("alert", m.ThresholdAlert(value=values[-1], threshold=sell).alert)
+        book = m.Quote(price=sell).book
+        graph.add_output("book", book)
+        graph.add_output("difference", m.CornerDifference(book))
+        graph.add_output("grid", map_expr(
+            lambda a, b: m.Add(a=m.Add(a=a, b=b), b=a), counts.T, rng.choice(values)
+        ))
+        for i, external in enumerate((buy, sell, x, tick)):
+            graph.add_trigger_group(f"g{i}", [external])
+        graph.add_trigger_group("pair", rng.sample([buy, sell, x, tick], 2))
+    return graph
+
+
+def _compare_random(tmp_path: Path, registry: RegistrySpec, m: ModuleType, seed: int) -> None:
+    rng = Random(seed)
+    graph = _random_graph(m, rng)
+    spec = lower_board(graph, registry)
+    names = list(spec.entries)
+    slow = rng.sample(names, rng.randrange(1, len(names)))
+    mixed = replace(spec, entries={
+        name: replace(e, slow=name in slow) for name, e in spec.entries.items()
+    })
+    commands: list[Mapping[str, object]] = [
+        {"cmd": "set_external", "name": "buy", "value": -1},
+        {"cmd": "call_group_main_only", "name": "g0"},
+        {"cmd": "get_output", "name": "volume"},
+        {"cmd": "set_external", "name": "x", "value": rng.sample(range(30), 6)},
+        {"cmd": "set_external", "name": "sell", "value": 1},
+        {"cmd": "call"},
+    ]
+    for _ in range(30):
+        for name in rng.sample(["buy", "sell", "tick", "x"], rng.randrange(4)):
+            value: object = rng.randint(-3, 9)
+            if name == "tick":
+                value = None
+            elif name == "x":
+                value = rng.sample(range(30), 6)
+            commands.append({"cmd": "set_external", "name": name, "value": value})
+        cmd = rng.choice(("call_group", "call_group_main_only"))
+        commands.append({"cmd": cmd, "name": rng.choice(names)})
+        commands.extend({"cmd": "get_output", "name": name} for name in ("grid", "sum", "volume"))
+        commands.append({"cmd": "get_event", "name": "alert"})
+        commands.append({"cmd": "get_event", "name": "book"})
+        commands.append({"cmd": "get_output", "name": "difference"})
+        if rng.randrange(3) == 0:
+            commands.append({"cmd": "call_cleanup"})
+    params = export_params_json(graph)
+    expected = build_server(tmp_path, emit_board(registry, spec)).exchange(commands, params)
+    assert expected[1].get("message") == "negative trade"
+    other = tmp_path / "mixed"
+    other.mkdir()
+    assert build_server(other, emit_board(registry, mixed)).exchange(commands, params) == expected
+
+
+@pytest.mark.parametrize("seed", [13, 31, 79])
+def test_random_mixed_groups(tmp_path: Path, registry: RegistrySpec, seed: int) -> None:
+    _compare_random(tmp_path, registry, generate_and_load(tmp_path, registry), seed)

@@ -1,15 +1,16 @@
 """Mapped scalar calls, from graph IR through a native board."""
 
+from __future__ import annotations
+
 import json
 import random
 from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
-from typing import Any
 
 import pytest
 
-from tapeout import Scalar, Tensor, map_expr
+from tapeout import Scalar, Tensor, Tensor1D, map_expr
 from tapeout.compile import compile_board, export_params_json, lower_board
 from tapeout.emit import Copy, Method, Ref
 from tapeout.emit.bindings import check_board
@@ -102,13 +103,15 @@ def mapped_expr_board(
         pair = m.Interleaved(input=s)
         return m.Add(a=pair.doubled, b=s), pair.negated, s
 
-    def broadcast_signal(a: Scalar, b: Scalar, c: Scalar) -> Any:
+    def broadcast_signal(a: Scalar, b: Scalar, c: Scalar) -> Scalar:
         first = m.Add(a=a, b=a)
         column = m.Add(a=b, b=b)
-        return m.Add(a=m.Add(a=first, b=column), b=c)
+        result: Scalar = m.Add(a=m.Add(a=first, b=column), b=c)
+        return result
 
-    def combine(a: Scalar, b: Scalar) -> Any:
-        return m.Add(a=m.Add(a=a, b=a), b=b)
+    def combine(a: Scalar, b: Scalar) -> Scalar:
+        result: Scalar = m.Add(a=m.Add(a=a, b=a), b=b)
+        return result
 
     with Graph() as g:
         # 1. Partial updates and escaping outputs
@@ -147,8 +150,9 @@ def mapped_expr_board(
 
 
 def test_map_expr_rejects_state_without_adding_nodes(m: ModuleType) -> None:
-    def stateful(a: Scalar) -> Any:
-        return m.CountComputes(x=m.Add(a=a, b=a))
+    def stateful(a: Scalar) -> Scalar:
+        result: Scalar = m.CountComputes(x=m.Add(a=a, b=a))
+        return result
 
     with Graph() as g:
         x = m.F64.external_tensor("x", (3,))
@@ -157,11 +161,12 @@ def test_map_expr_rejects_state_without_adding_nodes(m: ModuleType) -> None:
         assert g.node_count == 0
 
 
-def test_map_expr_needs_no_scratch(
+def test_map_expr_keeps_only_scalar_temporaries(
     tmp_path: Path, registry: RegistrySpec, m: ModuleType
 ) -> None:
-    def signal(a: Scalar, b: Scalar) -> Any:
-        return m.Add(a=m.Add(a=a, b=b), b=m.Add(a=b, b=b))
+    def signal(a: Scalar, b: Scalar) -> Scalar:
+        result: Scalar = m.Add(a=m.Add(a=a, b=b), b=m.Add(a=b, b=b))
+        return result
 
     with Graph() as g:
         x = m.F64.external_tensor("x", (4096,))
@@ -171,7 +176,7 @@ def test_map_expr_needs_no_scratch(
         tmp_path,
         """
         Host h(lookup("board"));
-        assert(h.api.scratch_bytes == 0);
+        assert(h.api.scratch_bytes == (slow_groups ? 2 * sizeof(double) : 0));
         assert(h.api.board_bytes < 4 * 4096 * sizeof(double));
         write(h, "x", 4096);
         write(h, "y", 4096, 10);
@@ -220,11 +225,11 @@ def test_map_expr_reader_events_match_separate_maps(registry: RegistrySpec, m: M
     def events(seed: int, fused: bool) -> dict[tuple[str, Method | Copy], EventId | None]:
         rng = random.Random(seed)
 
-        def pair(a: Any, b: Any) -> tuple[Any, ...]:
+        def pair[E: Scalar](a: Tensor1D[E], b: Tensor1D[E]) -> tuple[Tensor1D[E], ...]:
             add = m.Add if fused else m.Add.map
             chained = rng.choice((True, False))
 
-            def compute(x: Any, y: Any) -> tuple[Any, Any]:
+            def compute[T: Scalar | Tensor1D[Scalar]](x: T, y: T) -> tuple[T, T]:
                 first = add(a=x, b=x)
                 return first, add(a=first if chained else y, b=y)
 
@@ -541,7 +546,8 @@ def test_mapped_ephemeral_chain_at_local_and_scratch_sizes(
         for (auto [name, n] : {std::pair{"b64", 64}, std::pair{"b65", 65}}) {
             Host h(lookup(name));
             struct alignas(32) Scratch65 { double data[65]; };
-            assert(h.api.scratch_bytes == (n <= 64 ? 0 : sizeof(Scratch65)));
+            auto small = slow_groups ? 64 * sizeof(double) : 0;
+            assert(h.api.scratch_bytes == (n <= 64 ? small : sizeof(Scratch65)));
             write(h, "x", n);
             h.run();
             auto y = static_cast<const double*>(h.output("y").data);

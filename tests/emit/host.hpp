@@ -9,6 +9,12 @@
 #include <stdexcept>
 #include <string_view>
 
+#ifdef TAPEOUT_TEST_SLOW
+inline constexpr bool slow_groups = true;
+#else
+inline constexpr bool slow_groups = false;
+#endif
+
 inline const tapeout::abi::Descriptor& lookup(std::string_view name) {
     for (const auto* desc : tapeout_boards_v4) {
         if (desc->name == name) return *desc;
