@@ -9,7 +9,6 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <new>
 #include <optional>
 #include <span>
@@ -438,11 +437,7 @@ public:
 // Storage may be uninitialized. Every invocation that returns normally must set, emplace or invalidate
 // the entire output exactly once. Never read prior contents or retain a port or storage reference.
 template <class T, detail::FixedString Name>
-class
-#if __has_cpp_attribute(clang::trivial_abi)
-    [[clang::trivial_abi]]
-#endif
-    EphemeralOut {
+class EphemeralOut {
     static_assert(detail::check_port_name<Name>());
     static_assert(ValueType<T>,
                   "tapeout: a port value type needs a ValueSpec specialization (see tapeout::ValueType in value.hpp)");
@@ -457,11 +452,6 @@ public:
     explicit EphemeralOut(U& storage) noexcept : ptr_(__builtin_addressof(storage)) {}
     EphemeralOut(const EphemeralOut&) = delete;
     EphemeralOut& operator=(const EphemeralOut&) = delete;
-#ifndef NDEBUG
-    ~EphemeralOut() {
-        assert((ptr_ == nullptr || std::uncaught_exceptions() > 0) && "EphemeralOut must be set or invalidated");
-    }
-#endif
 
     void set(const T& v) noexcept { write(v); }
     void invalidate() noexcept { write(Value<T>::invalid()); }
@@ -473,7 +463,7 @@ public:
     }
 
 private:
-    // Deleting every copy and move constructor would force indirect passing even with trivial_abi.
+    // A trivial move lets the compiler pass the port in a register.
     EphemeralOut(EphemeralOut&&) = default;
 
     T& write(const T& value) noexcept {
