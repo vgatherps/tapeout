@@ -261,6 +261,8 @@ def _dispatch(render: Render, entry: int) -> list[str]:
 
 def _groups(render: Render) -> list[str]:
     cleanup = [
+        *(f"TAPEOUT_CHUNK void cleanup_{w}(Board*) noexcept;"
+          for w in range(len(render.cleanup_words))),
         "static void cleanup(void* ptr) noexcept {",
         "    auto* b = static_cast<Board*>(ptr);",
         "    switch (b->pending) {",
@@ -296,7 +298,23 @@ def _groups(render: Render) -> list[str]:
             ]
         )
         groups.append(f"    {{{_literal(name)}}},")
-    cleanup.extend(["    default: return;", "    }", "    b->pending = -1;", "}"])
+    cleanup.extend(["    default: return;", "    }"])
+    if render.cleanup_words:
+        cleanup.extend([
+            "    static constexpr void (*words[])(Board*) noexcept = {",
+            *(f"        cleanup_{w}," for w in range(len(render.cleanup_words))),
+            "    };",
+            "    for (std::size_t i = 0; i < std::size(b->ran_summary); ++i) {",
+            "        auto bits = b->ran_summary[i];",
+            "        if (!bits) continue;",
+            "        b->ran_summary[i] = 0;",
+            "        do {",
+            "            words[64 * i + std::countr_zero(bits)](b);",
+            "            bits &= bits - 1;",
+            "        } while (bits);",
+            "    }",
+        ])
+    cleanup.extend(["    b->pending = -1;", "}"])
     return [
         *cleanup,
         *funcs,
@@ -324,6 +342,7 @@ def abi_files(render: Render, name: str, ns: str, shared: bool) -> dict[str, str
         "#include <tapeout/detail/board_error.hpp>",
         "#include <tapeout/detail/chunk.hpp>",
         "#include <algorithm>",
+        *(["#include <bit>"] if render.cleanup_words else []),
         "#include <iterator>",
         "#include <memory>",
         "#include <typeinfo>",

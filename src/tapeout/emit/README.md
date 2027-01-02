@@ -56,7 +56,7 @@ With Apple Clang and AddressSanitizer, compile shared objects with `-fsanitize-a
 
 Bind handles once. `input`, `output` and `group` return all-null handles for a null board or an out-of-range index. `cleanup` and group handles require a live board. If you use the descriptor directly, pass the address of a `char*` to `create`, bind `auto group = descriptor.group(board, i)`, call `group.run(group.target)` and release error messages from `create` and `run` with that descriptor's `free_error` before unloading. `tapeout::Board` does this for you and throws `std::runtime_error`.
 
-Call `input.finish_cleanup()` before writing to `input.data`, then call `input.mark()` and run a group. Read outputs and event flags before cleanup. The next mark or group also finishes pending cleanup. If a group throws, its flags are still pending and state changes are not rolled back. Do not run an instance concurrently or retain its handles after destruction. Destroy all instances before unloading.
+Call `input.finish_cleanup()` before writing to `input.data`, then call `input.mark()` and run a group. Read outputs and event flags before cleanup. Cleanup calls the [cleanup method](../../../CONTRIBUTING.md#cleanup) of each node that ran in that group. The next mark or group also finishes pending cleanup. If a group throws, its flags are still pending and state changes are not rolled back. Do not run an instance concurrently or retain its handles after destruction. Destroy all instances before unloading.
 
 Use `board.output_buffer<double>("square").values()` to read an `F64` tensor or contiguous slice in column-major order. A one-element slice still uses `output_buffer`; `output<double>` reads a scalar element. For a tensor event, bind `auto bar = board.event_buffer<double>("bar")`. Read `bar.fired()` before cleanup. `bar.values()` keeps the latest values after cleanup. The [tensor board tests](../../../tests/emit/test_tensor_board.py) also show how to sample a slice on a separate trigger.
 
@@ -77,6 +77,8 @@ One method owns each `EphemeralOut`. For a scalar, call `set`, `emplace` or `inv
 The board stores tensor elements and mapped node states in typed arrays. It constructs each element in place, so values and states need not be movable. Compiler-owned tensor buffers of 32 bytes or more start on at least a 32-byte boundary. Don't assume that alignment inside a node: a slice or matrix column can start partway through a buffer, so Eigen maps remain unaligned.
 
 The board places values and node states in order of first use, visiting named groups in declaration order before `all`. Each call visits its inputs, state and outputs in that order. Nodes still initialize in construction order and are destroyed in reverse. Flags follow the first named group that clears them. Cleanup clears consecutive flags together and leaves other groups' pending marks alone.
+
+A node with a [cleanup method](../../../CONTRIBUTING.md#cleanup) runs it once per update, even if several handlers ran. Cleanup skips idle nodes. `chunks_per_tu` also limits how many groups of 64 cleanup methods share a source file. See the [cleanup tests](../../../tests/emit/test_cleanup_board.py).
 
 For scratch, the compiler chooses the smaller of mixed and type-grouped layouts. Construction uses separate heap storage. Use `reuse=False` for comparison.
 

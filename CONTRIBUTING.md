@@ -83,6 +83,22 @@ in a separate `.cpp` so a board can link those methods without pulling in the re
 the registration constructors. Link the whole node library into the dump program.
 See [custom values](cpp/tests/nodes/structs.hpp) and [Registry and Python bindings](src/tapeout/codegen/README.md).
 
+### Cleanup
+
+Use `cleanup` to reset state shared by handlers during one update. For example,
+[TickVolume](cpp/tests/nodes/cleanup.hpp) adds buys and sells to the same total and resets
+it with `void cleanup() noexcept { total = 0.0; }`. List the method with
+`TAPEOUT_METHOD(cleanup, TickVolume, cleanup)`. A node can have one such method. It must
+be a non-static `noexcept` member that returns `void` and takes no arguments.
+
+The board calls it once if any `compute` or `event` method on that node ran, even if a
+method threw. This happens when the board clears event flags, before the next input write
+or group call, or when you call `board.cleanup()`. For a mapped node, cleanup runs on
+every element. The board also calls cleanup at the end of construction for nodes whose
+`compute` ran during initial propagation. It doesn't call cleanup at destruction.
+
+Cleanup can't change outputs. To signal that a value belongs to this update, use `EventOut`.
+
 ### Tensor ports
 
 Use `Vector<T, N>` or `Matrix<T, Rows, Cols>` inside `In`, `Out`, `EventIn` or `EventOut`.

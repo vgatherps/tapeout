@@ -548,8 +548,6 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
         resolved_nttp_by_inst[i] = MappingProxyType(resolved_nttp)
         recorded = recorded_output_shapes(nodes[i], instance.output_shapes)
         for method in nodes[i].methods:
-            if method.kind == "cleanup":
-                raise ValueError(f"native boards do not support cleanup methods on {nodes[i].name}")
             for port in method.ports:
                 if port.is_tensor and port.dims is None:
                     raise ValueError(f"unsupported native port {port.name!r}: {port.kind}")
