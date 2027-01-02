@@ -1,11 +1,11 @@
-"""Run a scalar operator once, then map the calls that depend on tensor operands."""
+"""Tensor operators and the mapped loops for scalar operators."""
 
 from __future__ import annotations
 
 import operator
 from collections.abc import Callable
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar, cast, overload
 
 import numpy as np
 
@@ -85,6 +85,10 @@ if TYPE_CHECKING:
         def __gt__(self, rhs: X, /) -> R: ...
     class _Ge[X, R](Protocol):
         def __ge__(self, rhs: X, /) -> R: ...
+
+    class _MatMul[R: Scalar[Value]](Protocol):
+        @staticmethod
+        def _to_tensor_matmul(lhs: Any, rhs: Any, /) -> Tensor[R, tuple[int, int]]: ...
 
     type _Operand[X, D] = Elementwise[X, D] | X
 
@@ -191,6 +195,80 @@ class Elementwise(Generic[E, S]):
 
     def __ge__(self: Elementwise[_Ge[X, R], D], rhs: _Operand[X, D]) -> Tensor[R, D]:
         return _apply(">=", operator.ge, self, rhs)
+
+    @overload
+    def __matmul__(
+        self: Elementwise[_MatMul[R], tuple[int, int]],
+        rhs: Elementwise[_MatMul[R], tuple[int, int]],
+    ) -> Tensor[R, tuple[int, int]]: ...
+
+    @overload
+    def __matmul__(
+        self: Elementwise[_MatMul[R], tuple[int, int]], rhs: Elementwise[_MatMul[R], tuple[int]]
+    ) -> Tensor[R, tuple[int]]: ...
+
+    @overload
+    def __matmul__(
+        self: Elementwise[_MatMul[R], tuple[int]], rhs: Elementwise[_MatMul[R], tuple[int, int]]
+    ) -> Tensor[R, tuple[int]]: ...
+
+    @overload
+    def __matmul__(
+        self: Elementwise[_MatMul[R], tuple[int]], rhs: Elementwise[_MatMul[R], tuple[int]]
+    ) -> R: ...
+
+    def __matmul__(self, rhs: object) -> Any:
+        return _matmul(cast("Tensor[Any, Any]", self), rhs)
+
+
+def _matmul(lhs: Tensor[Any, Any], rhs: object) -> Any:
+    from tapeout.types.tensor import Tensor
+
+    if not isinstance(rhs, Tensor):
+        return NotImplemented
+    ensure_same_graph(lhs, rhs)
+    elem = lhs.element_type
+    value_type = lhs.element_value_type
+    if rhs.element_type is not elem or value_type != rhs.element_value_type:
+        raise TypeError(
+            f"operator @: element types {value_type.format_display()} and "
+            f"{rhs.element_value_type.format_display()} must match"
+        )
+    handler = getattr(elem, "_to_tensor_matmul", None)
+    if handler is None:
+        raise TypeError(f"operator @ isn't defined for {value_type.format_display()} tensors")
+    if lhs.shape[-1] != rhs.shape[0]:
+        raise ValueError(f"operator @: shapes {lhs.shape} and {rhs.shape} don't align")
+
+    a = lhs.unsqueeze(0) if lhs.ndim == 1 else Tensor(_data=lhs._data)
+    b = rhs.unsqueeze(1) if rhs.ndim == 1 else Tensor(_data=rhs._data)
+    with lhs.graph:
+        out = handler(a, b)
+    shape = (a.shape[0], b.shape[1])
+    if (
+        not isinstance(out, Tensor) or out.graph is not lhs.graph or out.is_event
+        or out.element_type is not elem or out.element_value_type != value_type
+        or out.shape != shape
+    ):
+        name = value_type.format_display()
+        if isinstance(out, Tensor):
+            actual = f"{out.element_value_type.format_display()} tensor of shape {out.shape}"
+            if out.is_event:
+                actual += " with an event trigger"
+            if out.graph is not lhs.graph:
+                actual += " from another Graph"
+        else:
+            actual = "NotImplemented" if out is NotImplemented else type(out).__name__
+        raise TypeError(
+            f"operator @ on {name} tensors {lhs.shape} and {rhs.shape}: the handler returned "
+            f"{actual}; expected {name} tensor of shape {shape}"
+        )
+    if lhs.ndim == rhs.ndim == 2:
+        return out
+    result = out[0, 0] if lhs.ndim == rhs.ndim == 1 else out.squeeze()
+    for tag in out.get_tags():
+        result.tag(tag)
+    return result
 
 
 def _apply(symbol: str, op: Callable[..., object], *args: object) -> Tensor[Any, Any]:

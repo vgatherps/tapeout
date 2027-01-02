@@ -219,6 +219,7 @@ def test_every_operator_runs_its_own_function(monkeypatch: pytest.MonkeyPatch) -
             assert getattr(operator, f"__{name}__")(t).ref == node.map(t).ref, name
 
 
+
 def test_parameters_and_template_arguments_are_kept(monkeypatch: pytest.MonkeyPatch) -> None:
     registry = _rich_registry_dict()
     registry["nodes"].append({
@@ -241,7 +242,11 @@ def test_parameters_and_template_arguments_are_kept(monkeypatch: pytest.MonkeyPa
 
     m = _bindings(
         _family_registry_payload(),
-        MagicSpec(types={"Vec": (unary_op("__neg__", "element_ops:roll"),)}), monkeypatch,
+        MagicSpec(
+            types={"Vec": (unary_op("__neg__", "element_ops:roll"),)},
+            tensors={"Vec": {"__matmul__": "element_ops:matmul"}},
+        ),
+        monkeypatch,
     )
     m.roll = lambda v: m.RollingVector(x=v, window=4)
     with Graph():
@@ -250,9 +255,59 @@ def test_parameters_and_template_arguments_are_kept(monkeypatch: pytest.MonkeyPa
         assert rolled.ref == m.RollingVector.map(x=v, window=4).ref
         assert rolled.element_value_type == v.element_value_type
 
+        other = m.Vec.external_tensor("other", (2, 2), n=4)
+        m.matmul = lambda a, b: other
+        with pytest.raises(TypeError, match="returned Vec<n=4>.*expected Vec<n=3>"):
+            _ = v @ v
+
 
 def _state(g: Graph) -> object:
     return dict(g.nodes), g.contracts, dict(g._output_types)
+
+
+def test_matmul_handler_can_return_either_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = MagicSpec(tensors={"F64": {"__matmul__": "element_ops:matmul"}})
+    m = _bindings(_rich_registry_dict(), spec, monkeypatch)
+    with Graph():
+        a = m.F64.external_tensor("a", (2, 2))
+        eye = m.F64.external_tensor("eye", (2, 2))
+        m.matmul = lambda x, y: y if x.spec == eye.spec else x
+        for result in (a @ eye, eye @ a.trigger_like(eye)):
+            assert result.spec == a.spec and not result.is_event
+
+
+def test_matmul_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = MagicSpec(tensors={"F64": {"__matmul__": "element_ops:matmul"}})
+    m = _bindings(_rich_registry_dict(), spec, monkeypatch)
+    with Graph() as g:
+        a = m.F64.external_tensor("a", (2, 3))
+        b = m.F64.external_tensor("b", (3, 2))
+        v = m.F64.external_tensor("v", (3,))
+        f32 = m.F32.external_tensor("f32", (3,))
+        price = m.Price.external_tensor("price", (3,))
+    before = _state(g)
+    with pytest.raises(ValueError, match=r"operator @: shapes \(2, 3\) and \(2, 3\) don't align"):
+        _ = a @ a
+    with pytest.raises(TypeError, match="operator @: element types F64 and F32 must match"):
+        _ = a @ f32
+    with pytest.raises(TypeError, match="operator @ isn't defined for trading::Price tensors"):
+        _ = price @ price
+    with pytest.raises(TypeError):
+        _ = np.ones(2) @ a
+    with pytest.raises(TypeError):
+        _ = a @ np.ones(3)
+    m.matmul = lambda x, y: x
+    with pytest.raises(TypeError, match=r"shape \(2, 3\).*expected F64 tensor of shape \(2, 2\)"):
+        _ = a @ b
+    assert _state(g) == before
+
+    m.matmul = lambda x, y: y
+    with pytest.raises(TypeError, match=r"shape \(3, 1\).*expected F64 tensor of shape \(2, 1\)"):
+        _ = a @ v
+    m.matmul = lambda x, y: m.MatMul(a=x, b=y).trigger_like(m.Unit.external("tick"))
+    with pytest.raises(TypeError, match="event trigger"):
+        _ = v @ v
+    assert active_graph() is None
 
 
 @pytest.mark.parametrize("ambient", [True, False])
