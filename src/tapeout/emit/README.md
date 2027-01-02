@@ -41,6 +41,8 @@ Register `tapeout::RuntimeConstantF32` or `tapeout::RuntimeConstantF64` from `<t
 
 Use `value` for one shared parameter, even if the value is an array. For a mapped node, use `values` instead to set each element separately. Match the result shape after broadcasting: `{"node_id":9,"values":[[1,2,3],[4,5,6]]}` initializes a 2-by-3 map. You can switch between shared and per-element values without rebuilding. See [parameter loading](../../../cpp/README.md) for optional fields and fixed arrays.
 
+Name parameters you intend to [edit by name](../prep/README.md#runtime-parameter-identity) before compiling. `.unique_name("limit")` adds the selector to `create.cpp`, so adding or changing a name requires a rebuild.
+
 ### Manual builds
 
 Use the same compiler, target and include roots for the whole bundle and any out-of-line methods. Use `-std=c++20 -fPIC -fvisibility=hidden -fvisibility-inlines-hidden -fno-lto`. For [reorderable float math](../../../CONTRIBUTING.md#reorderable-float-math), add `-fno-signed-zeros` with Clang or `-fopenmp-simd -DTAPEOUT_OPENMP_SIMD` with GCC. Add the Tapeout, node and nlohmann/json include roots with `-I`. Generated sibling headers use quoted includes. Compile `create.cpp` at `-O0` and all other sources at `-O2`, including `init.cpp` so its copies of node methods are optimized too. The chunk files can compile in parallel. `chunks_per_tu` defaults to 16. See the [supported compilers](../../../CONTRIBUTING.md#build-and-test).

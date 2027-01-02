@@ -10,7 +10,7 @@ import pytest
 
 from tapeout import Graph, Tensor, per_element
 from tapeout.codegen import generate_bundle
-from tapeout.compile import compile_board, export_params_json
+from tapeout.compile import compile_board, export_params, export_params_json
 from tapeout.prep import load_graph_json
 from tapeout.registry import RegistrySpec, load_registry_schema
 from tests.emit import _compile_init_expect_failure, dump_registry
@@ -47,17 +47,18 @@ def _graph(m: Any) -> Graph:
     with Graph() as g:
         x = m.F64.external("x")
         cfg = m.ClampConfig(band={"lo": -1, "hi": 3}, gain=m.string(scale=2), label="test")
-        g.add_output("clamped", m.Clamp(x=x, cfg=cfg))
+        g.add_output("clamped", m.Clamp(x=x, cfg=cfg).unique_name("clamp"))
         segments = [m.Segment(range=np.array([0, 5])), {"range": [5, 10], "cap": 6}]
         g.add_output("piecewise", m.Piecewise(x=x, segments=segments))
         v = m.F64.external_tensor("v", (3,))
         g.add_output("product", m.MatVec(x=v, weights=np.array([[1, 2, 3], [4, 5, 6]])))
         tick = m.Unit.external("tick")
         counts = m.Counter.map(trigger=tick, new_value=v, initial=per_element([2, 4, 6]))
-        g.add_output("counts", counts)
+        g.add_output("counts", counts.unique_name("win"))
         resets = m.F64.external_tensor("resets", (2, 3))
         initial = per_element(np.array([[1, 2, 3], [4, 5, 6]]))
-        g.add_output("grid", m.Counter.map(trigger=tick, new_value=resets, initial=initial))
+        grid = m.Counter.map(trigger=tick, new_value=resets, initial=initial)
+        g.add_output("grid", grid.unique_name("grid"))
         g.add_output("signed", m.SignedValue.map(x=v, negate=per_element([True, False, True])))
     return g
 
@@ -102,7 +103,7 @@ def test_bad_nested_param_names_path(
     records[0]["value"]["band"] = band
     with pytest.raises(subprocess.CalledProcessError) as exc:
         server.exchange([], params=json.dumps(records))
-    assert f"node {records[0]['node_id']}.{error}" in exc.value.stderr
+    assert f"clamp.{error}" in exc.value.stderr
 
 
 def test_container_params_reach_node(board: tuple[Server, str], m: Any) -> None:
@@ -170,19 +171,11 @@ def test_per_element_initial_values(board: tuple[Server, str]) -> None:
         assert b.get("signed") == [-1, 2, -3]
 
 
-def test_mapped_board_accepts_shared_or_per_element_file(board: tuple[Server, str]) -> None:
+def test_mapped_board_rejects_wrong_number_of_values(board: tuple[Server, str]) -> None:
     server, params = board
     records = json.loads(params)
-    counts = records[3]
-    del counts["values"]
-    counts["value"] = 10
-    with server.start(json.dumps(records)) as b:
-        assert b.get("counts") == [10, 10, 10]
-    del counts["value"]
-    counts["values"] = [1, 3, 5]
-    with server.start(json.dumps(records)) as b:
-        assert b.get("counts") == [1, 3, 5]
-    counts["values"] = [1, 3]
+    win = next(r for r in records if r.get("unique_name") == "win")
+    win["values"] = [1, 3]
     with pytest.raises(subprocess.CalledProcessError) as exc:
         server.exchange([], params=json.dumps(records))
     assert "expected 3 per-element values, got 2" in exc.value.stderr
@@ -197,6 +190,28 @@ def test_per_element_shape_mismatch_names_node(m: Any) -> None:
         with pytest.raises(ValueError, match=error):
             m.Counter.map(trigger=tick, new_value=reset, initial=per_element([1, 2]))
         assert reset.is_lazy
+
+
+def test_edit_named_params_and_reload(board: tuple[Server, str], m: Any) -> None:
+    server, _ = board
+    records = export_params(_graph(m))
+    params = {r["unique_name"]: r for r in records if "unique_name" in r}
+    params["clamp"]["value"]["band"]["hi"] = 5
+    win = params["win"]
+    del win["values"]
+    win["value"] = 8
+    with server.start(json.dumps(records)) as b:
+        assert b.get("counts") == [8, 8, 8]
+    del win["value"]
+    win["values"] = [3, 11, 7]
+    params["grid"]["values"] = [[2, 4, 6], [1, 3, 5]]
+    with server.start(json.dumps(records)) as b:
+        assert b.get("counts") == [3, 11, 7]
+        assert b.get("grid") == [2, 1, 4, 3, 6, 5]
+        b.set(x=9)
+        b.call()
+        assert b.get("clamped") == 10
+        assert b.get("piecewise") == 6
 
 
 def test_stale_nested_field_type_fails_build(tmp_path: Path, registry: RegistrySpec) -> None:

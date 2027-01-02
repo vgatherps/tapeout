@@ -1,4 +1,4 @@
-"""Runtime assignments use original graph IDs, independent of value and liveness."""
+"""Runtime assignments keep their names or original graph IDs through pruning."""
 
 from __future__ import annotations
 
@@ -77,8 +77,8 @@ def test_parameter_aliases_survive_pruning_with_original_ids(tmp_path: Path) -> 
     wire = load_graph_json(graph.to_json())
     assert export_params_json(graph) == export_params_json(wire)
     assert json.loads(export_params_json(graph)) == [
-        {"node_id": 0, "value": {"value": 3.0}},
-        {"node_id": 2, "value": {"value": 3.0}},
+        {"unique_name": "removed", "value": {"value": 3.0}},
+        {"unique_name": "also_kept", "value": {"value": 3.0}},
     ]
     for original in (graph, wire):
         live = prepare_graph(original, registry).validated.snapshot
@@ -86,7 +86,9 @@ def test_parameter_aliases_survive_pruning_with_original_ids(tmp_path: Path) -> 
         assert live.dead_params == {0}
         assert live.unique_names[0] == ("removed",)
         assert set(live.unique_names[2]) == {"also_kept", "kept"}
-        assert json.loads(export_params_json(live)) == [{"node_id": 2, "value": {"value": 3.0}}]
+        assert json.loads(export_params_json(live)) == [
+            {"unique_name": "also_kept", "value": {"value": 3.0}}
+        ]
 
     conflicting = graph.to_dict()
     conflicting["nodes"][2]["unique_names"] = ["removed"]

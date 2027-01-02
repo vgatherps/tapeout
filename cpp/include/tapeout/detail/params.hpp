@@ -373,13 +373,14 @@ class Parameters {
     struct Record {
         const json_dom::Value& value;
         bool per_element;
+        std::string path;
     };
 
 public:
     using Name = std::pair<std::string_view, Id>;
 
     Parameters(const char* data, std::size_t size, std::span<const Name> names)
-        : records_(json_dom::parse(data, size, "parameter")) {
+        : records_(json_dom::parse(data, size, "parameter")), names_(names) {
         if (!records_.is_array()) throw std::invalid_argument("expected parameter array");
         for (const auto& record_val : std::get<json_dom::Array>(records_.data)) {
             constexpr auto error = "expected one parameter selector and value or values";
@@ -390,8 +391,10 @@ public:
             if (per_element) val_it = record.find("values");
             if (record.size() != 2 || val_it == record.end()) throw std::invalid_argument(error);
             Id id;
+            std::string path;
             if (auto id_it = record.find("node_id"); id_it != record.end()) {
                 id = ParamReader<Id>::read(id_it->second, "node_id");
+                path = "node " + std::to_string(id);
             } else if (auto name_it = record.find("unique_name"); name_it != record.end()) {
                 if (!name_it->second.is_string())
                     throw std::invalid_argument("unique_name must be a string");
@@ -400,10 +403,11 @@ public:
                 if (it == names.end() || it->first != name)
                     throw std::invalid_argument("unknown parameter name: " + name);
                 id = it->second;
+                path = name;
             } else {
                 throw std::invalid_argument(error);
             }
-            if (!values_.emplace(id, Record{val_it->second, per_element}).second)
+            if (!values_.emplace(id, Record{val_it->second, per_element, std::move(path)}).second)
                 throw std::invalid_argument("duplicate parameter for node " + std::to_string(id));
         }
     }
@@ -414,16 +418,14 @@ public:
 
     template <class T>
     T take(Id id) {
-        const auto path = "node " + std::to_string(id);
-        auto [value, per_element] = pop(id, path);
+        auto [value, per_element, path] = pop(id);
         if (per_element) throw std::invalid_argument(path + ": per-element values need a mapped node");
         return ParamReader<T>::read(value, path);
     }
 
     template <class T>
     std::vector<T> take_mapped(Id id, std::size_t rows, std::size_t cols = 0) {
-        const auto path = "node " + std::to_string(id);
-        auto [value, per_element] = pop(id, path);
+        auto [value, per_element, path] = pop(id);
         if (!per_element) {
             std::vector<T> shared;
             shared.push_back(ParamReader<T>::read(value, path));
@@ -453,15 +455,19 @@ public:
     }
 
 private:
-    Record pop(Id id, const std::string& path) {
-        auto it = values_.find(id);
-        if (it == values_.end()) throw std::invalid_argument("missing parameter for " + path);
-        const auto record = it->second;
-        values_.erase(it);
-        return record;
+    Record pop(Id id) {
+        auto entry = values_.extract(id);
+        if (entry.empty()) {
+            const auto node = "node " + std::to_string(id);
+            const auto it = std::ranges::find(names_, id, &Name::second);
+            if (it == names_.end()) throw std::invalid_argument("missing parameter for " + node);
+            throw std::invalid_argument("missing parameter \"" + std::string(it->first) + "\" (" + node + ")");
+        }
+        return std::move(entry.mapped());
     }
 
     json_dom::Value records_;
+    std::span<const Name> names_;
     std::map<Id, Record> values_;
 };
 

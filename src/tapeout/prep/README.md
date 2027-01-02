@@ -125,7 +125,24 @@ Unlike Breadboard, Tapeout keeps two calls to a parameterized node distinct even
 
 `GraphSnapshot` accepts sparse node IDs. Both `nodes` keys and eliminated parameter IDs in `dead_params` must be integers from `0` through `2**64 - 1` to match the C++ parameter selectors. Booleans and other invalid IDs raise `GraphLoadError`.
 
-Use [`tapeout.compile.export_params_json(graph)`](../compile/params.py) for the JSON passed to `create`. A graph or wire snapshot includes all assignments. `export_params_json(prepared.validated.snapshot)` omits eliminated owners without renumbering surviving nodes. See the [runtime parameter tests](../../../tests/prep/test_runtime_params.py).
+Use [`tapeout.compile.export_params_json(graph)`](../compile/params.py) for the JSON passed to `create`. A graph or wire snapshot includes all assignments. `export_params_json(prepared.validated.snapshot)` omits eliminated owners without renumbering surviving nodes. Each record uses the first `unique_name` in sorted order, or `node_id` if unnamed. See the [runtime parameter tests](../../../tests/prep/test_runtime_params.py).
+
+Records with `node_id` are valid only for the graph they were exported from.
+To edit parameters by name, give the nodes a `.unique_name("mix")` or `.unique_name("win")` before compiling.
+
+```python
+import json
+
+from tapeout.compile import export_params
+
+records = export_params(graph)  # or json.load(file)
+params = {r["unique_name"]: r for r in records if "unique_name" in r}
+params["mix"]["value"]["cap"] = 3.5
+params["win"]["values"][1] = 11
+params_json = json.dumps(records)
+```
+
+A mapped node uses `value` for a shared parameter or `values` for separate values per element. The board checks the values at load.
 
 ## Live vs. Wire `NodeCall.params` Handling
 
