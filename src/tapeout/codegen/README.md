@@ -53,7 +53,9 @@ with Graph() as g:
     g.add_output("doubled", pair.doubled)
 ```
 
-Tensor inputs must have the same rank. Each axis needs the same size or size 1. A size-1 axis repeats without copying data. For example, shapes `(3, 1)` and `(1, 4)` give a `(3, 4)` output. A node with several outputs returns a handle you can import for annotations, here `InterleavedMappedOutputs`. Scalar inputs, runtime parameters and template arguments are shared. In the example, every price gets the same offset.
+Tensor inputs must have the same rank. Each axis needs the same size or size 1. A size-1 axis repeats without copying data. For example, shapes `(3, 1)` and `(1, 4)` give a `(3, 4)` output. A node with several outputs returns a handle you can import for annotations, here `InterleavedMappedOutputs`. Scalar inputs and template arguments are shared. In the example, every price gets the same offset.
+
+Runtime parameters are shared by default, even when the parameter itself is a list. To give three counters different starting values, use `Counter.map(trigger=tick, new_value=resets, initial=tapeout.per_element([5, 10, 20]))`. The values must match the result shape after broadcasting. For a matrix, pass rows or a 2D NumPy array.
 
 Each element has its own state. A tensor event fires once for the whole tensor and runs the handler for each element in order. A scalar event runs every handler instance with the same payload. The graph still contains just one node per `.map()` call. See the [board test](../../../tests/compile/test_compile_board.py).
 

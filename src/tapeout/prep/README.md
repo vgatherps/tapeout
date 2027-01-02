@@ -135,3 +135,5 @@ construction and runtime C++ `nlohmann::json` loading).
 - **Live snapshots (`snapshot_from_graph`)** preserve typed, hashable `NodeCall.params`.
 - **Wire snapshots (`load_graph_json` / `load_graph_dict`)** decode JSON objects into
   `DecodedParamStruct` and reject explicit top-level `"params": null` with `GraphLoadError`.
+  A mapped call can supply `per_element_params` instead of `params`. Its outer dimensions
+  must match `map_shape`. The loader preserves these values as `PerElement` in the snapshot.

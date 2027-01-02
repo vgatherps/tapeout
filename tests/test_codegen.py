@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from tapeout import ExternalRef, Graph, NodeCall
+from tapeout import ExternalRef, Graph, NodeCall, Tensor, per_element
 from tapeout.codegen import (
     generate_bundle,
     generate_nodes_code,
@@ -324,28 +324,55 @@ def test_ephemeral_writers_must_agree_even_in_init() -> None:
         load_registry(data)
 
 
-def test_matrix_params_keep_numpy_shapes(tmp_path: Path) -> None:
+def _matrix_bindings(tmp_path: Path, *, stacked: bool) -> Any:
     matrix = {"type": "matrix", "item": {"type": "f64", "cpp_type": "double"}}
     x = {"name": "x", "access": "read", "kind": "scalar", "type": "F64"}
     y = {**x, "name": "y", "access": "write"}
-    param = {"name": "weights", "access": "read", "kind": "param", "type": "list"}
+    params = {"type": "list", "item": matrix} if stacked else matrix
+    param = {"name": "weights", "access": "read", "kind": "param", "type": params["type"]}
     node = {
         **_NODE,
-        "params": {"type": "list", "item": matrix},
+        "params": params,
         "methods": [{**_INIT, "ports": [param]}, {**_COMPUTE, "ports": [x, y]}],
     }
     registry = load_registry({"schema_version": 2, "nodes": [node], "types": [_F64]})
     path = tmp_path / "weights.py"
     path.write_text(generate_bundle(registry))
-    m = _import_module_from_path("weights", path)
+    return _import_module_from_path("weights", path)
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+def test_matrix_params_keep_numpy_shapes(tmp_path: Path, mapped: bool) -> None:
+    m = _matrix_bindings(tmp_path, stacked=not mapped)
     with Graph():
         source = m.F64.external("x")
+
+        def read(weights: Any) -> None:
+            if mapped:
+                m.Read.map(x=Tensor.from_1d([source, source]), weights=per_element(weights))
+            else:
+                m.Read(x=source, weights=weights)
+
         stack = np.empty((2, 0, 3))
         for values in (list(stack), stack):
             with pytest.raises(ValueError, match=r"cannot encode matrix shape \(0, 3\)"):
-                m.Read(x=source, weights=values)
+                read(values)
         with pytest.raises(ValueError, match="expected float"):
-            m.Read(x=source, weights=np.zeros((2, 1, 3), dtype="datetime64[ns]"))
+            read(np.zeros((2, 1, 3), dtype="datetime64[ns]"))
+
+
+def test_map_contract_conflict_leaves_inputs_lazy(tmp_path: Path) -> None:
+    a = _matrix_bindings(tmp_path, stacked=True)
+    b = _matrix_bindings(tmp_path, stacked=False)
+    with Graph() as g:
+        a.Read(x=a.F64.external("a"), weights=[[[1]]])
+        x = b.F64.external("b")
+        v = Tensor.from_1d([x, x])
+        count = len(g.nodes)
+        with pytest.raises(ValueError, match="conflicting generated bindings.*'Read'"):
+            b.Read.map(x=v, weights=[[1]])
+        assert len(g.nodes) == count
+        assert v.is_lazy
 
 
 @pytest.mark.parametrize("split", [False, True])

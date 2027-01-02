@@ -57,10 +57,18 @@ def _collect_param_loaders(
         headers.update(render.nttp_headers[key])
         keys.append(key)
         members.append(f"    using P{key} = tapeout::detail::param_t<{render.node_cpp_type(key)}>;")
-        members.append(f"    union {{ P{key} p{key}; }};")
+        shape = render.spec.instances[key].map_shape
+        if shape is None:
+            member = f"P{key}"
+            load = f"input.take<Params::P{key}>({key}ULL)"
+        else:
+            headers.add("vector")
+            member = f"std::vector<P{key}>"
+            dims = ", ".join(map(str, shape))
+            load = f"input.take_mapped<Params::P{key}>({key}ULL, {dims})"
+        members.append(f"    union {{ {member} p{key}; }};")
         loaders.append([
-            f"    ::new (std::addressof(config.p{key})) Params::P{key}("
-            f"input.take<Params::P{key}>({key}ULL));",
+            f"    ::new (std::addressof(config.p{key})) decltype(config.p{key})({load});",
             "    ++config.constructed;",
         ])
     return headers, keys, members, loaders

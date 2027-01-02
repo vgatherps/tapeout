@@ -24,6 +24,7 @@ from tapeout.ir.nodes import (
     GraphNode,
     NodeCall,
     OutputDecl,
+    PerElement,
     TensorGather,
     TensorIndex,
     TensorReshape,
@@ -239,23 +240,30 @@ class _WireNodeCall(_WireNodeBase):
     output_shapes: dict[_NonEmptyStr, list[int]] = Field(default_factory=dict)
     nttp_args: dict[_NonEmptyStr, Any] = Field(default_factory=dict)
     params: Any = None
+    per_element_params: list[Any] | None = None
     map_shape: list[int] | None = None
 
     @model_validator(mode="before")
     @classmethod
-    def _reject_null_params(cls, data: Any) -> Any:
-        if isinstance(data, Mapping) and "params" in data and data["params"] is None:
-            raise ValueError(
-                "params must not be null (omit 'params' when a node has no parameters)"
-            )
+    def _check_params(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            if "params" in data and "per_element_params" in data:
+                raise ValueError("supply either params or per_element_params, not both")
+            for key in ("params", "per_element_params"):
+                if key in data and data[key] is None:
+                    raise ValueError(
+                        f"{key} must not be null (omit '{key}' when a node has no parameters)"
+                    )
         return data
 
     def to_ir(self, ctx: str) -> NodeCall:
-        params = (
-            _freeze_value(self.params, allow_mapping=True, context=f"{ctx}.params")
-            if self.params is not None
-            else None
-        )
+        params: Hashable | None = None
+        if self.per_element_params is not None:
+            params = PerElement(_freeze_value(
+                self.per_element_params, allow_mapping=True, context=f"{ctx}.per_element_params"
+            ))
+        elif self.params is not None:
+            params = _freeze_value(self.params, allow_mapping=True, context=f"{ctx}.params")
         nttp_pairs: list[tuple[str, StructuralValue]] = [
             (k, structural_value_from_wire(v, context=f"{ctx}.nttp_args[{k!r}]"))
             for k, v in self.nttp_args.items()

@@ -10,8 +10,10 @@ from tapeout.ir import (
     NodeCall,
     OutputDecl,
     OutputRef,
+    PerElement,
     active_graph,
     encode_wire_json,
+    per_element,
     resolve_graph,
     serialize_graph,
 )
@@ -57,6 +59,7 @@ __all__ = [
     "NodeOutputs",
     "OutputDecl",
     "OutputRef",
+    "PerElement",
     "Scalar",
     "ScalarFactory",
     "StructValue",
@@ -70,6 +73,7 @@ __all__ = [
     "event_scalar",
     "order",
     "output_scalar",
+    "per_element",
     "resolve_graph",
     "serialize_graph",
 ]

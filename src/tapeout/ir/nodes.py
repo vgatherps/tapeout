@@ -264,6 +264,35 @@ def _canonical_output_shapes(
 
 
 @dataclass(frozen=True)
+class PerElement:
+    values: Any
+
+    def check_shape(self, node: str, shape: tuple[int, ...] | None) -> None:
+        if shape is None:
+            raise ValueError(f"{node}: per_element params need .map()")
+        if not isinstance(self.values, tuple):
+            raise TypeError(f"{node}: per_element params must be tuples")
+        actual: tuple[int, ...] = (len(self.values),)
+        if len(shape) == 2:
+            for row in self.values:
+                if not isinstance(row, tuple):
+                    raise TypeError(f"{node}: per_element rows must be tuples")
+                actual = (len(self.values), len(row))
+                if len(row) != shape[1]:
+                    break
+        if actual != shape:
+            raise ValueError(
+                f"{node}: per_element params have shape {actual}, "
+                f"but the mapped inputs have shape {shape}"
+            )
+
+
+def per_element(values: Any) -> PerElement:
+    """Give each element of a mapped node its own parameter, in input shape order."""
+    return PerElement(values)
+
+
+@dataclass(frozen=True)
 class NodeCall:
     """Immutable, hashable invocation of a registered C++ node definition.
 
@@ -302,6 +331,12 @@ class NodeCall:
                 raise TypeError(
                     f"event port {name!r} on {self.definition!r} requires an EventTensorSpec"
                 )
+        if self.map_shape is not None:
+            if not isinstance(self.map_shape, tuple):
+                raise TypeError(f"{self.definition} map_shape must be a tuple")
+            _validate_positive_shape(self.map_shape, context=f"{self.definition} map_shape")
+        if isinstance(self.params, PerElement):
+            self.params.check_shape(self.definition, self.map_shape)
         if self.params is not None:
             try:
                 hash(self.params)
@@ -324,10 +359,6 @@ class NodeCall:
                     f"NodeCall nttp_arg {k!r} on {self.definition!r} must be a StructuralValue "
                     f"(StructuralScalar or StructuralStruct), got {type(v).__name__}"
                 )
-        if self.map_shape is not None:
-            if not isinstance(self.map_shape, tuple):
-                raise TypeError(f"{self.definition} map_shape must be a tuple")
-            _validate_positive_shape(self.map_shape, context=f"{self.definition} map_shape")
         if self.output_shapes:
             shapes = _canonical_output_shapes(self.definition, self.output_shapes)
             object.__setattr__(self, "output_shapes", shapes)
