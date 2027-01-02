@@ -95,19 +95,12 @@ struct MethodDesc {
     std::vector<PortDesc> ports;
 };
 
-struct ParamFieldDesc {
-    std::string name;
-    std::string type;
-    std::string cpp_type{};
-
-    friend bool operator==(const ParamFieldDesc&, const ParamFieldDesc&) = default;
-};
-
 struct ParamsDesc {
     std::string cpp_type;
     std::string cpp_header;
     std::string type;
-    std::vector<ParamFieldDesc> fields;
+    std::vector<ParamsDesc> fields;
+    std::string name{};
 
     friend bool operator==(const ParamsDesc&, const ParamsDesc&) = default;
 };
@@ -189,16 +182,16 @@ NttpValueDesc to_nttp_value_desc(const T& v) {
 }
 
 template <class T>
-ParamsDesc params_desc() {
+ParamsDesc params_desc(std::string_view name = {}) {
     constexpr auto scalar = param_scalar<T>();
     if constexpr (!scalar.name.empty()) {
-        return {std::string(scalar.cpp_type), {}, std::string(scalar.name), {}};
+        return {std::string(scalar.cpp_type), {}, std::string(scalar.name), {}, std::string(name)};
     } else {
-        ParamsDesc desc{std::string(CppType<T>::name), std::string(CppType<T>::header), "struct", {}};
-        desc.fields.reserve(param_fields<T>.size());
-        for (const auto& field : param_fields<T>) {
-            desc.fields.push_back({std::string(field.name), std::string(field.type), std::string(field.cpp_type)});
-        }
+        ParamsDesc desc{std::string(CppType<T>::name), std::string(CppType<T>::header), "struct", {}, std::string(name)};
+        visit_param_fields<T>([&]<auto... Names, class... Types>(rfl::Literal<Names...>*, rfl::Tuple<Types*...>*) {
+            desc.fields.reserve(sizeof...(Types));
+            (desc.fields.push_back(params_desc<Types>(Names.string_view())), ...);
+        });
         return desc;
     }
 }
@@ -212,7 +205,8 @@ ParamsDesc nttp_params_desc() {
         ParamsDesc desc{std::string(CppType<T>::name), std::string(CppType<T>::header), "struct", {}};
         desc.fields.reserve(nttp_fields<T>.size());
         for (const auto& field : nttp_fields<T>) {
-            desc.fields.push_back({std::string(field.name), std::string(field.type), std::string(field.cpp_type)});
+            desc.fields.push_back(
+                {std::string(field.cpp_type), {}, std::string(field.type), {}, std::string(field.name)});
         }
         return desc;
     }

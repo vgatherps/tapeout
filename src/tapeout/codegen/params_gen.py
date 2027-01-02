@@ -36,8 +36,9 @@ def collect_param_structs(registry: RegistrySpec) -> tuple[ParamsSpec, ...]:
             if np_spec.is_struct:
                 seen.setdefault(np_spec.python_struct_name, np_spec)
     for node in registry.nodes:
-        if node.params is not None and node.params.is_struct:
-            seen.setdefault(node.params.python_struct_name, node.params)
+        if node.params is not None:
+            for spec in node.params.param_structs():
+                seen.setdefault(spec.python_struct_name, spec)
         for np_spec in node.nttp_params:
             if np_spec.is_struct:
                 seen.setdefault(np_spec.python_struct_name, np_spec)
@@ -56,10 +57,12 @@ def render_param_struct(spec: ParamsSpec) -> str:
     ]
     lines.append("")
     for f in spec.fields:
-        py_t = PARAM_PYTHON_TYPE[f.type]
+        py_t = f.python_struct_name if f.is_struct else PARAM_PYTHON_TYPE[f.type]
         lines.append(f"    {f.name}: {py_t}")
 
     for f in spec.fields:
+        if f.type not in PARAM_PYTHON_TYPE:
+            continue
         py_t = PARAM_PYTHON_TYPE[f.type]
         validator = PARAM_VALIDATOR[f.type]
         lines.extend(

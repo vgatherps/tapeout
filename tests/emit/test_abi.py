@@ -219,7 +219,7 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
                     "node 9.scale: -16777217 cannot be represented exactly as f32");
             invalid("1.25", "true", "node 9.scale: expected a number");
             invalid("1.25", "1,\"scale\":2", "duplicate parameter field: scale");
-            invalid("scale", "unexpected", "node 9: missing field scale");
+            invalid("scale", "unexpected", "node 9: unknown field unexpected");
             invalid("-Infinity", "inf", "node 38.value");
             invalid("\"-Infinity\"", "9007199254740993",
                     "node 38.value: 9007199254740993 cannot be represented exactly as f64");

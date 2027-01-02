@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <memory>
@@ -19,7 +20,6 @@
 
 #include <nlohmann/json.hpp>
 #include <tapeout/detail/param_scalar.hpp>
-#include <tapeout/name.hpp>
 
 namespace tapeout::detail {
 
@@ -226,62 +226,67 @@ T floating_number(const Value& value, std::string_view path) {
 
 }  // namespace json_dom
 
-class Parameter {
-public:
-    Parameter(const json_dom::Value& value, std::string path) : value_(value), path_(std::move(path)) {}
-
-    Parameter field(const char* name) const {
-        const auto& obj = std::get<json_dom::Object>(value_.data);
-        auto it = obj.find(name);
-        if (it == obj.end()) fail(std::string("missing field ") + name);
-        return {it->second, path_ + "." + name};
-    }
-
-    template <class T, FixedString Kind>
-    T scalar() const {
-        static_assert(param_scalar<T>().name == Kind.view(), "tapeout: registry parameter type mismatch");
+template <class T>
+struct ParamReader {
+    static T read(const json_dom::Value& value, const std::string& path) {
+        auto error = [&](const char* reason) { return std::invalid_argument(path + ": " + reason); };
         if constexpr (std::is_floating_point_v<T>) {
-            if (value_.is_string()) {
-                const auto& s = std::get<std::string>(value_.data);
+            if (value.is_string()) {
+                const auto& s = std::get<std::string>(value.data);
                 if (s == "NaN") return std::numeric_limits<T>::quiet_NaN();
                 if (s == "Infinity") return std::numeric_limits<T>::infinity();
                 if (s == "-Infinity") return -std::numeric_limits<T>::infinity();
-                fail("expected a number");
+                throw error("expected a number");
             }
-            return json_dom::floating_number<T>(value_, path_);
+            return json_dom::floating_number<T>(value, path);
         } else if constexpr (std::is_same_v<T, bool>) {
-            if (!value_.is_bool()) fail("expected a boolean");
-            return std::get<bool>(value_.data);
+            if (!value.is_bool()) throw error("expected a boolean");
+            return std::get<bool>(value.data);
         } else if constexpr (std::is_same_v<T, std::string>) {
-            if (!value_.is_string()) fail("expected a string");
-            return std::get<std::string>(value_.data);
+            if (!value.is_string()) throw error("expected a string");
+            return std::get<std::string>(value.data);
         } else {
             static_assert(std::is_same_v<T, std::int64_t> || std::is_same_v<T, std::uint64_t> ||
                           (std::is_same_v<T, std::size_t> &&
                            sizeof(std::size_t) == sizeof(std::uint64_t)));
-            if (value_.is_bigint()) fail("integer out of range");
-            if (value_.is_u64()) {
-                const std::uint64_t u = std::get<std::uint64_t>(value_.data);
+            if (value.is_bigint()) throw error("integer out of range");
+            if (value.is_u64()) {
+                const std::uint64_t u = std::get<std::uint64_t>(value.data);
                 if (u > static_cast<std::uint64_t>(std::numeric_limits<T>::max()))
-                    fail("integer out of range");
+                    throw error("integer out of range");
                 return static_cast<T>(u);
             }
-            if (value_.is_i64()) {
-                const std::int64_t s = std::get<std::int64_t>(value_.data);
-                if (std::is_unsigned_v<T> && s < 0) fail("expected an unsigned integer");
+            if (value.is_i64()) {
+                const std::int64_t s = std::get<std::int64_t>(value.data);
+                if (std::is_unsigned_v<T> && s < 0) throw error("expected an unsigned integer");
                 return static_cast<T>(s);
             }
-            fail("expected an integer");
+            throw error("expected an integer");
+        }
+    }
+};
+
+class ParamFields {
+public:
+    ParamFields(const json_dom::Value& value, const std::string& path, std::initializer_list<std::string_view> names)
+        : object_(std::get_if<json_dom::Object>(&value.data)), path_(path) {
+        if (!object_) throw std::invalid_argument(path + ": expected an object");
+        for (const auto& [key, _] : *object_) {
+            if (std::ranges::find(names, key) == names.end())
+                throw std::invalid_argument(path + ": unknown field " + key);
         }
     }
 
-private:
-    [[noreturn]] void fail(const std::string& reason) const {
-        throw std::invalid_argument(path_ + ": " + reason);
+    template <class T>
+    T field(const char* name) const {
+        auto it = object_->find(name);
+        if (it == object_->end()) throw std::invalid_argument(path_ + ": missing field " + name);
+        return ParamReader<T>::read(it->second, path_ + "." + name);
     }
 
-    const json_dom::Value& value_;
-    std::string path_;
+private:
+    const json_dom::Object* object_;
+    const std::string& path_;
 };
 
 class Parameters {
@@ -302,7 +307,7 @@ public:
                 throw std::invalid_argument("expected one parameter selector and value");
             Id id;
             if (auto id_it = record.find("node_id"); id_it != record.end()) {
-                id = Parameter(id_it->second, "node_id").scalar<Id, "u64">();
+                id = ParamReader<Id>::read(id_it->second, "node_id");
             } else if (auto name_it = record.find("unique_name"); name_it != record.end()) {
                 if (!name_it->second.is_string())
                     throw std::invalid_argument("unique_name must be a string");
@@ -323,17 +328,14 @@ public:
     Parameters(Parameters&&) = delete;
     Parameters& operator=(Parameters&&) = delete;
 
-    Parameter take(Id id, std::size_t fields = 0) {
+    template <class T>
+    T take(Id id) {
         auto it = values_.find(id);
         auto path = "node " + std::to_string(id);
         if (it == values_.end()) throw std::invalid_argument("missing parameter for " + path);
         const auto& value = *it->second;
         values_.erase(it);
-        if (fields) {
-            if (!value.is_object() || std::get<json_dom::Object>(value.data).size() != fields)
-                throw std::invalid_argument(path + ": expected exactly " + std::to_string(fields) + " fields");
-        }
-        return {value, std::move(path)};
+        return ParamReader<T>::read(value, path);
     }
 
     void finish(std::span<const Id> eliminated) const {

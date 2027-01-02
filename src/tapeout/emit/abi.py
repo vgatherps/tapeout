@@ -4,7 +4,6 @@ import math
 from collections.abc import Iterator, Sequence
 from itertools import batched
 
-from tapeout.emit._cpp import cpp_type, field_name, is_builtin_cpp_type, require_header
 from tapeout.emit.bindings import Ref
 from tapeout.emit.render import Render
 from tapeout.emit.storage import Chunk
@@ -46,47 +45,24 @@ def _collect_param_loaders(
     render: Render,
 ) -> tuple[set[str], list[int], list[str], list[list[str]]]:
     """Collect parameter headers, placement-new union members, and per-node JSON loaders."""
-    headers: set[str] = set()
+    # A node header can forward-declare the struct and supply its definition separately.
+    headers = {s.cpp_header for s in render.param_structs.values() if s.cpp_header}
     keys: list[int] = []
     members: list[str] = []
     loaders: list[list[str]] = []
     for key, node in render.bound.nodes.items():
-        schema = node.params
-        if schema is None:
+        if node.params is None:
             continue
-        t = cpp_type(schema.cpp_type)
-        if schema.is_struct:
-            headers.add(require_header(schema.cpp_header, f"param struct {schema.cpp_type!r}"))
-        elif t == "::std::string":
-            headers.add("string")
-        elif t in ("::std::int64_t", "::std::uint64_t"):
-            headers.add("cstdint")
-        elif t == "::std::size_t":
-            headers.add("cstddef")
-        elif not is_builtin_cpp_type(t):
-            headers.add(render.node_headers[key])
+        headers.add(render.node_headers[key])
+        headers.update(render.nttp_headers[key])
         keys.append(key)
-        members.append(f"    union {{ {t} p{key}; }};")
-        if not schema.is_struct:
-            loaders.append([
-                f"    ::new (std::addressof(config.p{key})) {t}("
-                f'input.take({key}ULL).scalar<{t}, "{schema.type}">());',
-                "    ++config.constructed;",
-            ])
-            continue
-        block = [
-            "    {",
-            f"        auto p = input.take({key}ULL, {len(schema.fields)});",
-            f"        ::new (std::addressof(config.p{key})) {t}{{",
-        ]
-        for field in schema.fields:
-            name = field_name(field.name, f"param struct {schema.cpp_type!r}")
-            block.append(
-                f'            .{name} = p.field("{name}")'
-                f'.scalar<decltype({t}::{name}), "{field.type}">(),'
-            )
-        block.extend(["        };", "        ++config.constructed;", "    }"])
-        loaders.append(block)
+        members.append(f"    using P{key} = tapeout::detail::param_t<{render.node_cpp_type(key)}>;")
+        members.append(f"    union {{ P{key} p{key}; }};")
+        loaders.append([
+            f"    ::new (std::addressof(config.p{key})) Params::P{key}("
+            f"input.take<Params::P{key}>({key}ULL));",
+            "    ++config.constructed;",
+        ])
     return headers, keys, members, loaders
 
 
@@ -118,6 +94,26 @@ def _render_params_header(ns: str, headers: set[str], members: list[str]) -> str
     return "\n".join(lines)
 
 
+def _struct_readers(render: Render) -> list[str]:
+    lines = []
+    for t, struct in render.param_structs.items():
+        names = ", ".join(f'"{f.name}"' for f in struct.fields)
+        lines.extend([
+            f"template <> struct tapeout::detail::ParamReader<{t}> {{",
+            f"    static {t} read(const json_dom::Value& value, const std::string& path) {{",
+            f"        ParamFields p(value, path, {{{names}}});",
+            f"        return {t}{{",
+            *(
+                f'            .{f.name} = p.field<decltype({t}::{f.name})>("{f.name}"),'
+                for f in struct.fields
+            ),
+            "        };",
+            "    }",
+            "};",
+        ])
+    return lines
+
+
 def _render_create_cpp(render: Render, ns: str, keys: list[int], loaders: list[list[str]]) -> str:
     """Render `create.cpp` with cold batched JSON parameter deserialization and board setup."""
     spec = render.spec
@@ -127,6 +123,7 @@ def _render_create_cpp(render: Render, ns: str, keys: list[int], loaders: list[l
         "#include <tapeout/detail/params.hpp>",
         "#include <memory>",
         *(["#include <new>"] if keys else []),
+        *_struct_readers(render),
         f"namespace {ns} {{",
     ]
 

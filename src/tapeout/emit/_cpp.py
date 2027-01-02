@@ -71,8 +71,11 @@ def require_header(header: str | None, context: str) -> str:
 def node_header(node: NodeSpec) -> str:
     context = f"node {node.name!r}"
     _check_type(node.cpp_type, context)
-    if (params := node.params) is not None:
-        _check_type(params.cpp_type, f"{context} params", allow_builtin=not params.is_struct)
+    if node.params is not None:
+        for struct in node.params.param_structs():
+            _check_type(struct.cpp_type, f"{context} params")
+            for field in struct.fields:
+                field_name(field.name, f"param struct {struct.cpp_type!r}")
     for np_spec in node.nttp_params:
         _check_type(
             np_spec.cpp_type,

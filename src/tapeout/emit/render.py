@@ -28,6 +28,7 @@ from tapeout.registry import (
     MethodSpec,
     NttpParamSpec,
     ParamFieldSpec,
+    ParamsSpec,
     PortSpec,
     RegistrySpec,
     StructuralScalar,
@@ -40,6 +41,12 @@ from tapeout.registry import (
 from tapeout.sort.types import NodeId, NodeItem
 
 type Root = ExternalRef | OutputRef | BufferRef
+
+
+def _param_matches(t: str, params: ParamsSpec) -> str:
+    if params.is_struct:
+        return f"std::is_same_v<{t}, {cpp_type(params.cpp_type)}>"
+    return f'tapeout::detail::param_scalar<{t}>().name == "{params.type}"'
 
 
 def _map_offset(ref: Ref) -> str:
@@ -162,11 +169,15 @@ class Render:
             for i, node in bound.nodes.items()
             if node.has_state or node.has_immutable_outputs
         }
+        self.param_structs: dict[str, ParamsSpec] = {}
         self.nttp_headers: dict[int, set[str]] = {}
         self._node_cpp_types: dict[int, str] = {}
         for i, node in bound.nodes.items():
             hdrs: set[str] = set()
             base_cpp = cpp_type(node.cpp_type)
+            if node.params is not None:
+                for struct in node.params.param_structs():
+                    self.param_structs.setdefault(cpp_type(struct.cpp_type), struct)
             if node.nttp_params:
                 resolved = bound.resolved_nttp_args[i]
                 rendered_args: list[str] = []
@@ -303,9 +314,8 @@ class Render:
 
     def _port_wrapper_type(self, i: int, port: PortSpec, *, verify: bool = False) -> str:
         if port.is_param:
-            params = self.bound.nodes[i].params
-            assert params is not None
-            return f'tapeout::Param<{cpp_type(params.cpp_type)}, "{port.name}">'
+            t = f"tapeout::detail::param_t<{self.node_cpp_type(i)}>"
+            return f'tapeout::Param<{t}, "{port.name}">'
         t = self.types[self.bound.port_types[i, port.name]]
         if port.is_aggregate:
             count = len(self.lists[i, port.name])
@@ -390,8 +400,12 @@ class Render:
             if (inst_cpp, signatures) in verified_insts:
                 continue
             verified_insts.add((inst_cpp, signatures))
-            if (params := node.params) is not None and params.is_struct:
-                struct_arities.add((cpp_type(params.cpp_type), len(params.fields)))
+            if (params := node.params) is not None:
+                t = f"tapeout::detail::param_t<{inst_cpp}>"
+                match = _param_matches(t, params)
+                checks.append(
+                    f'static_assert({match}, "node family {node.name} parameter type mismatch");'
+                )
             has_state = "true" if node.has_state else "false"
             checks.append(
                 f"static_assert(tapeout::detail::verify_node_contract<"
@@ -415,6 +429,15 @@ class Render:
                 family_label=f"node family {node.name}",
                 nttp_params=node.nttp_params,
             )
+        for t, struct in self.param_structs.items():
+            struct_arities.add((t, len(struct.fields)))
+            for field in struct.fields:
+                match = _param_matches(f"decltype({t}::{field.name})", field)
+                checks.append(
+                    f'static_assert({match}, "parameter struct {struct.cpp_type} '
+                    f'field {field.name}: '
+                    f'registry type {field.type} does not match the header");'
+                )
         for struct_cpp, count in sorted(struct_arities):
             checks.append(
                 f"static_assert(tapeout::detail::verify_param_struct_arity<"

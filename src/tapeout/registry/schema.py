@@ -6,7 +6,7 @@ import hashlib
 import json
 import keyword
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -45,8 +45,8 @@ from tapeout.registry.structural import (
 
 SUPPORTED_SCHEMA_VERSION = 2
 
-SCALAR_PARAM_TYPES: frozenset[str] = frozenset({"f64", "f32", "i64", "u64", "bool", "string"})
 NTTP_SCALAR_TYPES: frozenset[str] = frozenset({"f64", "f32", "i64", "u64", "bool"})
+SCALAR_PARAM_TYPES = NTTP_SCALAR_TYPES | {"string"}
 
 type TypeKind = Literal["builtin", "struct", "opaque"]
 type NttpSource = Literal["explicit", "inferred"]
@@ -180,16 +180,6 @@ def _validate_cpp_header(header: str | None, *, context: str) -> None:
         raise ValueError(f"{context}: invalid cpp_header {header!r}")
 
 
-def _validate_param_type_name(type_name: str, *, context: str, allow_struct: bool) -> None:
-    if type_name in SCALAR_PARAM_TYPES:
-        return
-    if type_name == "struct":
-        if allow_struct:
-            return
-        raise ValueError(f"{context} does not allow nested 'struct' parameter type")
-    raise ValueError(f"{context} has unsupported parameter type {type_name!r}")
-
-
 def _validate_scalar_cpp_type_consistency(
     type_name: str, cpp_type_str: str, *, context: str
 ) -> None:
@@ -250,39 +240,8 @@ class TypeArgLiteral(BaseModel):
 TypeArgSpec = Annotated[TypeArgParam | TypeArgLiteral, Field(discriminator="kind")]
 
 
-class ParamFieldSpec(BaseModel):
-    """Single named scalar field of a flat parameter struct."""
-
-    model_config = _SCHEMA_CFG
-    name: _NonEmptyStr
-    type: _NonEmptyStr
-    cpp_type: _NonEmptyStr
-    doc: str | None = None
-
-    @model_validator(mode="before")
-    @classmethod
-    def _reject_default_and_nested_fields(cls, data: Any) -> Any:
-        if isinstance(data, Mapping):
-            fname = data.get("name", "<unknown>")
-            if "default" in data:
-                raise ValueError(
-                    f"param field {fname!r} must not declare 'default' "
-                    f"(all parameter struct fields are required)"
-                )
-            if data.get("fields"):
-                raise ValueError(f"param field {fname!r} of scalar type must not declare fields")
-        return data
-
-    @model_validator(mode="after")
-    def _check_field(self) -> ParamFieldSpec:
-        ctx = f"param field {self.name!r}"
-        _validate_param_type_name(self.type, context=ctx, allow_struct=False)
-        _validate_scalar_cpp_type_consistency(self.type, self.cpp_type, context=ctx)
-        return self
-
-
 class ParamsSpec(BaseModel):
-    """Parameter declaration for a node's ``init`` ``Param`` port."""
+    """Type of a runtime parameter or one of its fields."""
 
     model_config = _SCHEMA_CFG
     cpp_type: _NonEmptyStr
@@ -298,6 +257,12 @@ class ParamsSpec(BaseModel):
     def python_struct_name(self) -> str:
         return unqualified_cpp_name(self.cpp_type)
 
+    def param_structs(self) -> Iterator[ParamsSpec]:
+        for field in self.fields:
+            yield from field.param_structs()
+        if self.is_struct:
+            yield self
+
     @model_validator(mode="before")
     @classmethod
     def _reject_default(cls, data: Any) -> Any:
@@ -308,9 +273,10 @@ class ParamsSpec(BaseModel):
     @model_validator(mode="after")
     def _check_params(self) -> ParamsSpec:
         ctx = f"params {self.cpp_type!r}"
-        _validate_param_type_name(self.type, context=ctx, allow_struct=True)
         _validate_cpp_header(self.cpp_header, context=ctx)
-        if self.type != "struct":
+        if not self.is_struct:
+            if self.type not in SCALAR_PARAM_TYPES:
+                raise ValueError(f"{ctx} has unsupported parameter type {self.type!r}")
             _validate_scalar_cpp_type_consistency(self.type, self.cpp_type, context=ctx)
             if self.fields:
                 raise ValueError(f"{ctx} of non-struct type {self.type!r} must not declare fields")
@@ -325,6 +291,11 @@ class ParamsSpec(BaseModel):
                 raise ValueError(f"duplicate param field {f.name!r} in {ctx}")
             seen.add(f.name)
         return self
+
+
+class ParamFieldSpec(ParamsSpec):
+    name: _NonEmptyStr
+    doc: str | None = None
 
 
 class NttpParamSpec(ParamsSpec):
@@ -456,9 +427,10 @@ class PortSpec(BaseModel):
                 f"port {self.name!r} has invalid kind {self.kind!r} for access={self.access!r}"
             )
         if self.is_param:
-            _validate_param_type_name(
-                self.type, context=f"param port {self.name!r}", allow_struct=True
-            )
+            if self.type != "struct" and self.type not in SCALAR_PARAM_TYPES:
+                raise ValueError(
+                    f"param port {self.name!r} has unsupported parameter type {self.type!r}"
+                )
             if self.type_args:
                 raise ValueError(f"param port {self.name!r} must not declare 'type_args'")
             if self.ephemeral:
@@ -969,12 +941,14 @@ class RegistrySpec(BaseModel):
                             f"node {node.name!r} ephemeral output {port.name!r} requires "
                             f"copy-assignable type {port.type!r}"
                         )
-            all_param_specs: list[ParamsSpec] = [
-                *([] if node.params is None else [node.params]),
-                *node.nttp_params,
-            ]
-            for pspec in all_param_specs:
-                _check_param_cpp_agreement(f"node {node.name!r}", pspec)
+            owner = f"node {node.name!r}"
+            if node.params is not None:
+                if not node.params.is_struct:
+                    _check_param_cpp_agreement(owner, node.params)
+                for struct in node.params.param_structs():
+                    _check_param_cpp_agreement(owner, struct)
+            for pspec in node.nttp_params:
+                _check_param_cpp_agreement(owner, pspec)
         return self
 
 

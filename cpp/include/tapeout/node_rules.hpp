@@ -159,17 +159,10 @@ struct ParamField {
 };
 
 // Use the raw member pointers: a serialization view can unwrap or flatten non-scalar fields.
-template <class T>
-inline constexpr auto param_fields = []<auto... Names, class... Types>(rfl::Literal<Names...>*, rfl::Tuple<Types*...>*) {
-    static_assert((!param_scalar<Types>().name.empty() && ...),
-                  "tapeout: every field of a parameter struct must be a supported scalar");
-    static_assert((is_identifier(Names.string_view()) && ...),
-                  "tapeout: every field of a param struct is named by an ASCII identifier");
-    static_assert((!is_python_keyword(Names.string_view()) && ...),
-                  "tapeout: node short names, port names and param field names are not Python keywords");
-    return std::array<ParamField, sizeof...(Types)>{
-        ParamField{Names.string_view(), param_scalar<Types>().name, param_scalar<Types>().cpp_type}...};
-}(static_cast<rfl::field_names_t<T>*>(nullptr), static_cast<rfl::internal::ptr_tuple_t<T>*>(nullptr));
+template <class T, class F>
+constexpr auto visit_param_fields(F f) {
+    return f(static_cast<rfl::field_names_t<T>*>(nullptr), static_cast<rfl::internal::ptr_tuple_t<T>*>(nullptr));
+}
 
 template <class T>
 consteval bool check_param_type() {
@@ -177,7 +170,7 @@ consteval bool check_param_type() {
     // Tuple-like bindings do not name members. Required references cannot be reflected by aggregate initialization.
     constexpr bool supported = scalar || (std::is_class_v<T> && std::is_aggregate_v<T> && requires { T{}; } &&
                                           !requires { std::tuple_size<T>::value; });
-    static_assert(supported, "tapeout: a parameter must be a supported scalar or a struct of supported scalars");
+    static_assert(supported, "tapeout: a parameter must be a supported scalar or aggregate struct");
     // C++ designated initializers can only name direct members.
     constexpr bool has_base = requires { T{rfl::internal::cpp20::any_base<T>(0)}; };
     static_assert(!has_base, "tapeout: parameter structs cannot have bases");
@@ -188,8 +181,17 @@ consteval bool check_param_type() {
     } else {
         constexpr bool short_name_ok = !is_python_keyword(unqualified(CppType<T>::name));
         static_assert(short_name_ok, "tapeout: a param struct's short name is not a Python keyword");
-        static_assert(!param_fields<T>.empty(), "tapeout: a param struct has at least one field");
-        return short_name_ok && !param_fields<T>.empty();
+        return short_name_ok && visit_param_fields<T>([]<auto... Names, class... Types>(
+            rfl::Literal<Names...>*, rfl::Tuple<Types*...>*) {
+            static_assert(sizeof...(Types) > 0, "tapeout: a param struct has at least one field");
+            static_assert((is_identifier(Names.string_view()) && ...),
+                          "tapeout: every field of a param struct is named by an ASCII identifier");
+            static_assert((!is_python_keyword(Names.string_view()) && ...),
+                          "tapeout: node short names, port names and param field names are not Python keywords");
+            constexpr bool valid = (check_param_type<Types>() && ...);
+            static_assert(valid, "tapeout: every field of a parameter struct must be a parameter type");
+            return valid;
+        });
     }
 }
 
