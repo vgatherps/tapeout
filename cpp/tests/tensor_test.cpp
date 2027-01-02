@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include <tapeout/detail/storage.hpp>
 #include <tapeout/tensor.hpp>
 
 #include <concepts>
@@ -12,6 +13,27 @@ using tapeout::Vector;
 
 template <class T>
 concept HasSpan = requires(T view) { view.span(); };
+
+struct Sample {
+    int value = 0;
+    Sample() = default;
+    explicit Sample(const Sample&) = default;
+    Sample& operator=(const Sample&) = default;
+    friend Sample& operator,(Sample& a, Sample& b) {
+        a.value += b.value;
+        return a;
+    }
+};
+
+TEST_CASE("stepped copies assign each selected element independently") {
+    Sample from[34], to[34];
+    for (int i = 0; i < 34; ++i) from[i].value = i;
+    tapeout::detail::copy_steps<17, 2, 2>(to, from + 1);
+    for (int i = 0; i < 17; ++i) {
+        CHECK(to[2 * i].value == 2 * i + 1);
+        CHECK(to[2 * i + 1].value == 0);
+    }
+}
 
 TEST_CASE("an empty row does not offset the storage pointer") {
     constexpr Matrix<double, 2> m{nullptr, 0};

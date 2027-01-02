@@ -186,7 +186,10 @@ def _assemble_board(
         elif isinstance(binding, ScheduledCopy):
             src_ref = _resolve_ref(validated, binding.copy.source, views, "gather")
             dst_ref = Ref(BufferRef(binding.copy.dest_buffer_id), binding.copy.dest_index)
-            calls[call_nid] = Copy(src_ref, dst_ref, count=binding.count)
+            calls[call_nid] = Copy(
+                src_ref, dst_ref, count=binding.count,
+                source_stride=binding.source_stride, target_stride=binding.target_stride,
+            )
         else:
             ma = prepared.access_table[binding]
             assert ma.graph_node_id is not None

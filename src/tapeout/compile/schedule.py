@@ -6,6 +6,7 @@ import heapq
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from itertools import groupby
 from types import MappingProxyType
 
 from tapeout.emit.bindings import Entry
@@ -54,7 +55,46 @@ _SYNTHETIC_KINDS: frozenset[CallKind] = frozenset(
 class _CopyRun:
     call_id: NodeId
     first: GatherCopy
+    element: int | None
     count: int = 1
+    source_stride: int = 1
+    target_stride: int = 1
+
+    def extend(self, element: int, dest: int) -> bool:
+        assert self.element is not None
+        source_delta = element - self.element
+        target_delta = dest - self.first.dest_index
+        if self.count == 1:
+            if source_delta <= 0 or target_delta <= 0:
+                return False
+            self.source_stride = source_delta
+            self.target_stride = target_delta
+        elif (
+            source_delta != self.count * self.source_stride
+            or target_delta != self.count * self.target_stride
+        ):
+            return False
+        self.count += 1
+        return True
+
+
+def _copy_runs(
+    elements: Iterable[tuple[GatherCopy, tuple[Endpoint, int] | None]], next_nid: int
+) -> tuple[dict[int, _CopyRun], int]:
+    slots: dict[int, _CopyRun] = {}
+    open_runs: dict[Endpoint, _CopyRun] = {}
+    for copy, location in elements:
+        if location is None:
+            slots[copy.dest_index] = _CopyRun(NodeId(next_nid), copy, None)
+        else:
+            root, element = location
+            current = open_runs.get(root)
+            if current is not None and current.extend(element, copy.dest_index):
+                slots[copy.dest_index] = current
+                continue
+            slots[copy.dest_index] = open_runs[root] = _CopyRun(NodeId(next_nid), copy, element)
+        next_nid += 1
+    return slots, next_nid
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +106,8 @@ class ScheduledCopy:
     source_node_id: int | None
     source_initialized_at_init: bool
     count: int
+    source_stride: int
+    target_stride: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,24 +290,29 @@ def lower_schedule(
 
     # Reserve all slots before wiring reads: graph IDs need not be topological.
     next_nid = len(prepared.access_table)
-    copies_by_buffer: dict[int, dict[int, _CopyRun]] = defaultdict(dict)
-    current: _CopyRun | None = None
-    previous: tuple[Endpoint, int] | None = None
-    for copy in gather_plan.copy_operations:
-        element = copy_element(copy.source)
-        if (
-            current is not None
-            and current.first.dest_buffer_id == copy.dest_buffer_id
-            and current.first.dest_index + current.count == copy.dest_index
-            and previous is not None and element is not None
-            and previous[0] == element[0] and previous[1] + 1 == element[1]
-        ):
-            current.count += 1
+    copies_by_buffer: dict[int, dict[int, _CopyRun]] = {}
+    for buffer_id, copies in groupby(gather_plan.copy_operations, lambda c: c.dest_buffer_id):
+        gather = snapshot.nodes[buffer_id]
+        assert isinstance(gather, TensorGather)
+        elements = ((copy, copy_element(copy.source)) for copy in copies)
+        if len(gather.shape) == 1 or min(gather.shape) == 1:
+            slots, end = _copy_runs(elements, next_nid)
         else:
-            current = _CopyRun(NodeId(next_nid), copy)
-            next_nid += 1
-        copies_by_buffer[copy.dest_buffer_id][copy.dest_index] = current
-        previous = element
+            matrix = list(elements)
+            slots, end = _copy_runs(matrix, next_nid)
+            height = gather.shape[0]
+            # Keep contiguous copies of a whole column or at least 16 elements.
+            # Replacing them with fewer strided loops slowed both Clang and GCC.
+            if end > next_nid + 1 and not any(
+                run.source_stride == run.target_stride == 1 and run.count >= min(height, 16)
+                for run in slots.values()
+            ):
+                matrix.sort(key=lambda item: item[0].dest_index % height)
+                rows, row_end = _copy_runs(matrix, next_nid)
+                if row_end < end:
+                    slots, end = rows, row_end
+        copies_by_buffer[buffer_id] = slots
+        next_nid = end
 
     graph = ExecutionGraph()
     events, event_ids = _register_events(prepared, graph)
@@ -464,7 +511,9 @@ def lower_schedule(
                 prior = call_bindings[src]
                 assert isinstance(prior, ScheduledCopy)
                 owner, ready = prior.source_node_id, prior.source_initialized_at_init
-            call_bindings[cid] = ScheduledCopy(cid, run.first, owner, ready, run.count)
+            call_bindings[cid] = ScheduledCopy(
+                cid, run.first, owner, ready, run.count, run.source_stride, run.target_stride
+            )
             if ready:
                 boundary = 0 if owner is None else instance_pos[owner] + 1
                 init_copies_map[boundary].append(cid)
