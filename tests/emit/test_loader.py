@@ -21,7 +21,14 @@ from tapeout.emit import (
 from tapeout.ir.refs import ExternalRef, OutputRef
 from tapeout.registry import StructuralScalar, load_registry_schema
 from tapeout.sort import ExecutionGraph, NodeId, NodeItem
-from tests.emit import _CPP, REGISTRY_PATH, compile_cpp, dump_registry, plan
+from tests.emit import (
+    _CPP,
+    REGISTRY_PATH,
+    compile_cpp,
+    dump_registry,
+    plan,
+    registry_with_constant_f64,
+)
 from tests.prep.builders import import_generated_basic_module
 
 
@@ -64,41 +71,7 @@ def test_load_across_libcxx_and_libstdcxx(tmp_path: Path) -> None:
 
 
 def test_load_two_versions_and_reload_while_the_other_is_live(tmp_path: Path) -> None:
-    base_registry = load_registry_schema(REGISTRY_PATH)
-    const_node = load_registry_schema(
-        {
-            "schema_version": 2,
-            "types": [{"name": "F64", "cpp_type": "double", "kind": "builtin"}],
-            "nodes": [
-                {
-                    "name": "ConstantF64",
-                    "cpp_type": "tapeout::ConstantF64",
-                    "cpp_header": "tapeout/constant.hpp",
-                    "has_state": False,
-                    "nttp_params": [
-                        {"name": "value", "cpp_type": "double", "type": "f64"},
-                    ],
-                    "methods": [
-                        {
-                            "kind": "init",
-                            "name": "init",
-                            "is_static": True,
-                            "ports": [
-                                {
-                                    "name": "output",
-                                    "access": "write",
-                                    "kind": "scalar",
-                                    "type": "F64",
-                                    "immutable": True,
-                                },
-                            ],
-                        }
-                    ],
-                }
-            ],
-        }
-    ).nodes[0]
-    registry = base_registry.model_copy(update={"nodes": (*base_registry.nodes, const_node)})
+    registry = registry_with_constant_f64()
     add = NodeId(0)
     graph = ExecutionGraph()
     graph.add_node(add)
@@ -224,7 +197,9 @@ def test_load_by_filename_keeps_other_instance_alive(tmp_path: Path) -> None:
         entries={"all": Entry(empty, ("x",))}, propagation=empty,
     )
     board = emit_board(load_registry_schema(REGISTRY_PATH), spec)
-    compile_cpp(tmp_path, """
+    directory = tmp_path / "live, board"
+    directory.mkdir()
+    compile_cpp(directory, """
         #include <tapeout/board.hpp>
         #include <cassert>
         #include <filesystem>

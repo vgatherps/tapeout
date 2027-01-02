@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import importlib.util
-import sys
 from pathlib import Path
-from typing import Any
+from types import ModuleType
 
-from tapeout.codegen import generate_bundle
 from tapeout.prep.registry import (
     MethodKind,
     MethodSpec,
@@ -24,6 +21,7 @@ from tapeout.prep.registry import (
     TypeSpec,
     index_registry,
 )
+from tests.emit._generated import generate_and_load
 
 BASIC_REGISTRY_PATH = (
     Path(__file__).resolve().parent.parent.parent
@@ -34,20 +32,11 @@ BASIC_REGISTRY_PATH = (
 )
 
 
-def import_generated_basic_module(tmp_path: Path, module_name: str = "_tapeout_prep_basic") -> Any:
+def import_generated_basic_module(
+    tmp_path: Path, module_name: str = "_tapeout_prep_basic"
+) -> ModuleType:
     """Generate and import real Python bindings from ``cpp/tests/golden/basic_registry.json``."""
-    code = generate_bundle(BASIC_REGISTRY_PATH)
-    mod_path = tmp_path / f"{module_name}.py"
-    mod_path.write_text(code, encoding="utf-8")
-    spec = importlib.util.spec_from_file_location(module_name, mod_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = mod
-    try:
-        spec.loader.exec_module(mod)
-    finally:
-        sys.modules.pop(module_name, None)
-    return mod
+    return generate_and_load(tmp_path, BASIC_REGISTRY_PATH, name=module_name)
 
 
 def type_spec(

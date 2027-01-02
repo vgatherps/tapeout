@@ -5,18 +5,18 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from types import ModuleType
 
 import pytest
 
 from tapeout import Graph
-from tapeout.codegen import generate_bundle
 from tapeout.compile import compile_board, export_params_json
 from tapeout.emit import BoardSpec, Entry, Instance, Method, Ref, emit_board, emit_catalog
 from tapeout.ir.refs import ExternalRef, OutputRef
 from tapeout.registry import load_registry_schema
 from tapeout.sort import ExecutionGraph, NodeId, NodeItem
 from tests.emit import _reflectcpp_include, plan
+from tests.emit._generated import generate_and_load
+from tests.emit.server import Server
 
 
 @pytest.mark.parametrize("manifest", [
@@ -96,8 +96,7 @@ endif()
             if not path.exists() or path.read_text() != text:
                 path.write_text(text)
 
-    scale = ModuleType("scale")
-    exec(generate_bundle(registry), vars(scale))
+    scale = generate_and_load(tmp_path, registry, name="scale")
     with Graph() as prices:
         x = scale.F64.external("x")
         y = scale.Scale(x=x, factor=3.0)
@@ -203,6 +202,7 @@ target_link_libraries(provider PRIVATE tapeout_headers)
 add_executable(host main.cpp catalog.cpp)
 target_compile_options(host PRIVATE -UNDEBUG)
 target_link_libraries(host PRIVATE tapeout_host prices ask)
+file(GENERATE OUTPUT server.path CONTENT "$<TARGET_FILE:tapeout_server>")
 file(GENERATE OUTPUT plugin.path CONTENT "$<TARGET_FILE:plugin>")
 file(GENERATE OUTPUT provider.path CONTENT "$<TARGET_FILE:provider>")
 """)
@@ -221,6 +221,13 @@ file(GENERATE OUTPUT provider.path CONTENT "$<TARGET_FILE:provider>")
         assert symbols.split() == ["_tapeout_board_v4" if darwin else "tapeout_board_v4"]
 
     build_and_run()
+    subprocess.run(["cmake", "--build", build, "--target", "tapeout_server"], check=True)
+    server = Server(((build / "server.path").read_text(), (build / "plugin.path").read_text()))
+    with server.start('[{"node_id":9,"value":3}]') as board:
+        board.set(x=4)
+        board.call(cleanup=False)
+        assert board.event("y") == (12, True)
+
     # Regroup both entries into one file. Compiling the stale second file would define repeat twice.
     generate_plugin()
     build_and_run()

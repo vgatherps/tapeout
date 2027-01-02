@@ -45,8 +45,7 @@ def test_builtin_server(builtin_server: tuple[Server, Path]) -> None:
         run.exchange([], params="{}")
     assert "expected parameter array" in failure.value.stderr
 
-    build = tmp_path / "build"
-    args = [(build / f"{name}.path").read_text(encoding="utf-8") for name in ("server", "plugin")]
+    args = list(run.args)
     bad_file = subprocess.run(
         [*args, tmp_path], input="", capture_output=True, encoding="utf-8", timeout=10
     )
@@ -359,7 +358,11 @@ def test_nonassignable_output(aggregate_server: Server) -> None:
         {"cmd": "get_output", "name": "quote"},
     ])
     assert constant == {"status": "ok", "data": {"id": 42, "price": 9.5}}
-    assert rejected["status"] == "error" and "quote" in rejected["message"]
+    assert (
+        rejected["status"] == "error"
+        and isinstance(rejected["message"], str)
+        and "quote" in rejected["message"]
+    )
     assert unchanged == {"status": "ok", "data": None}
 
 
@@ -422,7 +425,7 @@ def test_owned_strings_and_nested_invalid_values(aggregate_server: Server) -> No
         "enabled": False, "count": None, "history": [{"value": 3}, None],
     }}
     assert read == {"status": "ok", "data": record}
-    assert read["data"]["enabled"] is True
+    assert isinstance(read["data"], dict) and read["data"]["enabled"] is True
 
 
 @pytest.mark.parametrize(("field", "bad"), [
@@ -448,4 +451,4 @@ def test_rejected_scalar_preserves_record(
     assert stored == {"status": "ok"}
     assert rejected["status"] == "error" and rejected["message"]
     assert read == {"status": "ok", "data": record}
-    assert read["data"]["enabled"] is False
+    assert isinstance(read["data"], dict) and read["data"]["enabled"] is False

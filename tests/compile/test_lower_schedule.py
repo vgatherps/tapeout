@@ -40,7 +40,7 @@ from tapeout.prep import (
 )
 from tapeout.registry import RegistrySpec, StructuralScalar
 from tapeout.sort import ExecutionHints, FifoScheduler, NodeId, restrict_to, validate_plan
-from tests.emit import REGISTRY_PATH
+from tests.emit import REGISTRY_PATH, registry_with_constant_f64
 from tests.prep.builders import (
     import_generated_basic_module,
     make_registry,
@@ -473,41 +473,7 @@ def test_aggregate_and_tensor_event_readers_wait_for_their_own_gather_slots() ->
 
 
 def _registry_with_constant_f64(base: RegistrySpec | None = None) -> NodeRegistry:
-    base_reg = load_registry(REGISTRY_PATH).spec if base is None else base
-    const_node = load_registry(
-        {
-            "schema_version": 2,
-            "types": [{"name": "F64", "cpp_type": "double", "kind": "builtin"}],
-            "nodes": [
-                {
-                    "name": "ConstantF64",
-                    "cpp_type": "tapeout::ConstantF64",
-                    "cpp_header": "tapeout/constant.hpp",
-                    "has_state": False,
-                    "nttp_params": [
-                        {"name": "value", "cpp_type": "double", "type": "f64"},
-                    ],
-                    "methods": [
-                        {
-                            "kind": "init",
-                            "name": "init",
-                            "is_static": True,
-                            "ports": [
-                                {
-                                    "name": "output",
-                                    "access": "write",
-                                    "kind": "scalar",
-                                    "type": "F64",
-                                    "immutable": True,
-                                },
-                            ],
-                        }
-                    ],
-                }
-            ],
-        }
-    ).spec.nodes[0]
-    return index_registry(base_reg.model_copy(update={"nodes": (*base_reg.nodes, const_node)}))
+    return index_registry(registry_with_constant_f64(base))
 
 
 def test_indexed_reads_wait_for_selected_writer_and_copy_through_views() -> None:

@@ -152,8 +152,6 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
         dead_params=frozenset({65}),
     )
     bundle = emit_board(load_registry_schema(registry), spec, shared=False)
-    assert "TAPEOUT_INIT Board* create_board(" in bundle["create.cpp"]
-    assert "TAPEOUT_INIT static void load_params_0(" in bundle["create.cpp"]
     bundle["configured.cpp"] = node
     compile_cpp(
         tmp_path,

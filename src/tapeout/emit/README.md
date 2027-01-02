@@ -90,4 +90,4 @@ A node with a [cleanup method](../../../CONTRIBUTING.md#cleanup) runs it once pe
 
 For scratch, the compiler chooses the smaller of mixed and type-grouped layouts. Construction uses separate heap storage. Use `reuse=False` for comparison.
 
-See [construction](../../../tests/emit/test_construction.py), [group execution](../../../tests/emit/test_execution.py), [storage planning](../../../tests/emit/test_storage.py), [scratch reuse](../../../tests/emit/test_scratch.py), [native lifetimes](../../../tests/emit/test_native.py) and [loading](../../../tests/emit/test_loader.py).
+See [construction](../../../tests/emit/test_construction.py), [group execution and scratch reuse](../../../tests/emit/test_execution.py), [storage planning](../../../tests/emit/test_storage.py), [native lifetimes](../../../tests/emit/test_native.py) and [loading](../../../tests/emit/test_loader.py).

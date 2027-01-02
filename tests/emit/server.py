@@ -1,22 +1,110 @@
 """Build a generated board and drive it live from a test."""
 
+import functools
 import json
-import os
 import subprocess
 import tempfile
 import threading
 from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any
+from typing import IO
 
 from tapeout import Graph
 from tapeout.compile import compile_board, export_params_json
 from tapeout.registry import RegistrySpec
-from tests.emit import _reflectcpp_include
+from tests.emit import (
+    _CPP,
+    _build_shared_board,
+    _cache_dir,
+    _cached_board_obj,
+    _compile_to,
+    _current_toolchain,
+    _Toolchain,
+)
 
 _TIMEOUT = 10
+
+type JsonValue = None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]
+type JsonObject = dict[str, JsonValue]
+
+
+@dataclass(frozen=True, slots=True)
+class _ServerRuntime:
+    board_obj: Path
+    server_obj: Path
+    default_server: Path
+
+
+@functools.cache
+def _server_runtime(toolchain: _Toolchain) -> _ServerRuntime:
+    rt_dir = _cache_dir() / f"server_rt_{toolchain.key_digest}"
+    rt_dir.mkdir(parents=True, exist_ok=True)
+    board_obj = _cached_board_obj(toolchain)
+    includes = (
+        f"-I{_CPP / 'include'}",
+        "-isystem",
+        str(toolchain.reflectcpp),
+        *toolchain.nlohmann_json_flags,
+    )
+    sources = (
+        (_CPP / "src/server.cpp", rt_dir / "server.o"),
+        (_CPP / "src/server_main.cpp", rt_dir / "server_main.o"),
+    )
+
+    def compile_one(pair: tuple[Path, Path]) -> Path:
+        src, dst = pair
+        return _compile_to([*toolchain.base_compile, "-fPIC", *includes, "-c", str(src)], dst)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        server_obj, main_obj = list(pool.map(compile_one, sources))
+
+    default_server = _compile_to(
+        [*toolchain.link_flags, str(board_obj), str(server_obj), str(main_obj), *toolchain.dl_libs],
+        rt_dir / "tapeout_server",
+    )
+    return _ServerRuntime(board_obj, server_obj, default_server)
+
+
+def _build_custom_server(
+    toolchain: _Toolchain, runtime: _ServerRuntime, main: Path, tmp_path: Path
+) -> Path:
+    resolved = main.resolve()
+    main_obj = tmp_path / "main.o"
+    subprocess.run(
+        [
+            *toolchain.base_compile,
+            "-iquote",
+            str(resolved.parent),
+            f"-I{_CPP / 'include'}",
+            f"-I{_CPP / 'tests'}",
+            f"-I{tmp_path}",
+            "-isystem",
+            str(toolchain.reflectcpp),
+            *toolchain.nlohmann_json_flags,
+            "-c",
+            str(resolved),
+            "-o",
+            str(main_obj),
+        ],
+        check=True,
+    )
+    server_exe = tmp_path / "test_server"
+    subprocess.run(
+        [
+            *toolchain.link_flags,
+            str(runtime.board_obj),
+            str(runtime.server_obj),
+            str(main_obj),
+            *toolchain.dl_libs,
+            "-o",
+            str(server_exe),
+        ],
+        check=True,
+    )
+    return server_exe
 
 
 class BoardError(Exception):
@@ -30,7 +118,7 @@ class Board:
         self._process = process
         self._stderr = stderr
 
-    def set(self, /, **externals: Any) -> None:
+    def set(self, /, **externals: object) -> None:
         """Set externals in order. ``None`` marks a pulse or an invalid value."""
         for name, value in externals.items():
             self._run("set_external", name=name, value=value)
@@ -38,28 +126,34 @@ class Board:
     def call(self, group: str | None = None, *, cleanup: bool = True) -> None:
         """Run every trigger or one named group. Skip cleanup to see which events fired."""
         command = "call" if group is None else "call_group"
-        name = {} if group is None else {"name": group}
-        self._run(command if cleanup else f"{command}_main_only", **name)
+        if group is None:
+            self._run(command if cleanup else f"{command}_main_only")
+        else:
+            self._run(command if cleanup else f"{command}_main_only", name=group)
 
     def cleanup(self) -> None:
         self._run("call_cleanup")
 
-    def get(self, name: str) -> Any:
+    def get(self, name: str) -> JsonValue:
         """Read a plain output. An invalid value is ``None``."""
         return self._run("get_output", name=name)["data"]
 
-    def event(self, name: str) -> tuple[Any, bool]:
+    def event(self, name: str) -> tuple[JsonValue, bool]:
         """Read an event output as its value and whether it fired."""
         reply = self._run("get_event", name=name)
-        return reply["data"], reply["fired"]
+        fired = reply["fired"]
+        assert isinstance(fired, bool)
+        return reply["data"], fired
 
-    def _run(self, command: str, **fields: Any) -> dict[str, Any]:
+    def _run(self, command: str, **fields: object) -> JsonObject:
         reply = self.send({"cmd": command, **fields})
         if reply["status"] != "ok":
-            raise BoardError(reply["message"])
+            message = reply["message"]
+            assert isinstance(message, str)
+            raise BoardError(message)
         return reply
 
-    def send(self, command: dict[str, Any] | str) -> dict[str, Any]:
+    def send(self, command: Mapping[str, object] | str) -> JsonObject:
         """Send one raw command and return the raw reply."""
         line = command if isinstance(command, str) else json.dumps(command, allow_nan=False)
         assert "\n" not in line, "send one command at a time"
@@ -89,7 +183,7 @@ class Board:
             self._process.wait()
             raise self._exit_error()
         try:
-            result: dict[str, Any] = json.loads(reply)
+            result: JsonObject = json.loads(reply)
         except json.JSONDecodeError as error:
             error.add_note(f"board wrote {reply!r} instead of a reply")
             raise
@@ -105,7 +199,7 @@ class Board:
         return self._stderr.read()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Server:
     """A built board. Every ``start`` runs it in a new process."""
 
@@ -144,11 +238,24 @@ class Server:
                 raise
 
     def exchange(
-        self, commands: Sequence[dict[str, Any] | str], params: str | None = None
-    ) -> list[dict[str, Any]]:
+        self, commands: Sequence[Mapping[str, object] | str], params: str | None = None
+    ) -> list[JsonObject]:
         """Send raw commands to a new board and return the raw replies."""
         with self.start(params) as board:
             return [board.send(command) for command in commands]
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedServer:
+    """A built board paired with its exported default parameters."""
+
+    server: Server
+    params_json: str
+
+    @contextmanager
+    def start(self, params: str | None = None) -> Iterator[Board]:
+        with self.server.start(self.params_json if params is None else params) as board:
+            yield board
 
 
 @contextmanager
@@ -168,50 +275,13 @@ def build_server(
     tmp_path: Path, bundle: Mapping[str, str], *, main: Path | None = None,
     node_source: Path | None = None,
 ) -> Server:
-    source = Path(__file__).resolve().parents[2]
-    board = tmp_path / "board"
-    board.mkdir()
-    for name, text in bundle.items():
-        (board / name).write_text(text, encoding="utf-8")
+    toolchain = _current_toolchain()
+    runtime = _server_runtime(toolchain)
+    server_exe = (
+        runtime.default_server
+        if main is None
+        else _build_custom_server(toolchain, runtime, main, tmp_path)
+    )
 
-    (tmp_path / "CMakeLists.txt").write_text("""\
-cmake_minimum_required(VERSION 3.24)
-project(board_test LANGUAGES CXX)
-add_subdirectory("${TAPEOUT_SOURCE_DIR}" tapeout)
-tapeout_add_board(plugin DIRECTORY board)
-if(NODE_SOURCE)
-    target_sources(plugin PRIVATE "${NODE_SOURCE}")
-endif()
-target_compile_options(plugin PRIVATE $<TARGET_PROPERTY:tapeout_server,COMPILE_OPTIONS>)
-target_link_options(plugin PRIVATE $<TARGET_PROPERTY:tapeout_testing,INTERFACE_LINK_OPTIONS>)
-target_include_directories(plugin PRIVATE
-    "${TAPEOUT_SOURCE_DIR}/cpp/tests" "${CMAKE_CURRENT_SOURCE_DIR}")
-if(SERVER_MAIN)
-    add_executable(test_server "${SERVER_MAIN}")
-    target_include_directories(test_server PRIVATE
-        "${TAPEOUT_SOURCE_DIR}/cpp/tests" "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_compile_options(test_server PRIVATE $<TARGET_PROPERTY:tapeout_server,COMPILE_OPTIONS>)
-    target_link_libraries(test_server PRIVATE tapeout_testing)
-    set(server test_server)
-else()
-    set(server tapeout_server)
-endif()
-add_custom_target(run_files DEPENDS plugin ${server})
-file(GENERATE OUTPUT server.path CONTENT "$<TARGET_FILE:${server}>")
-file(GENERATE OUTPUT plugin.path CONTENT "$<TARGET_FILE:plugin>")
-""", encoding="utf-8")
-    build = tmp_path / "build"
-    subprocess.run([
-        "cmake", "-G", "Ninja", "-S", tmp_path, "-B", build,
-        f"-DTAPEOUT_SOURCE_DIR={source}",
-        f"-DTAPEOUT_SANITIZE={os.environ.get('TAPEOUT_SANITIZE', 'OFF')}",
-        f"-DFETCHCONTENT_SOURCE_DIR_REFLECTCPP={_reflectcpp_include().parent}",
-        f"-DSERVER_MAIN={main.resolve() if main else ''}",
-        f"-DNODE_SOURCE={node_source.resolve() if node_source else ''}",
-    ], check=True, env={"CXX": "clang++", **os.environ})
-    subprocess.run([
-        "cmake", "--build", build, "--parallel", "4", "--target", "run_files",
-    ], check=True)
-    return Server(tuple(
-        (build / f"{name}.path").read_text(encoding="utf-8") for name in ("server", "plugin")
-    ))
+    plugin = _build_shared_board(toolchain, tmp_path / "board", bundle, node_source=node_source)
+    return Server((str(server_exe), str(plugin)))
