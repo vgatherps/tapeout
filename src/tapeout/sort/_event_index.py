@@ -83,10 +83,6 @@ class _FramePathIndex:
         self._cached_query_frame: int = -1
         self._cached_query: _OpenFrameQueryState | None = None
 
-        # Instrumentation counters for scaling tests.
-        self.eligibility_checks: int = 0
-        self.frame_parent_visits: int = 0
-
     # ===== Event registration & handler pulling =====
 
     def add_ready_handler(
@@ -243,7 +239,7 @@ class _FramePathIndex:
             if self._open_depth == 0:
                 self._closed_push_log.clear()
 
-    # ===== Event selection & diagnostics =====
+    # ===== Event selection =====
 
     def find_next_event(
         self,
@@ -254,27 +250,6 @@ class _FramePathIndex:
         if current_frame_idx == 0:
             return self._find_next_root_event(held_plain_calls)
         return self._find_next_nested_event(current_frame_idx)
-
-    def retained_internal_heap_entries(self) -> int:
-        """Return total entries currently retained across all internal event sets."""
-        cached_entries = (
-            len(self._cached_query.compat_events) if self._cached_query is not None else 0
-        )
-        return (
-            len(self._root_ready_internal)
-            + sum(len(s) for s in self._open_frame_ready.values())
-            + sum(len(s) for s in self._active_closed_events_by_path.values())
-            + cached_entries
-        )
-
-    def count_event_heap_entries(self, ev_idx: int) -> int:
-        """Return how many internal event sets currently reference `ev_idx`."""
-        count = 1 if ev_idx in self._root_ready_internal else 0
-        count += sum(1 for s in self._open_frame_ready.values() if ev_idx in s)
-        count += sum(1 for s in self._active_closed_events_by_path.values() if ev_idx in s)
-        if self._cached_query is not None:
-            count += sum(1 for e, _ in self._cached_query.compat_events if e == ev_idx)
-        return count
 
     # ===== Root & nested lookup helpers =====
 
@@ -323,7 +298,6 @@ class _FramePathIndex:
         cached = memo.get(p_path_id)
         if cached is not None:
             return cached == open_depth
-        self.eligibility_checks += 1
         if self._path_depth[p_path_id] < open_depth:
             return False
 
@@ -332,7 +306,6 @@ class _FramePathIndex:
         curr = p_path_id
         path_parent = self._path_parent
         while curr not in memo:
-            self.frame_parent_visits += 1
             trail.append(curr)
             curr = path_parent[curr]
 

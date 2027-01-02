@@ -4,6 +4,9 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any
+
+import pytest
 
 from tapeout.codegen import MagicSpec, generate_bundle
 from tapeout.registry import RegistrySpec
@@ -15,16 +18,14 @@ def load_generated_module(path: Path, *, name: str | None = None) -> ModuleType:
     spec = importlib.util.spec_from_file_location(mod_name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = mod
-    try:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, mod_name, mod)
         spec.loader.exec_module(mod)
-    finally:
-        sys.modules.pop(mod_name, None)
     return mod
 
 
 def generate_and_load(
-    directory: Path, registry: RegistrySpec | Path, *, name: str = "nodes",
+    directory: Path, registry: RegistrySpec | dict[str, Any] | Path, *, name: str = "nodes",
     magic: MagicSpec | None = None,
 ) -> ModuleType:
     """Generate a Python bundle from ``registry`` into ``directory`` and import it."""

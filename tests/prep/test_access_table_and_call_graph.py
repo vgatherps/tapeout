@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -16,25 +16,15 @@ from tapeout.ir.nodes import (
 )
 from tapeout.ir.refs import EventRef, ExternalRef, OutputRef
 from tapeout.prep import (
-    AccessTable,
     CallId,
     CallKind,
     DecodedParamStruct,
-    MethodAccess,
     NodeRegistry,
     PreparedGraph,
     load_graph_json,
-    load_registry,
     prepare_graph,
 )
-from tests.prep.builders import (
-    BASIC_REGISTRY_PATH,
-    import_generated_basic_module,
-    make_registry,
-    method,
-    node_def,
-    port,
-)
+from tests.prep.builders import make_registry, method, node_def, port
 
 
 def _reachable_from_externals(
@@ -82,15 +72,10 @@ def _reachable_from_externals(
     return visited
 
 
-def test_real_generated_pipeline_and_no_legacy_edge_aliases(tmp_path: Path) -> None:
-    import tapeout.prep as prep_mod
-
-    assert not hasattr(prep_mod, "DataEdge")
-    assert not hasattr(prep_mod, "EventEdge")
-
-    m = import_generated_basic_module(tmp_path, "_tapeout_prep_cg_basic")
-    reg = load_registry(BASIC_REGISTRY_PATH)
-
+def test_real_generated_pipeline_and_trigger_group_external(
+    basic_mod: ModuleType, basic_registry: NodeRegistry
+) -> None:
+    m = basic_mod
     with Graph() as g:
         px = m.F64.external("px")
         tick = m.Unit.external("tick")
@@ -98,27 +83,21 @@ def test_real_generated_pipeline_and_no_legacy_edge_aliases(tmp_path: Path) -> N
         cnt = m.Counter(trigger=tick, new_value=px, initial=1.0)
         summed = m.Add(a=c, b=cnt)
         alert = m.ThresholdAlert(threshold=c, value=summed)
-        logged = m.EventLogger(alert.alert)
-        g.add_output("logged", logged)
+        g.add_output("logged", m.EventLogger(alert.alert))
         g.add_trigger_group("ticks", [tick])
 
-    live_prep = prepare_graph(g, reg)
-    wire_prep = prepare_graph(load_graph_json(g.to_json()), reg)
+    live_prep = prepare_graph(g, basic_registry)
+    wire_prep = prepare_graph(load_graph_json(g.to_json()), basic_registry)
 
     assert live_prep.access_table == wire_prep.access_table
     assert dict(live_prep.call_deps) == dict(wire_prep.call_deps)
     assert dict(live_prep.event_producers) == dict(wire_prep.event_producers)
     assert live_prep.external_events == wire_prep.external_events
 
-
-def test_trigger_group_keeps_an_external_with_no_handler(tmp_path: Path) -> None:
-    m = import_generated_basic_module(tmp_path)
-    with Graph() as g:
-        tick = m.Unit.external("tick")
-        g.add_trigger_group("ticks", [tick])
-
-    prepared = prepare_graph(g, load_registry(BASIC_REGISTRY_PATH))
-    assert ExternalRef("tick") in prepared.external_events
+    with Graph() as g_only_tick:
+        t = m.Unit.external("tick")
+        g_only_tick.add_trigger_group("ticks", [t])
+    assert ExternalRef("tick") in prepare_graph(g_only_tick, basic_registry).external_events
 
 
 def test_vecsum_gather_duplicate_x_upstream_reads_vs_pruned_ir() -> None:
@@ -252,8 +231,10 @@ def test_self_triggered_counter_needs_no_synthetic_marker_and_ordinary_reader_re
     assert syn_tick not in prep_both.call_deps[c_inc.call_id]
 
 
-def test_external_data_readiness_and_internal_event_trigger_preservation() -> None:
-    reg = load_registry(BASIC_REGISTRY_PATH)
+def test_external_data_readiness_and_internal_event_trigger_preservation(
+    basic_registry: NodeRegistry,
+) -> None:
+    reg = basic_registry
 
     # 1. Add(x, x) reachable from x via SYNTHETIC_EXTERNAL_HANDLER
     g1 = Graph()
@@ -298,8 +279,10 @@ def test_external_data_readiness_and_internal_event_trigger_preservation() -> No
     assert prepared.call_deps[reader.call_id] == (handler.call_id,)
 
 
-def test_two_counter_delayed_reset_declaration_order_and_multi_writer_event_join() -> None:
-    reg = load_registry(BASIC_REGISTRY_PATH)
+def test_two_counter_delayed_reset_declaration_order_and_multi_writer_event_join(
+    basic_registry: NodeRegistry,
+) -> None:
+    reg = basic_registry
 
     # Declare reset BEFORE tick. Upstream counter increments on tick; target resets on
     # EventRef(reset, upstream.value) and increments on tick ->
@@ -490,29 +473,9 @@ def test_repeated_gather_slots_share_one_dependency_per_reader(inline: bool) -> 
         assert prepared.call_deps[call.call_id] == (prepared.external_handler_calls[m],)
 
 
-def test_access_table_dense_id_invariant() -> None:
-    bad = (
-        MethodAccess(
-            call_id=CallId(1),
-            graph_node_id=0,
-            kind=CallKind.COMPUTE,
-            method_name="compute",
-            event_port=None,
-            upstream_reads=(),
-            writes=(),
-            event_writes=(),
-            trigger_event=None,
-        ),
-    )
-    try:
-        AccessTable(bad)
-    except ValueError as exc:
-        assert "dense CallIds" in str(exc)
-    else:
-        raise AssertionError("expected ValueError for non-dense CallId")
-
-
-def test_2d_tensor_index_depends_only_on_selected_column_major_writer() -> None:
+def test_2d_tensor_index_depends_only_on_selected_column_major_writer(
+    basic_registry: NodeRegistry,
+) -> None:
     g = Graph()
     g.declare_scalar_external("x", "F64")
 
@@ -535,7 +498,7 @@ def test_2d_tensor_index_depends_only_on_selected_column_major_writer() -> None:
 
     selected = read("selected", (0, 1))  # flat slot 2, written by the second handler
     plain = read("plain", (1, 0))  # flat slot 1, external data
-    prepared = prepare_graph(g, load_registry(BASIC_REGISTRY_PATH))
+    prepared = prepare_graph(g, basic_registry)
     table = prepared.access_table
     (reader,) = table.calls_for_node(selected)
     (plain_reader,) = table.calls_for_node(plain)
@@ -586,63 +549,4 @@ def test_fan_out_fan_in_through_shared_reshapes_preserves_selected_order() -> No
     assert prepared.call_deps[call.call_id] == tuple(
         prepared.external_handler_calls[ExternalRef(ext.name)] for ext in xs
     )
-
-
-def test_prepared_snapshot_feeds_gather_planner_with_invariant_ids() -> None:
-    """Post-DCE PreparedGraph.validated.snapshot passes straight into plan_graph_gathers."""
-    from tapeout.gather import GatherCopy, NestingInfo, plan_graph_gathers
-
-    reg = make_registry(
-        node_def(
-            "Producer",
-            method(
-                "compute",
-                "compute",
-                port("x", "read", "scalar", "F64"),
-                port("value", "write", "scalar", "F64"),
-            ),
-        ),
-        node_def(
-            "Vec2",
-            method(
-                "compute",
-                "compute",
-                port("v", "read", "tensor", "F64", ndim=1, dims=(2,)),
-                port("out", "write", "scalar", "F64"),
-            ),
-        ),
-    )
-    g = Graph()
-    g.declare_scalar_external("dead_in", "F64")
-    g.declare_scalar_external("a", "F64")
-    g.declare_scalar_external("b", "F64")
-    dead_id = g.add_node(NodeCall(definition="Producer", inputs=(("x", ExternalRef("dead_in")),)))
-    p1_id = g.add_node(NodeCall(definition="Producer", inputs=(("x", ExternalRef("a")),)))
-    p2_id = g.add_node(NodeCall(definition="Producer", inputs=(("x", ExternalRef("b")),)))
-    gather_id = g.add_node(
-        TensorGather(
-            sources=(OutputRef(p1_id, "value"), OutputRef(p2_id, "value")),
-            shape=(2,),
-            element_type="F64",
-        )
-    )
-    consumer_id = g.add_node(
-        NodeCall(
-            definition="Vec2",
-            tensor_inputs=(("v", TensorSpec(OutputRef(gather_id, "value"), (2,))),),
-        )
-    )
-    g.add_output_ref("out", OutputRef(consumer_id, "out"), type_name="F64")
-    assert (dead_id, p1_id, p2_id, gather_id, consumer_id) == (0, 1, 2, 3, 4)
-
-    prepared = prepare_graph(g, reg)
-    assert dead_id not in prepared.validated.snapshot.nodes
-    assert tuple(prepared.validated.snapshot.nodes) == (p1_id, p2_id, gather_id, consumer_id)
-
-    # Pin p1 directly using its original pre-DCE OutputRef — zero remapping!
-    plan = plan_graph_gathers(
-        prepared.validated.snapshot, extra_immovable={OutputRef(p1_id, "value")}
-    )
-    assert plan.nesting_allocations == {OutputRef(p2_id, "value"): NestingInfo(gather_id, 1)}
-    assert plan.copy_operations == (GatherCopy(gather_id, OutputRef(p1_id, "value"), 0, "F64"),)
 

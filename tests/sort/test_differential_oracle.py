@@ -62,7 +62,6 @@ class RefLiveTracker:
         )
         self._live: set[EdgeId] = set()
         self._frontier: set[EdgeId] = set()
-        self._cut_epoch: int = 0
         self._dirty: set[NodeId] = set()
 
     def _is_opaque(self, nid: NodeId) -> bool:
@@ -110,12 +109,6 @@ class RefLiveTracker:
         self._live.clear()
         self._record_delta_changes(before)
 
-    def notify_cut(self) -> None:
-        self._cut_epoch += 1
-
-    def cut_epoch(self) -> int:
-        return self._cut_epoch
-
     def count_live(self) -> int:
         return len(self._live)
 
@@ -124,9 +117,6 @@ class RefLiveTracker:
 
     def live_edges(self) -> frozenset[EdgeId]:
         return frozenset(self._live)
-
-    def consumes_live(self, nid: NodeId) -> bool:
-        return bool(self._live & self._consumed.get(nid, set()))
 
     def compute_delta(self, nid: NodeId) -> int:
         if self._is_opaque(nid):
@@ -163,9 +153,6 @@ class RefLiveTracker:
         created, retired = self.storage_delta(nid)
         return created - retired
 
-    def is_retiring_or_consumes_live(self, nid: NodeId) -> bool:
-        return self.consumes_live(nid) or self.storage_delta(nid)[1] > 0
-
     def drain_dirty_nodes(self) -> tuple[NodeId, ...]:
         out = tuple(sorted(self._dirty))
         self._dirty.clear()
@@ -194,7 +181,7 @@ class RefSortView:
         return 1 if hints is None else hints.weight
 
     def cut_epoch(self) -> int:
-        return self._tracker.cut_epoch()
+        return 0
 
     def weight_since_last_cut(self) -> int:
         return 0 if self._weight_getter is None else self._weight_getter()
@@ -210,12 +197,6 @@ class RefSortView:
 
     def storage_frontier_delta(self, node: NodeId) -> int:
         return self._tracker.storage_frontier_delta(node)
-
-    def consumes_live(self, node: NodeId) -> bool:
-        return self._tracker.consumes_live(node)
-
-    def is_retiring_or_consumes_live(self, node: NodeId) -> bool:
-        return self._tracker.is_retiring_or_consumes_live(node)
 
     def drain_dirty_nodes(self) -> tuple[NodeId, ...]:
         return self._tracker.drain_dirty_nodes()
@@ -548,7 +529,6 @@ def brute_force_breadboard_oracle(
                 tracker.clear_all()
                 prev_live = 0
                 weight_since_cut = 0
-                tracker.notify_cut()
 
             items.append(NodeItem(nid))
             scheduled.add(nid)
@@ -646,7 +626,7 @@ def _make_seeded_differential_graph(seed: int) -> ExecutionGraph:
     return g
 
 
-def test_200_seeded_graphs_differential_against_bruteforce_oracle() -> None:
+def test_seeded_graphs_differential_against_bruteforce_oracle() -> None:
     cut_cfg = CutConfig(
         transition_threshold=4,
         accumulation_threshold=8,
@@ -682,7 +662,7 @@ def test_200_seeded_graphs_differential_against_bruteforce_oracle() -> None:
         validate_plan(expected_wavefront, g)
         assert actual_wavefront == expected_wavefront, f"Wavefront mismatch on seed {seed}"
 
-        # 3. Tight WavefrontConfig reused across all 200 seeds (also exercises session isolation!).
+        # 3. Reuse the tight policy across seeds to check session isolation.
         expected_tight = brute_force_breadboard_oracle(
             g,
             cut_config=cut_cfg,

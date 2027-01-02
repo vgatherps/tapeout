@@ -10,12 +10,12 @@ from tapeout.ir import EventRef, EventTensorSpec, ExternalRef, Graph, NodeCall, 
 from tapeout.prep import (
     GraphLoadError,
     GraphValidationError,
+    NodeRegistry,
     load_graph_json,
-    load_registry,
     prepare_graph,
 )
 from tapeout.registry import NodeSpec, PortSpec, map_error
-from tests.prep.builders import BASIC_REGISTRY_PATH, method, node_def, port, scalar_params
+from tests.prep.builders import method, node_def, port, scalar_params
 
 _X = port("x", "read", "scalar", "F64")
 _Y = port("y", "write", "scalar", "F64")
@@ -46,22 +46,22 @@ def test_map_error_names_refused_kind(node: NodeSpec, reason: str) -> None:
     assert error is not None and reason in error
 
 
-def test_cannot_map_event_output_even_on_dead_node() -> None:
+def test_cannot_map_event_output_even_on_dead_node(basic_registry: NodeRegistry) -> None:
     g = Graph()
     g.declare_tensor_external("x", "F64", (2,))
     x = TensorSpec(ExternalRef("x"), (2,))
     g.add_node(NodeCall("Pulse", map_shape=(2,), tensor_inputs=(("input", x),)))
     with pytest.raises(GraphValidationError, match="node 0: .*Pulse.*event output 'pulse'"):
-        prepare_graph(g, load_registry(BASIC_REGISTRY_PATH))
+        prepare_graph(g, basic_registry)
 
 
-def test_map_requires_tensor_input() -> None:
+def test_map_requires_tensor_input(basic_registry: NodeRegistry) -> None:
     g = Graph()
     g.declare_scalar_external("x", "F64")
     x = ExternalRef("x")
     g.add_node(NodeCall("Add", map_shape=(2,), inputs=(("a", x), ("b", x))))
     with pytest.raises(GraphValidationError, match="node 0: .*Add.*at least one tensor input"):
-        prepare_graph(g, load_registry(BASIC_REGISTRY_PATH))
+        prepare_graph(g, basic_registry)
 
 
 @pytest.mark.parametrize(("shape", "error"), [
@@ -90,7 +90,7 @@ def test_mapped_ports_need_a_map_shape() -> None:
         Instance("Add", {}, mapped_ports=frozenset({"a"}))
 
 
-def test_different_map_shape_is_not_deduplicated_or_broadcast() -> None:
+def test_different_map_shape_is_not_deduplicated_or_broadcast(basic_registry: NodeRegistry) -> None:
     g = Graph()
     g.declare_tensor_external("x", "F64", (2, 3))
     x = TensorSpec(ExternalRef("x"), (2, 3))
@@ -98,14 +98,14 @@ def test_different_map_shape_is_not_deduplicated_or_broadcast() -> None:
     g.add_node(call)
     g.add_node(replace(call, map_shape=(3, 2)))
     with pytest.raises(GraphValidationError, match="node 1: .*Interleaved.*'input'.*shape"):
-        prepare_graph(g, load_registry(BASIC_REGISTRY_PATH))
+        prepare_graph(g, basic_registry)
 
 
-def test_tensor_event_must_match_map_shape() -> None:
+def test_tensor_event_must_match_map_shape(basic_registry: NodeRegistry) -> None:
     g = Graph()
     g.declare_tensor_external("x", "F64", (4,))
     x = ExternalRef("x")
     event = EventTensorSpec(EventRef(x, x), (4,))
     g.add_node(NodeCall("EventLogger", map_shape=(2, 2), tensor_events=(("log", event),)))
     with pytest.raises(GraphValidationError, match="node 0: .*EventLogger.*'log'.*shape"):
-        prepare_graph(g, load_registry(BASIC_REGISTRY_PATH))
+        prepare_graph(g, basic_registry)

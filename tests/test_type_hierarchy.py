@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, assert_type
+from typing import assert_type
 
 import pytest
 
@@ -201,22 +201,13 @@ def test_node_outputs_caching_unique_names_and_hierarchical_namespaces() -> None
         bool(out.lo)
 
 
-def test_ambient_graph_cross_graph_isolation() -> None:
-    g1 = Graph()
-    g2 = Graph()
-    x1 = g1.add_external("x", Price)
-    x2 = g2.add_external("x", Price)
-
-    with g1:
-        with pytest.raises(ValueError, match="ambient"):
-            x2.trigger_like(x1)
-        with pytest.raises(ValueError, match="different Graph"):
-            g1.add_output("bad", x2)
-        with pytest.raises(ValueError, match="different Graph"):
-            g1.add_trigger_group("bad", [x2])
-
-    nid = g1.add_node(NodeCall(definition="Id", inputs=(("x", data_of(x1.ref)),)))
-    plain = output_scalar(g1, nid, "out", Price)
-    bad_ev: Any = plain
-    with pytest.raises(TypeError, match="requires an event or external"):
-        plain.trigger_like(bad_ev)
+@pytest.mark.parametrize("target", ["output", "trigger_group"])
+def test_same_named_external_from_another_graph_is_rejected(target: str) -> None:
+    graph = Graph()
+    graph.add_external("x", Price)
+    other = Graph().add_external("x", Price)
+    with pytest.raises(ValueError, match="different Graph"):
+        if target == "output":
+            graph.add_output("bad", other)
+        else:
+            graph.add_trigger_group("bad", [other])

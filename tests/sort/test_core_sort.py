@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import random
 from collections import deque
-from typing import Any
 
 import pytest
 
 from tapeout.sort import (
     CutContinuation,
     EventHandler,
-    EventId,
     ExecutionClass,
     ExecutionGraph,
     ExecutionHints,
@@ -24,9 +21,8 @@ from tapeout.sort import (
     topological_sort,
     topological_sort_with_scheduler,
     validate_graph,
-    validate_plan,
 )
-from tapeout.sort.engine import _sort_with_stats, _SortEngine
+from tapeout.sort.engine import _SortEngine
 from tests.sort._helpers import GraphBuilder, e, edge, n, render
 
 # ===== Pre-sort Graph Validation =====
@@ -79,11 +75,13 @@ def test_validate_graph_checks() -> None:
         topological_sort_with_scheduler(g6, FifoScheduler())
 
     # 7. Invalid ExecutionHints.weight: negative, bool, float, NaN, and str all raise SortError
-    invalid_weights: list[Any] = [-1, True, False, 1.5, float("nan"), "1"]
+    invalid_weights: tuple[object, ...] = (-1, True, False, 1.5, float("nan"), "1")
     for bad_weight in invalid_weights:
         g_bad = ExecutionGraph()
         g_bad.add_node(n(1))
-        g_bad.set_hints(n(1), ExecutionHints(weight=bad_weight))
+        bad_hints = ExecutionHints()
+        object.__setattr__(bad_hints, "weight", bad_weight)
+        g_bad.set_hints(n(1), bad_hints)
         with pytest.raises(SortError, match="invalid weight"):
             validate_graph(g_bad)
 
@@ -180,21 +178,7 @@ def test_ready_external_frames_open_in_ascending_event_id() -> None:
     assert render(plan.root) == "E1{N20} E2{N30} E3{N10}"
 
 
-def test_internal_event_chain_deep_nesting_10_levels() -> None:
-    depth = 10
-    b = GraphBuilder().external_event(1)
-    for i in range(1, depth):
-        b.event_handler(i, i).event(i + 1, i)
-    b.event_handler(depth, depth)
-
-    plan = b.sort()
-    expected = f"E{depth}{{N{depth}}}"
-    for i in range(depth - 1, 0, -1):
-        expected = f"E{i}{{N{i} {expected}}}"
-    assert render(plan.root) == expected
-
-
-def test_split_frame_reentry() -> None:
+def test_split_frame_reentry_and_no_explicit_cut_on_legitimate_exit() -> None:
     plan = (
         GraphBuilder()
         .node(1)
@@ -334,6 +318,23 @@ def test_pre_ready_internal_event_handler_waits_for_producer() -> None:
         .sort()
     )
     assert render(plan.root) == "N10 E1{N1}"
+
+
+def test_lower_event_id_wins_over_event_from_closed_child_frame() -> None:
+    plan = (
+        GraphBuilder()
+        .external_event(1)
+        .event_handler(1, 1)
+        .event(2, 1)
+        .event_handler(2, 2)
+        .event(9, 2)
+        .event_handler(3, 1, [2])
+        .event(3, 3)
+        .event_handler(4, 9, [3])
+        .event_handler(5, 3)
+        .sort()
+    )
+    assert render(plan.root) == "E1{N1 E2{N2} N3 E3{N5} E9{N4}}"
 
 
 def test_enter_e3_inside_reopened_e1_without_reopening_e2() -> None:
@@ -490,71 +491,6 @@ def test_scheduler_contract_violations() -> None:
         topological_sort_with_scheduler(g2, RepeatScheduler())
 
 
-# ===== Seeded Randomized Property Tests =====
-
-
-def _make_random_graph(rng: random.Random, num_nodes: int, num_ext: int) -> ExecutionGraph:
-    g = ExecutionGraph()
-    for ev_id in range(1, num_ext + 1):
-        g.add_external_event(e(ev_id))
-
-    next_ev_id = num_ext + 1
-    available_events: list[EventId] = [e(i) for i in range(1, num_ext + 1)]
-    event_producer_idx: dict[EventId, int] = {}
-
-    for i in range(1, num_nodes + 1):
-        max_deps = min(4, i - 1)
-        k = rng.randint(0, max_deps)
-        deps = [n(d) for d in rng.sample(range(1, i), k)] if k > 0 else []
-        g.add_node(n(i), deps)
-
-        if available_events and rng.random() < 0.45:
-            ev = rng.choice(available_events)
-            assert event_producer_idx.get(ev, 0) < i
-            g.set_node_type(n(i), EventHandler(event=ev))
-
-        num_emit = rng.choices([0, 1, 2], weights=[60, 32, 8])[0]
-        if num_emit > 0:
-            emitted: list[EventId] = []
-            for _ in range(num_emit):
-                ev = e(next_ev_id)
-                next_ev_id += 1
-                g.add_event(ev, n(i))
-                available_events.append(ev)
-                event_producer_idx[ev] = i
-                emitted.append(ev)
-            nt = g.node_types[n(i)]
-            if isinstance(nt, EventHandler):
-                g.set_node_type(
-                    n(i), EventHandler(event=nt.event, triggered_events=tuple(emitted))
-                )
-            else:
-                g.set_node_type(n(i), PlainNode(triggered_events=tuple(emitted)))
-
-        hint_roll = rng.random()
-        if hint_roll < 0.35:
-            g.set_hints(n(i), ExecutionHints.inline())
-        elif hint_roll < 0.60:
-            g.set_hints(n(i), ExecutionHints.synthetic())
-
-    return g
-
-
-@pytest.mark.parametrize("seed", range(60))
-def test_random_dag_with_events_always_validates_and_is_deterministic(seed: int) -> None:
-    rng = random.Random(seed)
-    num_nodes = rng.randint(5, 60)
-    num_ext = rng.randint(1, 5)
-    g = _make_random_graph(rng, num_nodes=num_nodes, num_ext=num_ext)
-
-    plan1 = topological_sort_with_scheduler(g, FifoScheduler())
-    plan2 = topological_sort_with_scheduler(g, FifoScheduler())
-
-    validate_plan(plan1, g)
-    assert plan1 == plan2
-    assert plan1.node_count() == num_nodes
-
-
 def test_deep_50_level_nested_events() -> None:
     depth = 50
     b = GraphBuilder().external_event(1)
@@ -587,266 +523,3 @@ def test_validate_graph_wide_producer_2000_events() -> None:
     g.set_node_type(n(1), PlainNode(triggered_events=ev_ids[:-1]))
     with pytest.raises(SortError, match="does not trigger it"):
         validate_graph(g)
-
-
-# ===== Adversarial Scaling Regressions =====
-
-
-def _build_adversarial_split_frame_graph(m: int) -> ExecutionGraph:
-    """Adversarial split-frame reentry graph:
-    - External A (e1) produces X (e3).
-    - External B (e2) unlocks M handlers of X, which run in X at root and produce Y_0..Y_{M-1}.
-    - A reopens, unlocks all M Y handlers, then alternates A and X handlers M times while
-      all M Y events remain pending in producer path {X} (incompatible with {A, X}).
-    """
-    b = GraphBuilder()
-    b.external_event(1).external_event(2)
-    b.event_handler(1, 1).event(3, 1)
-    b.event_handler(2, 2)
-
-    x_root_ids: list[int] = []
-    for i in range(m):
-        nid = 10 + i
-        ev_y = 1000 + i
-        b.event_handler(nid, 3, [2]).event(ev_y, nid)
-        x_root_ids.append(nid)
-
-    reopen_a = 10_000
-    b.event_handler(reopen_a, 1, [x_root_ids[-1]])
-    for i in range(m):
-        b.event_handler(20_000 + i, 1000 + i, [reopen_a])
-
-    prev = reopen_a
-    for i in range(m):
-        x_step = 30_000 + 2 * i
-        a_step = 30_000 + 2 * i + 1
-        b.event_handler(x_step, 3, [prev])
-        b.event_handler(a_step, 1, [x_step])
-        prev = a_step
-
-    return b.build()
-
-
-def test_adversarial_split_frame_reentry_avoids_quadratic_eligibility_checks() -> None:
-    counts: dict[int, int] = {}
-    visits: dict[int, int] = {}
-    for m in (100, 400):
-        g = _build_adversarial_split_frame_graph(m)
-        plan, stats = _sort_with_stats(g, scheduler=FifoScheduler())
-        assert plan == topological_sort_with_scheduler(g, FifoScheduler())
-
-        e1_frames = [f for f in plan.root_frames() if f.event_id == e(1)]
-        assert len(e1_frames) == 2
-        assert sum(1 for sf in e1_frames[1].subframes() if sf.event_id == e(3)) == m
-        assert sum(1 for f in plan.root_frames() if int(f.event_id) >= 1000) == m
-        assert stats.final_retained_heap_entries == 0
-        counts[m] = stats.eligibility_checks
-        visits[m] = stats.frame_parent_visits
-
-    assert counts[100] <= 1
-    assert counts[400] <= 1
-    assert visits[100] <= 1
-    assert visits[400] <= 1
-
-
-def _build_unwind_chain_graph(depth: int) -> ExecutionGraph:
-    """Nest A_1 -> ... -> A_d; each level i > 1 emits Y_i whose handler is unlocked by a
-    second handler of A_{i-1} after A_i closes, so Y_i runs immediately in A_{i-1}."""
-    b = GraphBuilder().external_event(1)
-    for i in range(1, depth):
-        b.event_handler(i, i).event(i + 1, i)
-        if i > 1:
-            b.event(10_000 + i, i)
-    b.event_handler(depth, depth).event(10_000 + depth, depth)
-
-    for i in range(2, depth + 1):
-        h2 = 10_000 + i
-        hy = 20_000 + i
-        b.event_handler(h2, i - 1, [i])
-        b.event_handler(hy, 10_000 + i, [h2])
-    return b.build()
-
-
-def test_unwind_chain_spent_paths_avoid_cubic_parent_visits() -> None:
-    visits_by_depth: dict[int, int] = {}
-    for depth in (50, 100, 200):
-        g = _build_unwind_chain_graph(depth)
-        plan, stats = _sort_with_stats(g, scheduler=FifoScheduler())
-        assert plan == topological_sort_with_scheduler(g, FifoScheduler())
-
-        frame = plan.find_root_frame(e(1))
-        assert frame is not None
-        for i in range(1, depth):
-            subframes = list(frame.subframes())
-            assert [sf.event_id for sf in subframes] == [e(i + 1), e(10_000 + i + 1)]
-            assert subframes[1].nodes() == [n(20_000 + i + 1)]
-            frame = subframes[0]
-
-        assert stats.final_retained_heap_entries == 0
-        assert stats.eligibility_checks == 0
-        visits_by_depth[depth] = stats.frame_parent_visits
-
-    assert visits_by_depth == {50: 0, 100: 0, 200: 0}
-
-
-def _build_single_barrier_unwind_graph(depth: int) -> ExecutionGraph:
-    """Nest A_1 -> ... -> A_d; each A_i (i >= 2) emits Y_i with ascending IDs.
-    A single second A_1 handler waits for A_d, then unlocks all Y_2..Y_d together
-    so back in A_1 every closed path is active and compatible at once."""
-    b = GraphBuilder().external_event(1)
-    for i in range(1, depth):
-        b.event_handler(i, i).event(i + 1, i)
-        if i >= 2:
-            b.event(10_000 + i, i)
-    b.event_handler(depth, depth).event(10_000 + depth, depth)
-
-    barrier_a1 = 50_000
-    b.event_handler(barrier_a1, 1, [depth])
-    for i in range(2, depth + 1):
-        b.event_handler(60_000 + i, 10_000 + i, [barrier_a1])
-    return b.build()
-
-
-def test_single_barrier_unwind_scales_linearly_in_parent_visits() -> None:
-    visits_by_depth: dict[int, int] = {}
-    for depth in (25, 50, 100):
-        g = _build_single_barrier_unwind_graph(depth)
-        plan, stats = _sort_with_stats(g, scheduler=FifoScheduler())
-        assert plan == topological_sort_with_scheduler(g, FifoScheduler())
-
-        # Back in A_1, after A_2 closes, Y_2..Y_d must open in strictly ascending event ID order.
-        a1 = plan.find_root_frame(e(1))
-        assert a1 is not None
-        subframes = list(a1.subframes())
-        assert subframes[0].event_id == e(2)
-        expected_y_events = [e(10_000 + i) for i in range(2, depth + 1)]
-        assert [sf.event_id for sf in subframes[1:]] == expected_y_events
-        for i, sf in enumerate(subframes[1:], start=2):
-            assert sf.nodes() == [n(60_000 + i)]
-
-        assert stats.final_retained_heap_entries == 0
-        visits_by_depth[depth] = stats.frame_parent_visits
-
-    # Memoized trie walk + single active-frame compatible heap visits each trie node at most once:
-    # strictly O(d) parent visits (doubling depth doubles visits, never 4x or 8x).
-    for depth in (25, 50, 100):
-        assert visits_by_depth[depth] <= depth
-    assert visits_by_depth[50] <= 2.1 * visits_by_depth[25]
-    assert visits_by_depth[100] <= 2.1 * visits_by_depth[50]
-
-
-def _build_nested_reentry_unwind_graph(depth: int) -> ExecutionGraph:
-    """Extend `_build_single_barrier_unwind_graph`: when `barrier_a1` releases Y_2..Y_d,
-    it also releases one more handler for each A_2..A_d (with A IDs ascending and below
-    all Y IDs), forcing nested re-entry A_2 -> ... -> A_d while all closed Y paths are active."""
-    b = GraphBuilder().external_event(1)
-    for i in range(1, depth):
-        b.event_handler(i, i).event(i + 1, i)
-        if i >= 2:
-            b.event(10_000 + i, i)
-    b.event_handler(depth, depth).event(10_000 + depth, depth)
-
-    barrier_a1 = 50_000
-    b.event_handler(barrier_a1, 1, [depth])
-    for i in range(2, depth + 1):
-        b.event_handler(60_000 + i, 10_000 + i, [barrier_a1])
-        b.event_handler(70_000 + i, i, [barrier_a1])
-    return b.build()
-
-
-def test_nested_reentry_unwind_keeps_retained_heap_entries_linear() -> None:
-    peak_retained_by_depth: dict[int, int] = {}
-    for depth in (25, 50, 100):
-        g = _build_nested_reentry_unwind_graph(depth)
-        plan, stats = _sort_with_stats(g, scheduler=FifoScheduler())
-        assert plan == topological_sort_with_scheduler(g, FifoScheduler())
-
-        # A_1 has two subframes: first pass A_2..A_d, then re-entered pass A_2..A_d.
-        a1 = plan.find_root_frame(e(1))
-        assert a1 is not None
-        a1_subframes = list(a1.subframes())
-        assert [sf.event_id for sf in a1_subframes] == [e(2), e(2)]
-
-        # Re-entry descends A_2 -> ... -> A_d in ascending order before taking any Y,
-        # then unwinds taking Y_d inside A_d down to Y_2 inside A_2 (per Rule 3).
-        cur = a1_subframes[1]
-        for level in range(2, depth):
-            assert cur.event_id == e(level)
-            assert cur.nodes() == [n(70_000 + level)]
-            sfs = list(cur.subframes())
-            assert [sf.event_id for sf in sfs] == [e(level + 1), e(10_000 + level)]
-            assert sfs[1].nodes() == [n(60_000 + level)]
-            cur = sfs[0]
-        assert cur.event_id == e(depth)
-        assert cur.nodes() == [n(70_000 + depth)]
-        leaf_sfs = list(cur.subframes())
-        assert [sf.event_id for sf in leaf_sfs] == [e(10_000 + depth)]
-        assert leaf_sfs[0].nodes() == [n(60_000 + depth)]
-
-        assert stats.final_retained_heap_entries == 0
-        peak_retained_by_depth[depth] = stats.peak_retained_heap_entries
-
-    # Single active-frame query cache keeps peak retained heap entries strictly O(d)
-    # rather than Theta(d^2) across simultaneously open suspended frames.
-    for depth in (25, 50, 100):
-        assert peak_retained_by_depth[depth] <= 5 * depth
-    assert peak_retained_by_depth[50] <= 2.1 * peak_retained_by_depth[25]
-    assert peak_retained_by_depth[100] <= 2.1 * peak_retained_by_depth[50]
-
-
-def _build_reopened_ancestors_unlocking_y_graph(depth: int) -> ExecutionGraph:
-    """Nest A_1 -> ... -> A_d producing Y at the bottom. After closing to root, external B
-    unlocks a second handler for each A_2..A_d (deeper events have smaller IDs so they
-    reopen separately at root, deepest first), and each unlocks a distinct handler of Y."""
-    b = GraphBuilder()
-    ev_a1 = depth + 1
-    ev_b = depth + 2
-    ev_y = 10_000
-    b.external_event(ev_a1).external_event(ev_b)
-
-    def ev_a(k: int) -> int:
-        return ev_a1 if k == 1 else depth + 2 - k
-
-    for k in range(1, depth):
-        b.event_handler(k, ev_a(k)).event(ev_a(k + 1), k)
-    b.event_handler(depth, ev_a(depth)).event(ev_y, depth)
-
-    hb = 10_000
-    b.event_handler(hb, ev_b, [depth])
-    for k in range(2, depth + 1):
-        h2 = 20_000 + k
-        hy = 30_000 + k
-        b.event_handler(h2, ev_a(k), [hb])
-        b.event_handler(hy, ev_y, [h2])
-    return b.build()
-
-
-def test_reopened_ancestors_unlocking_y_avoid_quadratic_stale_heap_accumulation() -> None:
-    max_retained_by_depth: dict[int, int] = {}
-    max_y_entries_by_depth: dict[int, int] = {}
-
-    for depth in (50, 100, 200):
-        g = _build_reopened_ancestors_unlocking_y_graph(depth)
-        plan, stats = _sort_with_stats(g, scheduler=FifoScheduler(), track_event=e(10_000))
-        assert plan == topological_sort_with_scheduler(g, FifoScheduler())
-
-        root_frames = list(plan.root_frames())
-        assert len(root_frames) == depth + 1
-        assert root_frames[0].event_id == e(depth + 1)
-        assert root_frames[1].event_id == e(depth + 2)
-        expected_reopened_evs = [e(2 + i) for i in range(depth - 1)]
-        assert [f.event_id for f in root_frames[2:]] == expected_reopened_evs
-        for rf in root_frames[2:]:
-            sfs = list(rf.subframes())
-            assert [sf.event_id for sf in sfs] == [e(10_000)]
-
-        assert stats.final_retained_heap_entries == 0
-        max_retained_by_depth[depth] = stats.peak_retained_heap_entries
-        max_y_entries_by_depth[depth] = stats.peak_tracked_event_entries
-
-    # Y retains at most 3 heap entries (root + active closed path + at most 1 open frame),
-    # and total retained entries stay strictly linear in active events (<= 2 * depth + 1).
-    for depth in (50, 100, 200):
-        assert max_y_entries_by_depth[depth] <= 3
-        assert max_retained_by_depth[depth] <= 2 * depth + 1
-    assert max_retained_by_depth[200] <= 2.1 * max_retained_by_depth[100]

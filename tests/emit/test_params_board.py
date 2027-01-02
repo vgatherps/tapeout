@@ -3,19 +3,18 @@
 import json
 import subprocess
 from pathlib import Path
-from typing import Any
+from types import ModuleType
 
 import numpy as np
 import pytest
 
 from tapeout import Graph, Tensor, per_element
-from tapeout.codegen import generate_bundle
 from tapeout.compile import compile_board, export_params, export_params_json
 from tapeout.prep import load_graph_json
 from tapeout.registry import RegistrySpec, load_registry_schema
 from tests.emit import _compile_init_expect_failure, dump_registry
+from tests.emit._generated import generate_and_load
 from tests.emit.server import Server, build_server
-from tests.test_codegen import _import_module_from_path
 
 
 @pytest.fixture(scope="module")
@@ -37,13 +36,7 @@ int main() { return tapeout::dump_registry(std::cout, std::cerr); }
     return load_registry_schema(path)
 
 
-def _bindings(directory: Path, registry: RegistrySpec) -> Any:
-    path = directory / "param_nodes.py"
-    path.write_text(generate_bundle(registry))
-    return _import_module_from_path(path.stem, path)
-
-
-def _graph(m: Any) -> Graph:
+def _graph(m: ModuleType) -> Graph:
     with Graph() as g:
         x = m.F64.external("x")
         cfg = m.ClampConfig(band={"lo": -1, "hi": 3}, gain=m.string(scale=2), label="test")
@@ -64,13 +57,13 @@ def _graph(m: Any) -> Graph:
 
 
 @pytest.fixture(scope="module")
-def m(tmp_path_factory: pytest.TempPathFactory, registry: RegistrySpec) -> Any:
-    return _bindings(tmp_path_factory.mktemp("bindings"), registry)
+def m(tmp_path_factory: pytest.TempPathFactory, registry: RegistrySpec) -> ModuleType:
+    return generate_and_load(tmp_path_factory.mktemp("bindings"), registry, name="param_nodes")
 
 
 @pytest.fixture(scope="module")
 def board(
-    tmp_path_factory: pytest.TempPathFactory, registry: RegistrySpec, m: Any
+    tmp_path_factory: pytest.TempPathFactory, registry: RegistrySpec, m: ModuleType
 ) -> tuple[Server, str]:
     directory = tmp_path_factory.mktemp("board")
     graph = _graph(m)
@@ -106,7 +99,7 @@ def test_bad_nested_param_names_path(
     assert f"clamp.{error}" in exc.value.stderr
 
 
-def test_container_params_reach_node(board: tuple[Server, str], m: Any) -> None:
+def test_container_params_reach_node(board: tuple[Server, str], m: ModuleType) -> None:
     server, params = board
     with server.start(params) as b:
         b.set(x=4)
@@ -138,7 +131,7 @@ def test_container_params_reach_node(board: tuple[Server, str], m: Any) -> None:
             m.Segment(range=values)
 
 
-def test_matrix_param_is_row_major_on_the_wire(board: tuple[Server, str], m: Any) -> None:
+def test_matrix_param_is_row_major_on_the_wire(board: tuple[Server, str], m: ModuleType) -> None:
     server, params = board
     with server.start(params) as b:
         b.set(v=[1, 2, 4])
@@ -181,7 +174,7 @@ def test_mapped_board_rejects_wrong_number_of_values(board: tuple[Server, str]) 
     assert "expected 3 per-element values, got 2" in exc.value.stderr
 
 
-def test_per_element_shape_mismatch_names_node(m: Any) -> None:
+def test_per_element_shape_mismatch_names_node(m: ModuleType) -> None:
     with Graph():
         tick = m.Unit.external("tick")
         x = m.F64.external("x")
@@ -192,7 +185,7 @@ def test_per_element_shape_mismatch_names_node(m: Any) -> None:
         assert reset.is_lazy
 
 
-def test_edit_named_params_and_reload(board: tuple[Server, str], m: Any) -> None:
+def test_edit_named_params_and_reload(board: tuple[Server, str], m: ModuleType) -> None:
     server, _ = board
     records = export_params(_graph(m))
     params = {r["unique_name"]: r for r in records if "unique_name" in r}
@@ -220,6 +213,6 @@ def test_stale_nested_field_type_fails_build(tmp_path: Path, registry: RegistryS
     )
     raw["nodes"][0]["params"]["fields"][0]["fields"][1].update(type="f32", cpp_type="float")
     stale = load_registry_schema(raw)
-    bundle = compile_board(_graph(_bindings(tmp_path, stale)), stale)
+    bundle = compile_board(_graph(generate_and_load(tmp_path, stale)), stale)
     message = "parameter struct tapeout_test::Band field hi: registry type f32 does not match"
     assert message in _compile_init_expect_failure(tmp_path, bundle)

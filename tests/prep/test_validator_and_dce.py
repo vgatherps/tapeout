@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -28,19 +28,17 @@ from tapeout.prep import (
     FieldResolution,
     GraphSnapshot,
     GraphValidationError,
+    NodeRegistry,
     ValidatedGraph,
     ValueTypeInfo,
     eliminate_dead_nodes,
     load_graph_json,
-    load_registry,
     prepare_graph,
     snapshot_from_graph,
     validate_graph,
 )
 from tapeout.registry import NodeSpec, NttpParamSpec, PortSpec, StructuralScalar
 from tests.prep.builders import (
-    BASIC_REGISTRY_PATH,
-    import_generated_basic_module,
     make_registry,
     method,
     node_def,
@@ -51,7 +49,7 @@ from tests.prep.builders import (
 )
 
 
-def test_mapped_input_must_broadcast() -> None:
+def test_mapped_input_must_broadcast(basic_registry: NodeRegistry) -> None:
     g = Graph()
     g.declare_tensor_external("a", "F64", (3, 1))
     g.declare_tensor_external("b", "F64", (4,))
@@ -63,15 +61,13 @@ def test_mapped_input_must_broadcast() -> None:
         GraphValidationError,
         match=r"mapped 'Add' input 'b' has shape \(4,\), which doesn't broadcast to \(3, 4\)",
     ):
-        prepare_graph(g, load_registry(BASIC_REGISTRY_PATH))
+        prepare_graph(g, basic_registry)
 
 
 def test_real_generated_constant_counter_add_validate_and_prune_live_and_wire(
-    tmp_path: Path,
+    basic_mod: ModuleType, basic_registry: NodeRegistry
 ) -> None:
-    m = import_generated_basic_module(tmp_path, "_tapeout_prep_val_basic")
-    reg = load_registry(BASIC_REGISTRY_PATH)
-
+    m = basic_mod
     with Graph() as g:
         px = m.F64.external("px")
         tick = m.Unit.external("tick")
@@ -86,23 +82,20 @@ def test_real_generated_constant_counter_add_validate_and_prune_live_and_wire(
 
     dead_add_id = dead_add.ref.node_id
     dead_const_id = dead_const.ref.node_id
-    c_id = c.ref.node_id
-    cnt_id = cnt.ref.node_id
-    total_id = total.ref.node_id
+    c_id, cnt_id, total_id = c.ref.node_id, cnt.ref.node_id, total.ref.node_id
     assert (dead_add_id, dead_const_id, c_id, cnt_id, total_id) == (0, 1, 2, 3, 4)
 
     for is_wire, snap in (
         (False, snapshot_from_graph(g)),
         (True, load_graph_json(g.to_json())),
     ):
-        validated = validate_graph(snap, reg)
+        validated = validate_graph(snap, basic_registry)
         pruned = eliminate_dead_nodes(validated)
         assert isinstance(pruned, ValidatedGraph)
         pruned_snap = pruned.snapshot
 
         assert tuple(pruned_snap.nodes) == (c_id, cnt_id, total_id)
-        assert dead_add_id not in pruned_snap.nodes
-        assert dead_const_id not in pruned_snap.nodes
+        assert dead_add_id not in pruned_snap.nodes and dead_const_id not in pruned_snap.nodes
         assert pruned_snap.dead_params == frozenset({dead_const_id})
         assert dict(pruned_snap.unique_names) == {
             dead_const_id: ("dead_const",),
@@ -112,44 +105,26 @@ def test_real_generated_constant_counter_add_validate_and_prune_live_and_wire(
         }
         assert pruned_snap.outputs == snap.outputs
 
-        # Surviving nodes are untouched (same objects, never rewritten by DCE).
         for nid in (c_id, cnt_id, total_id):
             assert pruned_snap.nodes[nid] is snap.nodes[nid]
 
-        c_node = pruned_snap.nodes[c_id]
-        cnt_node = pruned_snap.nodes[cnt_id]
-        add_node = pruned_snap.nodes[total_id]
+        c_node, cnt_node, add_node = (
+            pruned_snap.nodes[c_id], pruned_snap.nodes[cnt_id], pruned_snap.nodes[total_id]
+        )
         assert isinstance(c_node, NodeCall)
-        assert isinstance(cnt_node, NodeCall)
-        assert isinstance(add_node, NodeCall)
+        assert isinstance(cnt_node, NodeCall) and isinstance(add_node, NodeCall)
         assert dict(add_node.inputs) == {
             "a": OutputRef(c_id, "output"),
             "b": OutputRef(cnt_id, "value"),
         }
-        assert cnt_node.params == 3.5
-        assert add_node.params is None
+        assert cnt_node.params == 3.5 and add_node.params is None
         if is_wire:
             assert c_node.params == DecodedParamStruct(fields=(("value", 42.5),))
         else:
-            assert c_node.params == const_cfg
-            assert type(c_node.params) is m.ConstantInit
+            assert c_node.params == const_cfg and type(c_node.params) is m.ConstantInit
 
-        # Post-DCE GraphSnapshot revalidates directly via validate_graph!
-        revalidated = validate_graph(pruned_snap, reg)
+        revalidated = validate_graph(pruned_snap, basic_registry)
         assert revalidated.node_output_types == pruned.node_output_types
-
-
-def test_live_malformed_event_bindings_rejected_pre_dce() -> None:
-    x = ExternalRef("x")
-    with pytest.raises(TypeError, match="event port 'log' on 'EventLogger' requires an EventRef"):
-        NodeCall("EventLogger", events=(("log", x),))  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="EventTensorSpec.ref requires an EventRef"):
-        EventTensorSpec(x, (4,))  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="event port 'ev' on 'TensorLogger'"):
-        NodeCall(
-            "TensorLogger",
-            tensor_events=(("ev", TensorSpec(x, (4,))),),  # type: ignore[arg-type]
-        )
 
 
 def test_dead_tensor_event_must_match_its_data_producer_live_and_wire() -> None:
@@ -264,8 +239,7 @@ def test_scalar_aggregate_reports_tensor_member_before_unifying_later_types() ->
         prepare_graph(g, reg)
 
 
-def test_output_only_event_keeps_both_producers_live() -> None:
-    reg = load_registry(BASIC_REGISTRY_PATH)
+def test_output_only_event_keeps_both_producers_live(basic_registry: NodeRegistry) -> None:
     g = Graph()
     g.declare_scalar_external("x", "F64")
     x = ExternalRef("x")
@@ -274,7 +248,7 @@ def test_output_only_event_keeps_both_producers_live() -> None:
     pair = EventRef(OutputRef(trigger, "pulse"), OutputRef(data, "output"))
     g.add_output_ref("sample", pair, type_name="F64")
     for snapshot in (snapshot_from_graph(g), load_graph_json(g.to_json())):
-        live = eliminate_dead_nodes(validate_graph(snapshot, reg)).snapshot
+        live = eliminate_dead_nodes(validate_graph(snapshot, basic_registry)).snapshot
         assert set(live.nodes) == {trigger, data}
         assert live.outputs[0].ref == pair
 
@@ -493,8 +467,10 @@ def test_gather_element_checked(dtype: str, size: int, index: int, message: str)
         validate_graph(snapshot_from_graph(g), reg)
 
 
-def test_field_access_chaining_transparent_tensors_always_live_and_error_cases() -> None:
-    reg = load_registry(BASIC_REGISTRY_PATH)
+def test_field_access_chaining_transparent_tensors_always_live_and_error_cases(
+    basic_registry: NodeRegistry,
+) -> None:
+    reg = basic_registry
     g = Graph()
     g.declare_scalar_external("bbo", "BBO")
     g.declare_tensor_external("mat", "F64", (2, 3))

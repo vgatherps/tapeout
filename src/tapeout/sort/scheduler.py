@@ -60,14 +60,6 @@ class SortView(Protocol):
         """Predict the net `created - retired` storage-frontier delta if `node` runs next."""
         ...
 
-    def consumes_live(self, node: NodeId) -> bool:
-        """Return whether `node` consumes at least one currently register-live edge."""
-        ...
-
-    def is_retiring_or_consumes_live(self, node: NodeId) -> bool:
-        """Return whether `node` consumes any live edge or retires a storage-frontier edge."""
-        ...
-
     def drain_dirty_nodes(self) -> tuple[NodeId, ...]:
         """Return and clear nodes whose retiring live/frontier counts recently changed."""
         ...

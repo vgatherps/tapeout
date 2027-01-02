@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Hashable
 from dataclasses import dataclass
-from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -13,13 +13,12 @@ from tapeout.compile import export_params_json
 from tapeout.ir import Graph, NodeCall
 from tapeout.prep import (
     GraphValidationError,
+    NodeRegistry,
     load_graph_dict,
     load_graph_json,
-    load_registry,
     prepare_graph,
     snapshot_from_graph,
 )
-from tests.prep.builders import BASIC_REGISTRY_PATH, import_generated_basic_module
 
 
 @pytest.mark.parametrize("value", [False, 0, 0.0, ""])
@@ -62,9 +61,10 @@ def test_nested_descriptors_keep_wire_objects_and_nonfinite_strings() -> None:
     }]
 
 
-def test_parameter_aliases_survive_pruning_with_original_ids(tmp_path: Path) -> None:
-    m = import_generated_basic_module(tmp_path)
-    registry = load_registry(BASIC_REGISTRY_PATH)
+def test_parameter_aliases_survive_pruning_with_original_ids(
+    basic_mod: ModuleType, basic_registry: NodeRegistry
+) -> None:
+    m = basic_mod
     with Graph() as graph:
         cfg = m.ConstantInit(value=3)
         removed = m.Constant(cfg).unique_name("removed")
@@ -81,7 +81,7 @@ def test_parameter_aliases_survive_pruning_with_original_ids(tmp_path: Path) -> 
         {"unique_name": "also_kept", "value": {"value": 3.0}},
     ]
     for original in (graph, wire):
-        live = prepare_graph(original, registry).validated.snapshot
+        live = prepare_graph(original, basic_registry).validated.snapshot
         assert set(live.nodes) == {2, 3}
         assert live.dead_params == {0}
         assert live.unique_names[0] == ("removed",)
@@ -93,4 +93,4 @@ def test_parameter_aliases_survive_pruning_with_original_ids(tmp_path: Path) -> 
     conflicting = graph.to_dict()
     conflicting["nodes"][2]["unique_names"] = ["removed"]
     with pytest.raises(GraphValidationError, match="duplicate unique_name 'removed'"):
-        prepare_graph(load_graph_dict(conflicting), registry)
+        prepare_graph(load_graph_dict(conflicting), basic_registry)

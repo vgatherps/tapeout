@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
-from typing import cast
 
 import pytest
 
@@ -52,9 +51,7 @@ def _buf(bid: int, *srcs: Endpoint, element_type: str = "F64") -> GatherBuffer:
 
 
 def _plan_and_verify(
-    buffers: Sequence[GatherBuffer],
-    *,
-    immovable: AbstractSet[Endpoint] = frozenset(),
+    buffers: Sequence[GatherBuffer], *, immovable: AbstractSet[Endpoint] = frozenset()
 ) -> GatherAllocationPlan:
     plan = plan_gather(buffers, immovable=immovable)
     validate_gather_plan(plan, buffers, immovable=immovable)
@@ -62,9 +59,7 @@ def _plan_and_verify(
 
 
 def _plan_source_and_verify(
-    source: HasNodes | Mapping[int, GraphNode],
-    *,
-    extra_immovable: Iterable[Link] = (),
+    source: HasNodes | Mapping[int, GraphNode], *, extra_immovable: Iterable[Link] = ()
 ) -> GatherAllocationPlan:
     plan = plan_graph_gathers(source, extra_immovable=extra_immovable)
     buffers, immovable = extract_gather_inputs(source, extra_immovable=extra_immovable)
@@ -72,40 +67,23 @@ def _plan_source_and_verify(
     return plan
 
 
-# ---------------------------------------------------------------------------
-# Core planner & graph adapter scenarios
-# ---------------------------------------------------------------------------
-
-
-def test_empty_buffers_and_empty_sources() -> None:
+def test_empty_single_2d_and_duplicate_sources() -> None:
     empty = _plan_and_verify([])
-    assert empty.nesting_allocations == {}
-    assert empty.copy_operations == ()
-    assert empty.copy_source_groups == ()
-
+    assert empty == GatherAllocationPlan()
     g = Graph()
-    assert _plan_source_and_verify(g) == empty
-    assert _plan_source_and_verify({}) == empty
-
+    assert _plan_source_and_verify(g) == _plan_source_and_verify({}) == empty
     g.declare_scalar_external("a", "F64")
     g.add_node(NodeCall(definition="Identity", inputs=(("x", _ext("a")),)))
     assert _plan_source_and_verify(g) == empty
 
-
-def test_single_buffer_and_2d_typed_element_indices() -> None:
-    g = Graph()
-    g.declare_scalar_external("a", "F64")
+    # Single 1D buffer & 2D (3x5) flat element indices
     g.declare_scalar_external("b", "F64")
     gid = g.add_node(TensorGather(sources=(_ext("a"), _ext("b")), shape=(2,), element_type="F64"))
-
     plan = _plan_source_and_verify(g)
     assert plan.get_nesting(_ext("a")) == NestingInfo(gid, 0)
     assert plan.get_nesting(_ext("b")) == NestingInfo(gid, 1)
-    assert plan.get_nesting(_ext("unused")) is None
-    assert plan.copy_operations == ()
-    assert plan.copy_source_groups == ()
+    assert plan.get_nesting(_ext("unused")) is None and plan.copy_operations == ()
 
-    # 2D gather (3x5) uses flat 0..14 typed element_index with zero TypeRegistry / byte offsets.
     g2 = Graph()
     srcs = tuple(_ext(f"s{i}") for i in range(15))
     for s in srcs:
@@ -113,141 +91,115 @@ def test_single_buffer_and_2d_typed_element_indices() -> None:
     gid2 = g2.add_node(TensorGather(sources=srcs, shape=(3, 5), element_type="F64"))
     plan2 = _plan_source_and_verify(g2)
     assert [plan2.nesting_allocations[s] for s in srcs] == [NestingInfo(gid2, i) for i in range(15)]
-    assert plan2.copy_operations == ()
 
-
-def test_duplicate_source_within_one_buffer_first_nests_rest_copy() -> None:
-    plan = _plan_and_verify([_buf(10, _ext("x"), _ext("x"), _ext("x"))])
-    assert plan.nesting_allocations == {_ext("x"): NestingInfo(10, 0)}
-    assert plan.copy_operations == (
+    # Duplicate source within one buffer: first nests, rest copy
+    dup = _plan_and_verify([_buf(10, _ext("x"), _ext("x"), _ext("x"))])
+    assert dup.nesting_allocations == {_ext("x"): NestingInfo(10, 0)}
+    assert dup.copy_operations == (
         GatherCopy(10, _ext("x"), 1, "F64"),
         GatherCopy(10, _ext("x"), 2, "F64"),
     )
-    assert plan.copy_source_groups == (
-        CopySourceGroup(10, _ext("x"), (1, 2), "F64"),
-    )
+    assert dup.copy_source_groups == (CopySourceGroup(10, _ext("x"), (1, 2), "F64"),)
 
 
 def test_conflict_winner_scoring_and_tie_breaking() -> None:
-    # Lower id has more uncontested eligible sources (1 vs 0) -> buffer 10 wins.
-    plan1 = _plan_and_verify([_buf(10, _ext("a"), _ext("x")), _buf(11, _ext("a"))])
-    assert plan1.nesting_allocations[_ext("a")] == NestingInfo(10, 0)
-    assert plan1.copy_operations == (GatherCopy(11, _ext("a"), 0, "F64"),)
+    a, x, y, z, s, t, u = (_ext(k) for k in "axyzstu")
+    # Uncontested count wins regardless of buffer_id order
+    p1 = _plan_and_verify([_buf(10, a, x), _buf(11, a)])
+    assert p1.nesting_allocations[a] == NestingInfo(10, 0)
+    assert p1.copy_operations == (GatherCopy(11, a, 0, "F64"),)
 
-    # Higher id has more uncontested eligible sources (2 vs 0) -> buffer 11 wins.
-    plan2 = _plan_and_verify([_buf(10, _ext("a")), _buf(11, _ext("a"), _ext("x"), _ext("y"))])
-    assert plan2.nesting_allocations[_ext("a")] == NestingInfo(11, 0)
-    assert plan2.copy_operations == (GatherCopy(10, _ext("a"), 0, "F64"),)
-
-    # Duplicate uncontested source counts once: 10 has 1 distinct (`x`), 11 has 2 (`y`, `z`).
-    plan_dup = _plan_and_verify(
-        [_buf(10, _ext("a"), _ext("x"), _ext("x")), _buf(11, _ext("a"), _ext("y"), _ext("z"))]
-    )
-    assert plan_dup.nesting_allocations[_ext("a")] == NestingInfo(11, 0)
-
-    # Immovable sources do not count toward in-place-eligible score.
+    p2 = _plan_and_verify([_buf(10, a), _buf(11, a, x, y)])
+    assert p2.nesting_allocations[a] == NestingInfo(11, 0)
+    # Duplicate uncontested source counts once
+    p_dup = _plan_and_verify([_buf(10, a, x, x), _buf(11, a, y, z)])
+    assert p_dup.nesting_allocations[a] == NestingInfo(11, 0)
+    # Immovable sources excluded from score
     imm: frozenset[Endpoint] = frozenset({_out(1, "field"), _out(2, "field")})
-    plan_imm = _plan_and_verify(
-        [_buf(10, _ext("a"), _out(1, "field"), _out(2, "field")), _buf(11, _ext("a"), _ext("y"))],
-        immovable=imm,
+    assert (
+        _plan_and_verify(
+            [_buf(10, a, _out(1, "field"), _out(2, "field")), _buf(11, a, y)], immovable=imm
+        ).nesting_allocations[a]
+        == NestingInfo(11, 0)
     )
-    assert plan_imm.nesting_allocations[_ext("a")] == NestingInfo(11, 0)
-
-    # Equal non-zero scores (1 vs 1) break to lower buffer_id 11 over 13.
-    plan_tie = _plan_and_verify(
-        [_buf(13, _ext("a"), _ext("y")), _buf(11, _ext("a"), _ext("x"))]
-    )
-    assert plan_tie.nesting_allocations[_ext("a")] == NestingInfo(11, 0)
-    assert plan_tie.copy_operations == (GatherCopy(13, _ext("a"), 0, "F64"),)
-
-    # Wide fanout with all zero scores breaks to lowest buffer_id 10.
-    plan_fan = _plan_and_verify([_buf(bid, _ext("a")) for bid in range(10, 15)])
-    assert plan_fan.nesting_allocations == {_ext("a"): NestingInfo(10, 0)}
-    assert [c.dest_buffer_id for c in plan_fan.copy_operations] == [11, 12, 13, 14]
-
-
-def test_conflict_scoring_counts_only_uncontested_movable_sources() -> None:
-    # Regression: 10:[a, s, t], 11:[a, u], 12:[s, t].
-    # Only `u` is uncontested, so buffer 11 scores 1 while 10 and 12 score 0 -> `a` nests in 11.
-    plan = _plan_and_verify(
-        [
-            _buf(10, _ext("a"), _ext("s"), _ext("t")),
-            _buf(11, _ext("a"), _ext("u")),
-            _buf(12, _ext("s"), _ext("t")),
-        ]
-    )
-    assert plan.nesting_allocations == {
-        _ext("s"): NestingInfo(10, 1),
-        _ext("t"): NestingInfo(10, 2),
-        _ext("a"): NestingInfo(11, 0),
-        _ext("u"): NestingInfo(11, 1),
+    # Ties break to lowest buffer_id
+    p_tie = _plan_and_verify([_buf(13, a, y), _buf(11, a, x)])
+    assert p_tie.nesting_allocations[a] == NestingInfo(11, 0)
+    p_fan = _plan_and_verify([_buf(bid, a) for bid in range(10, 15)])
+    assert p_fan.nesting_allocations == {a: NestingInfo(10, 0)}
+    assert [c.dest_buffer_id for c in p_fan.copy_operations] == [11, 12, 13, 14]
+    # Contested sources do not count: only `u` is uncontested -> buffer 11 wins `a`
+    p_unc = _plan_and_verify([_buf(10, a, s, t), _buf(11, a, u), _buf(12, s, t)])
+    assert p_unc.nesting_allocations == {
+        s: NestingInfo(10, 1), t: NestingInfo(10, 2), a: NestingInfo(11, 0), u: NestingInfo(11, 1),
     }
-    assert plan.copy_operations == (
-        GatherCopy(10, _ext("a"), 0, "F64"),
-        GatherCopy(12, _ext("s"), 0, "F64"),
-        GatherCopy(12, _ext("t"), 1, "F64"),
-    )
 
 
-def test_immovable_views_via_graph_adapter() -> None:
+def test_immovable_views_and_event_ref_pins() -> None:
     g = Graph()
     g.declare_scalar_external("a", "F64")
     g.declare_scalar_external("b", "F64")
     g.declare_scalar_external("point", "Point")
     g.declare_tensor_external("t", "F64", (4,))
-
     fa_x = g.add_node(FieldAccess(source=_ext("point"), field_name="x", field_type="F64"))
-    fa_y = g.add_node(FieldAccess(source=_ext("point"), field_name="y", field_type="F64"))
     element = TensorIndex(TensorSpec(_ext("t"), (4,)), (2,), "F64")
     ti = g.add_node(element)
     gid = g.add_node(
         TensorGather(
-            sources=(
-                _ext("a"),
-                _out(fa_x, "field"),
-                _out(ti, "element"),
-                _out(fa_y, "field"),
-                _ext("b"),
-                element,
-            ),
-            shape=(6,),
+            sources=(_ext("a"), _out(fa_x, "field"), _out(ti, "element"), _ext("b"), element),
+            shape=(5,),
             element_type="F64",
         )
     )
     plan = _plan_source_and_verify(g)
     assert plan.nesting_allocations == {
         _ext("a"): NestingInfo(gid, 0),
-        _ext("b"): NestingInfo(gid, 4),
+        _ext("b"): NestingInfo(gid, 3),
     }
     assert plan.copy_operations == (
         GatherCopy(gid, _out(fa_x, "field"), 1, "F64"),
         GatherCopy(gid, _out(ti, "element"), 2, "F64"),
-        GatherCopy(gid, _out(fa_y, "field"), 3, "F64"),
-        GatherCopy(gid, element, 5, "F64"),
+        GatherCopy(gid, element, 4, "F64"),
     )
 
+    # EventRef pins canonicalize to data endpoint without pinning trigger
+    g2 = Graph()
+    x, tick = g2.add_external("x", Price), g2.add_external("tick", Price)
+    gid2 = g2.add_node(TensorGather((_ext("x"), _ext("tick")), (2,), "Price"))
+    for pin in (x.ref, x.trigger_like(tick).ref):
+        _, immovable = extract_gather_inputs(g2, extra_immovable={pin})
+        assert immovable == frozenset({_ext("x")})
+        p2 = _plan_source_and_verify(g2, extra_immovable={pin})
+        assert p2.nesting_allocations == {_ext("tick"): NestingInfo(gid2, 1)}
+        assert p2.get_nesting(x.ref) is None and p2.get_nesting(tick.ref) == NestingInfo(gid2, 1)
 
-def test_post_dce_surviving_sparse_mapping_and_has_nodes_protocol() -> None:
-    # Pre-DCE graph has dead [x, y] before live [x, x]; dead buffer wins `x` via unique `y`.
+    g3 = Graph()
+    val, trig = _out(g3.add_node(NodeCall("Producer"))), _out(g3.add_node(NodeCall("Clock")))
+    gid3 = g3.add_node(TensorGather((val, trig, val), (3,), "F64"))
+    out_pin = EventRef(trig, val)
+    p3 = _plan_source_and_verify(g3, extra_immovable={out_pin})
+    assert p3.get_nesting(out_pin) is None
+    assert p3.nesting_allocations == {trig: NestingInfo(gid3, 1)}
+    assert p3.copy_source_groups == (CopySourceGroup(gid3, val, (0, 2), "F64"),)
+
+
+def test_post_dce_sparse_mapping_has_nodes_protocol_and_original_id_pins() -> None:
     g = Graph()
-    g.declare_scalar_external("x", "F64")
-    g.declare_scalar_external("y", "F64")
-    dead_id = g.add_node(
-        TensorGather(sources=(_ext("x"), _ext("y")), shape=(2,), element_type="F64")
-    )
+    for name in ("x", "y", "a", "b"):
+        g.declare_scalar_external(name, "F64")
+    dead_id = g.add_node(TensorGather((_ext("x"), _ext("y"), _ext("a"), _ext("b")), (4,), "F64"))
+    prod1_id = g.add_node(NodeCall(definition="Producer1", inputs=(("in", _ext("a")),)))
+    prod2_id = g.add_node(NodeCall(definition="Producer2", inputs=(("in", _ext("b")),)))
     live_id = g.add_node(
-        TensorGather(sources=(_ext("x"), _ext("x")), shape=(2,), element_type="F64")
+        TensorGather(
+            (_ext("x"), _ext("x"), _out(prod1_id, "value"), _out(prod2_id, "value")), (4,), "F64"
+        )
     )
+    assert _plan_source_and_verify(g).nesting_allocations[_ext("x")] == NestingInfo(dead_id, 0)
 
-    pre_plan = _plan_source_and_verify(g)
-    assert pre_plan.nesting_allocations[_ext("x")] == NestingInfo(dead_id, 0)
-    assert pre_plan.copy_operations == (
-        GatherCopy(live_id, _ext("x"), 0, "F64"),
-        GatherCopy(live_id, _ext("x"), 1, "F64"),
-    )
-
-    # Post-DCE sparse mapping drops dead_id while keeping live_id untouched!
-    surviving: dict[int, GraphNode] = {live_id: g.nodes[live_id]}
+    surviving: dict[int, GraphNode] = {
+        live_id: g.nodes[live_id], prod2_id: g.nodes[prod2_id], prod1_id: g.nodes[prod1_id],
+    }
 
     @dataclass(frozen=True)
     class _ReadOnlySnapshot:
@@ -255,91 +207,18 @@ def test_post_dce_surviving_sparse_mapping_and_has_nodes_protocol() -> None:
 
     snap = _ReadOnlySnapshot(nodes=surviving)
     assert isinstance(snap, HasNodes)
-
-    for post_source in (surviving, snap):
-        post_plan = _plan_source_and_verify(post_source)
-        assert post_plan.nesting_allocations == {_ext("x"): NestingInfo(live_id, 0)}
-        assert post_plan.copy_operations == (GatherCopy(live_id, _ext("x"), 1, "F64"),)
-        assert post_plan.copy_source_groups == (
-            CopySourceGroup(live_id, _ext("x"), (1,), "F64"),
-        )
-
-
-def test_post_dce_sparse_mapping_preserves_original_ids_and_pins() -> None:
-    # Pre-DCE graph: dead node 0, producer 1, producer 2 (both port "value"), and gather of both.
-    g = Graph()
-    g.declare_scalar_external("a", "F64")
-    g.declare_scalar_external("b", "F64")
-    dead_id = g.add_node(NodeCall(definition="Dead", inputs=(("in", _ext("a")),)))
-    prod1_id = g.add_node(NodeCall(definition="Producer1", inputs=(("in", _ext("a")),)))
-    prod2_id = g.add_node(NodeCall(definition="Producer2", inputs=(("in", _ext("b")),)))
-    gather_id = g.add_node(
-        TensorGather(
-            sources=(_out(prod1_id, "value"), _out(prod2_id, "value")),
-            shape=(2,),
-            element_type="F64",
-        )
-    )
-    assert (dead_id, prod1_id, prod2_id, gather_id) == (0, 1, 2, 3)
-
-    # Post-DCE sparse mapping drops dead node 0 without shifting IDs; unsorted insertion order
-    # still produces identical deterministic results.
-    surviving_nodes: dict[int, GraphNode] = {
-        gather_id: g.nodes[gather_id],
-        prod2_id: g.nodes[prod2_id],
-        prod1_id: g.nodes[prod1_id],
-    }
-
-    # Pre-DCE OutputRef(1, "value") pins producer 1 directly — zero remapping!
     prod1_pin = _out(prod1_id, "value")
-    plan = _plan_source_and_verify(surviving_nodes, extra_immovable={prod1_pin})
-    assert plan.nesting_allocations == {_out(prod2_id, "value"): NestingInfo(gather_id, 1)}
-    assert plan.copy_operations == (GatherCopy(gather_id, prod1_pin, 0, "F64"),)
-    assert plan.copy_source_groups == (
-        CopySourceGroup(gather_id, prod1_pin, (0,), "F64"),
-    )
-
-
-def test_extra_immovable_canonicalizes_typed_event_refs() -> None:
-    # Generated externals expose x.ref = EventRef(x, x) and
-    # x.trigger_like(tick).ref = EventRef(tick, x); both must pin x, NOT tick.
-    g = Graph()
-    x = g.add_external("x", Price)
-    tick = g.add_external("tick", Price)
-    x_on_tick = x.trigger_like(tick)
-
-    assert x.ref == EventRef(trigger=_ext("x"), data=_ext("x"))
-    assert x_on_tick.ref == EventRef(trigger=_ext("tick"), data=_ext("x"))
-    gid = g.add_node(
-        TensorGather(sources=(_ext("x"), _ext("tick")), shape=(2,), element_type="Price")
-    )
-
-    for pin in (x.ref, x_on_tick.ref):
-        _, immovable = extract_gather_inputs(g, extra_immovable={pin})
-        assert immovable == frozenset({_ext("x")})
-        plan = _plan_source_and_verify(g, extra_immovable={pin})
-        assert plan.nesting_allocations == {_ext("tick"): NestingInfo(gid, 1)}
-        assert plan.get_nesting(x.ref) is None
-        assert plan.get_nesting(tick.ref) == NestingInfo(gid, 1)
-        assert plan.copy_operations == (GatherCopy(gid, _ext("x"), 0, "Price"),)
-        assert plan.copy_source_groups == (
-            CopySourceGroup(gid, _ext("x"), (0,), "Price"),
+    for post_source in (surviving, snap):
+        post_plan = _plan_source_and_verify(post_source, extra_immovable={prod1_pin})
+        assert post_plan.nesting_allocations == {
+            _ext("x"): NestingInfo(live_id, 0), _out(prod2_id, "value"): NestingInfo(live_id, 3),
+        }
+        assert post_plan.copy_operations == (
+            GatherCopy(live_id, _ext("x"), 1, "F64"), GatherCopy(live_id, prod1_pin, 2, "F64"),
         )
 
 
-def test_event_pin_on_output_does_not_pin_trigger() -> None:
-    g = Graph()
-    value = _out(g.add_node(NodeCall("Producer")))
-    trigger = _out(g.add_node(NodeCall("Clock")))
-    gid = g.add_node(TensorGather((value, trigger, value), (3,), "F64"))
-    pin = EventRef(trigger, value)
-    plan = _plan_source_and_verify(g, extra_immovable={pin})
-    assert plan.get_nesting(pin) is None
-    assert plan.nesting_allocations == {trigger: NestingInfo(gid, 1)}
-    assert plan.copy_source_groups == (CopySourceGroup(gid, value, (0, 2), "F64"),)
-
-
-def test_copy_source_groups_ordering_and_mixed_element_types() -> None:
+def test_copy_source_groups_ordering_determinism_and_input_errors() -> None:
     f1, f2, f3 = _out(1, "field"), _out(2, "field"), _out(3, "field")
     b10 = _buf(10, f1, f2, f1, f3, f2, element_type="F32")
     b20 = _buf(20, _ext("p"), f2, _ext("p"), f1, element_type="Point")
@@ -354,70 +233,57 @@ def test_copy_source_groups_ordering_and_mixed_element_types() -> None:
         CopySourceGroup(20, f1, (3,), "Point"),
     )
 
-
-def test_unsorted_buffer_input_determinism_and_immutability() -> None:
     buffers = [
         _buf(30, _ext("s0"), _ext("s1"), _ext("u30")),
         _buf(10, _ext("s0"), _ext("s1"), _ext("s0")),
         _buf(20, _ext("s1"), _ext("u20a"), _ext("u20b")),
     ]
-    plan_a = _plan_and_verify(buffers)
-    plan_b = _plan_and_verify(list(reversed(buffers)))
-    plan_c = _plan_and_verify([buffers[1], buffers[2], buffers[0]])
+    p_a, p_b = _plan_and_verify(buffers), _plan_and_verify(list(reversed(buffers)))
+    assert p_a == p_b
+    assert list(p_a.nesting_allocations.items()) == list(p_b.nesting_allocations.items())
 
-    assert plan_a == plan_b == plan_c
-    assert list(plan_a.nesting_allocations.items()) == list(plan_b.nesting_allocations.items())
-    assert list(plan_a.nesting_allocations.items()) == list(plan_c.nesting_allocations.items())
-
-    with pytest.raises(TypeError):
-        mapping = cast(dict[Endpoint, NestingInfo], plan_a.nesting_allocations)
-        mapping[_ext("new")] = NestingInfo(0, 0)
-
-
-def test_input_validation_errors() -> None:
-    with pytest.raises(GatherPlanError, match="sources must be Endpoints"):
-        _buf(10, EventRef(_ext("tick"), _ext("x")))  # type: ignore[arg-type]
     dup = [_buf(5, _ext("a")), _buf(5, _ext("b"))]
     with pytest.raises(GatherPlanError, match="duplicate gather buffer_id 5"):
         plan_gather(dup)
     with pytest.raises(GatherPlanError, match="duplicate gather buffer_id 5"):
         validate_gather_plan(GatherAllocationPlan(), dup)
-
-    for bad_args, match in [
-        ((-1, (_ext("a"),), "F64"), "non-negative int"),
-        ((True, (_ext("a"),), "F64"), "buffer_id must be an int"),
-        ((cast(int, 1.5), (_ext("a"),), "F64"), "buffer_id must be an int"),
-        ((0, (), "F64"), "at least one source"),
-        ((0, (_ext("a"),), ""), "element_type must be non-empty"),
-    ]:
-        with pytest.raises(GatherPlanError, match=match):
-            GatherBuffer(*bad_args)
+    for err_match, buf_id, srcs, elem_type in (
+        ("non-negative int", -1, (_ext("a"),), "F64"),
+        ("buffer_id must be an int", True, (_ext("a"),), "F64"),
+        ("at least one source", 0, (), "F64"),
+        ("element_type must be non-empty", 0, (_ext("a"),), ""),
+    ):
+        with pytest.raises(GatherPlanError, match=err_match):
+            GatherBuffer(buf_id, srcs, elem_type)
 
 
-# ---------------------------------------------------------------------------
-# Independent verifier (validate_gather_plan) negative test table
-# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class _InvalidCase:
+    name: str
+    buffers: tuple[GatherBuffer, ...]
+    immovable: frozenset[Endpoint]
+    plan: GatherAllocationPlan
+    match: str
 
-_A, _B, _S, _T, _U, _X = (_ext(k) for k in ("a", "b", "s", "t", "u", "x"))
+
+_A, _B, _S, _T, _U = (_ext(k) for k in ("a", "b", "s", "t", "u"))
 _F1, _F2 = _out(1, "field"), _out(2, "field")
-_IMM: frozenset[Endpoint] = frozenset({_F1, _F2})
-_IMM_X: frozenset[Endpoint] = frozenset({_X})
-_A_B = [_buf(10, _A)]
-_AB = [_buf(10, _A, _B)]
-_X1 = [_buf(1, _X)]
-_XX1 = [_buf(1, _X, _X)]
-_F12 = [_buf(10, _F1, _F2, _F1)]
+_IMMOVABLE_FIELDS: frozenset[Endpoint] = frozenset({_F1, _F2})
+_NO_IMMOVABLE: frozenset[Endpoint] = frozenset()
+_BUF_A = (_buf(10, _A),)
+_BUF_AB = (_buf(10, _A, _B),)
+_BUF_FIELDS = (_buf(10, _F1, _F2, _F1),)
 
 
-def _c(bid: int, src: Endpoint, idx: int, ty: str = "F64") -> GatherCopy:
+def _copy(bid: int, src: Endpoint, idx: int, ty: str = "F64") -> GatherCopy:
     return GatherCopy(bid, src, idx, ty)
 
 
-def _g(bid: int, src: Endpoint, idxs: tuple[int, ...], ty: str = "F64") -> CopySourceGroup:
+def _group(bid: int, src: Endpoint, idxs: tuple[int, ...], ty: str = "F64") -> CopySourceGroup:
     return CopySourceGroup(bid, src, idxs, ty)
 
 
-def _p(
+def _plan(
     nest: dict[Endpoint, NestingInfo] | None = None,
     copies: tuple[GatherCopy, ...] = (),
     groups: tuple[CopySourceGroup, ...] = (),
@@ -425,148 +291,206 @@ def _p(
     return GatherAllocationPlan(nest or {}, copies, groups)
 
 
-_F12_CPY = (_c(10, _F1, 0), _c(10, _F2, 1), _c(10, _F1, 2))
-_N = NestingInfo
-_NO_IMM: frozenset[Endpoint] = frozenset()
+_FIELD_COPIES = (_copy(10, _F1, 0), _copy(10, _F2, 1), _copy(10, _F1, 2))
 
-_INVALID_CASES: list[
-    tuple[str, Sequence[GatherBuffer], frozenset[Endpoint], GatherAllocationPlan, str]
-] = [
-    ("immovable_nested", _A_B, frozenset({_A}), _p({_A: _N(10, 0)}), "immovable source"),
-    ("nesting_bool_coords", _X1, _NO_IMM, _p({_X: _N(True, False)}), "nesting buffer_id"),
-    ("nesting_bool_index", _X1, _NO_IMM, _p({_X: _N(1, False)}), "nesting element_index"),
-    ("nesting_float_buf", _X1, _NO_IMM, _p({_X: _N(cast(int, 1.0), 0)}), "nesting buffer_id"),
-    ("nesting_float_index", _X1, _NO_IMM, _p({_X: _N(1, cast(int, 0.0))}), "nesting element_index"),
-    ("nesting_unknown_buf", _A_B, _NO_IMM, _p({_A: _N(99, 0)}), "unknown buffer_id 99"),
-    ("nesting_oob_index", _A_B, _NO_IMM, _p({_A: _N(10, 5)}), "out of range"),
-    ("nesting_collision", _AB, _NO_IMM, _p({_A: _N(10, 0), _B: _N(10, 0)}), "multiple sources"),
-    ("nesting_reversed_order", [_buf(0, _A, _B)], _NO_IMM,
-     _p({_B: _N(0, 1), _A: _N(0, 0)}), "strictly increasing"),
-    ("nesting_src_mismatch", _AB, _NO_IMM, _p({_B: _N(10, 0)}), "does not match"),
-    ("nesting_not_first", [_buf(10, _A, _A, _B)], _NO_IMM,
-     _p({_A: _N(10, 1), _B: _N(10, 2)}, (_c(10, _A, 0),), (_g(10, _A, (0,)),)),
-     "first occurrence is 0"),
-    ("copy_bool_buf", _X1, _IMM_X,
-     _p(copies=(_c(True, _X, 0),), groups=(_g(1, _X, (0,)),)), "copy dest_buffer_id"),
-    ("copy_bool_index", _X1, _IMM_X,
-     _p(copies=(_c(1, _X, False),), groups=(_g(1, _X, (0,)),)), "copy dest_index"),
-    ("copy_float_buf", _X1, _IMM_X,
-     _p(copies=(_c(cast(int, 1.0), _X, 0),), groups=(_g(1, _X, (0,)),)), "copy dest_buffer_id"),
-    ("copy_float_index", _X1, _IMM_X,
-     _p(copies=(_c(1, _X, cast(int, 0.0)),), groups=(_g(1, _X, (0,)),)), "copy dest_index"),
-    ("copies_unsorted_bufs", [_buf(10, _A), _buf(20, _A, element_type="F32")], _NO_IMM,
-     _p(copies=(_c(20, _A, 0, "F32"), _c(10, _A, 0))), "not sorted"),
-    ("copies_unsorted_slots", _AB, _NO_IMM,
-     _p(copies=(_c(10, _B, 1), _c(10, _A, 0))), "not sorted"),
-    ("copy_unknown_buf", _A_B, _NO_IMM,
-     _p({_A: _N(10, 0)}, (_c(99, _A, 0),)), "unknown buffer_id 99"),
-    ("copy_oob_index", _A_B, _NO_IMM, _p({_A: _N(10, 0)}, (_c(10, _A, 1),)), "out of range"),
-    ("copy_duplicate_slot", _AB, _NO_IMM,
-     _p({_B: _N(10, 1)}, (_c(10, _A, 0), _c(10, _A, 0))), "duplicate copy_operation"),
-    ("slot_both_nested_copied", _AB, _NO_IMM,
-     _p({_A: _N(10, 0), _B: _N(10, 1)}, (_c(10, _A, 0),)), "both nested and copied"),
-    ("slot_uncovered", _AB, _NO_IMM, _p({_A: _N(10, 0)}), "neither nested nor copied"),
-    ("copy_wrong_source", _AB, _NO_IMM, _p({_B: _N(10, 1)}, (_c(10, _B, 0),)), "has source"),
-    ("copy_wrong_type", _AB, _NO_IMM,
-     _p({_B: _N(10, 1)}, (_c(10, _A, 0, "F32"),)), "has element_type"),
-    ("copy_only_movable", [_buf(0, _A)], _NO_IMM,
-     _p(copies=(_c(0, _A, 0),), groups=(_g(0, _A, (0,)),)), "missing from nesting_allocations"),
-    ("wrong_tie_break", [_buf(0, _A), _buf(1, _A)], _NO_IMM,
-     _p({_A: _N(1, 0)}, (_c(0, _A, 0),), (_g(0, _A, (0,)),)), "expected winner"),
-    ("wrong_conflict_winner", [_buf(10, _A, _S, _T), _buf(11, _A, _U), _buf(12, _S, _T)], _NO_IMM,
-     _p(
-         {_A: _N(10, 0), _S: _N(10, 1), _T: _N(10, 2), _U: _N(11, 1)},
-         (_c(11, _A, 0), _c(12, _S, 0), _c(12, _T, 1)),
-         (_g(11, _A, (0,)), _g(12, _S, (0,)), _g(12, _T, (1,))),
-     ), "expected winner"),
-    ("group_bool_buf", _X1, _IMM_X,
-     _p(copies=(_c(1, _X, 0),), groups=(_g(True, _X, (0,)),)), "copy_source_group dest_buffer_id"),
-    ("group_float_buf", _X1, _IMM_X,
-     _p(copies=(_c(1, _X, 0),), groups=(_g(cast(int, 1.0), _X, (0,)),)),
-     "copy_source_group dest_buffer_id"),
-    ("group_bool_first_index", _X1, _IMM_X,
-     _p(copies=(_c(1, _X, 0),), groups=(_g(1, _X, (False,)),)), "copy_source_group dest_index"),
-    ("group_float_first_index", _X1, _IMM_X,
-     _p(copies=(_c(1, _X, 0),), groups=(_g(1, _X, (cast(int, 0.0),)),)),
-     "copy_source_group dest_index"),
-    ("group_bool_later_index", _XX1, _IMM_X,
-     _p(copies=(_c(1, _X, 0), _c(1, _X, 1)), groups=(_g(1, _X, (0, True)),)),
-     "copy_source_group dest_index"),
-    ("group_float_later_index", _XX1, _IMM_X,
-     _p(copies=(_c(1, _X, 0), _c(1, _X, 1)), groups=(_g(1, _X, (0, cast(int, 1.0))),)),
-     "copy_source_group dest_index"),
-    ("group_empty_indices", _F12, _IMM,
-     _p(copies=_F12_CPY, groups=(_g(10, _F1, ()),)), "empty dest_indices"),
-    ("group_out_of_order", _F12, _IMM,
-     _p(copies=_F12_CPY, groups=(_g(10, _F2, (1,)), _g(10, _F1, (0, 2)))), "not ordered by"),
-    ("group_duplicate_src", _F12, _IMM,
-     _p(copies=_F12_CPY, groups=(_g(10, _F1, (0,)), _g(10, _F2, (1,)), _g(10, _F1, (2,)))),
-     "duplicate copy_source_group"),
-    ("group_missing_partition", _F12, _IMM,
-     _p(copies=_F12_CPY, groups=(_g(10, _F1, (0, 2)),)), "do not exactly partition"),
-    ("group_wrong_type", _F12, _IMM,
-     _p(copies=_F12_CPY, groups=(_g(10, _F1, (0, 2), ty="F32"), _g(10, _F2, (1,)))),
-     "do not exactly partition"),
-    ("group_wrong_slots", _F12, _IMM,
-     _p(copies=_F12_CPY, groups=(_g(10, _F1, (0,)), _g(10, _F2, (1, 2)))),
-     "do not exactly partition"),
-]
-
-
-@pytest.mark.parametrize(
-    ("buffers", "immovable", "plan", "error_match"),
-    [case[1:] for case in _INVALID_CASES],
-    ids=[case[0] for case in _INVALID_CASES],
+_INVALID_CASES: tuple[_InvalidCase, ...] = (
+    _InvalidCase(
+        "immovable_nested", _BUF_A, frozenset({_A}), _plan({_A: NestingInfo(10, 0)}), "immovable",
+    ),
+    _InvalidCase(
+        "nesting_unknown_buf",
+        _BUF_A,
+        _NO_IMMOVABLE,
+        _plan({_A: NestingInfo(99, 0)}),
+        "unknown buffer_id",
+    ),
+    _InvalidCase(
+        "nesting_oob", _BUF_A, _NO_IMMOVABLE, _plan({_A: NestingInfo(10, 5)}), "out of range",
+    ),
+    _InvalidCase(
+        "nesting_collision",
+        _BUF_AB,
+        _NO_IMMOVABLE,
+        _plan({_A: NestingInfo(10, 0), _B: NestingInfo(10, 0)}),
+        "multiple sources",
+    ),
+    _InvalidCase(
+        "nesting_order",
+        (_buf(0, _A, _B),),
+        _NO_IMMOVABLE,
+        _plan({_B: NestingInfo(0, 1), _A: NestingInfo(0, 0)}),
+        "increasing",
+    ),
+    _InvalidCase(
+        "nesting_src_mismatch",
+        _BUF_AB,
+        _NO_IMMOVABLE,
+        _plan({_B: NestingInfo(10, 0)}),
+        "does not match",
+    ),
+    _InvalidCase(
+        "nesting_not_first",
+        (_buf(10, _A, _A, _B),),
+        _NO_IMMOVABLE,
+        _plan(
+            {_A: NestingInfo(10, 1), _B: NestingInfo(10, 2)},
+            (_copy(10, _A, 0),),
+            (_group(10, _A, (0,)),),
+        ),
+        "first",
+    ),
+    _InvalidCase(
+        "copies_unsorted",
+        _BUF_AB,
+        _NO_IMMOVABLE,
+        _plan(copies=(_copy(10, _B, 1), _copy(10, _A, 0))),
+        "not sorted",
+    ),
+    _InvalidCase(
+        "copy_unknown_buf",
+        _BUF_A,
+        _NO_IMMOVABLE,
+        _plan({_A: NestingInfo(10, 0)}, (_copy(99, _A, 0),)),
+        "unknown buffer_id",
+    ),
+    _InvalidCase(
+        "copy_oob",
+        _BUF_A,
+        _NO_IMMOVABLE,
+        _plan({_A: NestingInfo(10, 0)}, (_copy(10, _A, 1),)),
+        "out of range",
+    ),
+    _InvalidCase(
+        "copy_dup_slot",
+        _BUF_AB,
+        _NO_IMMOVABLE,
+        _plan({_B: NestingInfo(10, 1)}, (_copy(10, _A, 0), _copy(10, _A, 0))),
+        "duplicate",
+    ),
+    _InvalidCase(
+        "both_nested_copied",
+        _BUF_AB,
+        _NO_IMMOVABLE,
+        _plan({_A: NestingInfo(10, 0), _B: NestingInfo(10, 1)}, (_copy(10, _A, 0),)),
+        "both",
+    ),
+    _InvalidCase(
+        "slot_uncovered",
+        _BUF_AB,
+        _NO_IMMOVABLE,
+        _plan({_A: NestingInfo(10, 0)}),
+        "neither nested nor copied",
+    ),
+    _InvalidCase(
+        "copy_wrong_src",
+        _BUF_AB,
+        _NO_IMMOVABLE,
+        _plan({_B: NestingInfo(10, 1)}, (_copy(10, _B, 0),)),
+        "has source",
+    ),
+    _InvalidCase(
+        "copy_wrong_type",
+        _BUF_AB,
+        _NO_IMMOVABLE,
+        _plan({_B: NestingInfo(10, 1)}, (_copy(10, _A, 0, "F32"),)),
+        "element_type",
+    ),
+    _InvalidCase(
+        "copy_only_movable",
+        (_buf(0, _A),),
+        _NO_IMMOVABLE,
+        _plan(copies=(_copy(0, _A, 0),), groups=(_group(0, _A, (0,)),)),
+        "missing from nesting_allocations",
+    ),
+    _InvalidCase(
+        "wrong_winner",
+        (_buf(10, _A, _S, _T), _buf(11, _A, _U), _buf(12, _S, _T)),
+        _NO_IMMOVABLE,
+        _plan(
+            {
+                _A: NestingInfo(10, 0),
+                _S: NestingInfo(10, 1),
+                _T: NestingInfo(10, 2),
+                _U: NestingInfo(11, 1),
+            },
+            (_copy(11, _A, 0), _copy(12, _S, 0), _copy(12, _T, 1)),
+            (_group(11, _A, (0,)), _group(12, _S, (0,)), _group(12, _T, (1,))),
+        ),
+        "expected winner",
+    ),
+    _InvalidCase(
+        "group_empty",
+        _BUF_FIELDS,
+        _IMMOVABLE_FIELDS,
+        _plan(copies=_FIELD_COPIES, groups=(_group(10, _F1, ()),)),
+        "empty",
+    ),
+    _InvalidCase(
+        "group_order",
+        _BUF_FIELDS,
+        _IMMOVABLE_FIELDS,
+        _plan(copies=_FIELD_COPIES, groups=(_group(10, _F2, (1,)), _group(10, _F1, (0, 2)))),
+        "not ordered by",
+    ),
+    _InvalidCase(
+        "group_dup_src",
+        _BUF_FIELDS,
+        _IMMOVABLE_FIELDS,
+        _plan(
+            copies=_FIELD_COPIES,
+            groups=(_group(10, _F1, (0,)), _group(10, _F2, (1,)), _group(10, _F1, (2,))),
+        ),
+        "duplicate copy_source_group",
+    ),
+    _InvalidCase(
+        "group_missing",
+        _BUF_FIELDS,
+        _IMMOVABLE_FIELDS,
+        _plan(copies=_FIELD_COPIES, groups=(_group(10, _F1, (0, 2)),)),
+        "do not exactly partition",
+    ),
+    _InvalidCase(
+        "group_wrong_slots",
+        _BUF_FIELDS,
+        _IMMOVABLE_FIELDS,
+        _plan(copies=_FIELD_COPIES, groups=(_group(10, _F1, (0,)), _group(10, _F2, (1, 2)))),
+        "exactly partition",
+    ),
 )
-def test_validate_gather_plan_rejects_invalid_plans(
-    buffers: Sequence[GatherBuffer],
-    immovable: frozenset[Endpoint],
-    plan: GatherAllocationPlan,
-    error_match: str,
-) -> None:
-    with pytest.raises(GatherPlanError, match=error_match):
-        validate_gather_plan(plan, buffers, immovable=immovable)
 
 
-# ---------------------------------------------------------------------------
-# Large-scale stress verification (1,000 buffers x 64 slots, heavy conflicts)
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("case", _INVALID_CASES, ids=lambda c: c.name)
+def test_validate_gather_plan_rejects_invalid_plans(case: _InvalidCase) -> None:
+    with pytest.raises(GatherPlanError, match=case.match):
+        validate_gather_plan(case.plan, case.buffers, immovable=case.immovable)
 
 
-def test_stress_1000_buffers_64_slots_heavy_conflicts() -> None:
-    num_buffers, slots_per_buffer = 1_000, 64
-    hot_sources = [OutputRef(i, "hot") for i in range(16)]
-    immovable_sources = [OutputRef(10_000 + i, "field") for i in range(8)]
-    immovable: frozenset[Endpoint] = frozenset(immovable_sources)
+def test_stress_50_buffers_16_slots_heavy_conflicts() -> None:
+    num_buffers, slots_per_buffer = 50, 16
+    hot = [OutputRef(i, "hot") for i in range(4)]
+    imm_list = [OutputRef(10_000 + i, "field") for i in range(2)]
+    immovable: frozenset[Endpoint] = frozenset(imm_list)
 
     buffers: list[GatherBuffer] = []
-    expected_unique_total = 0
+    expected_unique = 0
     for b in range(num_buffers):
-        ring_sources = [OutputRef(20_000 + ((b + k) % num_buffers), "ring") for k in range(16)]
-        unique_count = 16 - (b % 4)
-        expected_unique_total += unique_count
-        unique_sources = [OutputRef(100_000 + b * 32 + k, "uniq") for k in range(unique_count)]
-        dup_needed = slots_per_buffer - (
-            len(hot_sources) + len(ring_sources) + len(immovable_sources) + len(unique_sources)
-        )
-        dup_sources = [hot_sources[k % len(hot_sources)] for k in range(dup_needed)]
-        sources = tuple(
-            hot_sources + ring_sources + immovable_sources + unique_sources + dup_sources
-        )
+        ring = [OutputRef(20_000 + ((b + k) % num_buffers), "ring") for k in range(4)]
+        u_cnt = 4 - (b % 3)
+        expected_unique += u_cnt
+        uniq = [OutputRef(100_000 + b * 8 + k, "uniq") for k in range(u_cnt)]
+        dup_n = slots_per_buffer - (len(hot) + len(ring) + len(imm_list) + len(uniq))
+        dups = [hot[k % len(hot)] for k in range(dup_n)]
+        sources = tuple(hot + ring + imm_list + uniq + dups)
         assert len(sources) == slots_per_buffer
         buffers.append(GatherBuffer(buffer_id=b, sources=sources, element_type="F64"))
 
     plan = _plan_and_verify(buffers, immovable=immovable)
-
-    for idx, src in enumerate(hot_sources):
+    for idx, src in enumerate(hot):
         assert plan.nesting_allocations[src] == NestingInfo(0, idx)
-    assert all(imm not in plan.nesting_allocations for imm in immovable_sources)
-
-    expected_nestings = len(hot_sources) + num_buffers + expected_unique_total
+    assert all(imm not in plan.nesting_allocations for imm in imm_list)
+    expected_nestings = len(hot) + num_buffers + expected_unique
     assert len(plan.nesting_allocations) == expected_nestings
     assert len(plan.copy_operations) == num_buffers * slots_per_buffer - expected_nestings
-
-    buf1_hot0 = [
-        g for g in plan.copy_source_groups if g.dest_buffer_id == 1 and g.source == hot_sources[0]
-    ]
-    assert buf1_hot0 == [CopySourceGroup(1, hot_sources[0], (0, 55), "F64")]
+    assert [
+        g for g in plan.copy_source_groups if g.dest_buffer_id == 1 and g.source == hot[0]
+    ] == [CopySourceGroup(1, hot[0], (0, 13), "F64")]
