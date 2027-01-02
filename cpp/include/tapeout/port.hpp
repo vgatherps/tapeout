@@ -304,6 +304,20 @@ private:
     bool& trigger_;
 };
 
+template <class Port, Tensor V, class Element, class... Extra>
+constexpr Port tensor_port(Element* data, const std::uint32_t* dims, Extra&... extra) noexcept {
+    using Traits = TensorTraits<V>;
+    if constexpr (std::constructible_from<Port, Element*, Extra&...>) {
+        return Port{data, extra...};
+    } else if constexpr (!Traits::matrix || Traits::extents[1] != std::dynamic_extent) {
+        return Port{data, dims[0], extra...};
+    } else if constexpr (Traits::extents[0] != std::dynamic_extent) {
+        return Port{data, dims[1], extra...};
+    } else {
+        return Port{data, dims[0], dims[1], extra...};
+    }
+}
+
 template <class T>
 class ParamPort {
     static_assert(!Tensor<T>, "tapeout: Param does not support tensors");
@@ -380,8 +394,8 @@ public:
     static constexpr std::string_view port_name{Name.data, sizeof(Name.data) - 1};
 
     constexpr explicit ListIn(const void* base, std::span<const Entry, N> table) noexcept
-        requires (N != std::dynamic_extent) : base_(base), table_(table) {
-        assert(base != nullptr || N == 0);
+        : base_(base), table_(table) {
+        assert(base != nullptr || table.empty());
     }
     template <std::size_t M>
         requires (N == std::dynamic_extent && M != std::dynamic_extent)
@@ -407,16 +421,7 @@ public:
 
     Member operator[](std::size_t i) const noexcept requires detail::Tensor<T> {
         const auto& member = entry(i);
-        const auto* data = address(member.offset);
-        if constexpr (std::constructible_from<Member, const Element*>) {
-            return Member{data};
-        } else if constexpr (!Traits::matrix || Traits::extents[1] != std::dynamic_extent) {
-            return Member{data, member.dims[0]};
-        } else if constexpr (Traits::extents[0] != std::dynamic_extent) {
-            return Member{data, member.dims[1]};
-        } else {
-            return Member{data, member.dims[0], member.dims[1]};
-        }
+        return detail::tensor_port<Member, T>(address(member.offset), member.dims);
     }
     Iterator begin() const noexcept requires detail::Tensor<T> { return {this, 0}; }
     Iterator end() const noexcept requires detail::Tensor<T> { return {this, size()}; }

@@ -627,7 +627,8 @@ def test_cross_type_cuts_local_group_and_held_input(tmp_path: Path) -> None:
             const auto& a = lookup("dedicated");
             const auto& b = lookup("reused");
             assert(a.scratch_bytes == 0 && b.scratch_bytes > 0);
-            assert(b.board_bytes < a.board_bytes);
+            // Only compiled groups can reuse the point's slot for a double.
+            assert(slow_groups ? b.board_bytes == a.board_bytes : b.board_bytes < a.board_bytes);
             exercise(a);
             exercise(b);
         }

@@ -503,7 +503,10 @@ def _loop_locals(
         if isinstance(call, Copy) and isinstance(call.source.base, OutputRef):
             local.discard(call.source.base)
     for root in local:
-        del candidates[root]
+        # One scalar per loop-local output, even when a slow group needs a slot.
+        kind = candidates[root]
+        assert isinstance(kind, TensorSlot) and isinstance(kind.element, ValueType)
+        candidates[root] = kind.element
     return frozenset(local)
 
 
@@ -580,7 +583,6 @@ def _bind_calls(
             # Storage planning sees the whole loop as one read-before-write operation.
             internal = set(writes)
             reads = [ref for ref in reads if ref not in internal]
-            writes = [ref for ref in writes if ref not in board.loop_locals]
         fired = tuple(events[w] for w in writes if w in events)
         access[key] = Access(tuple(reads), tuple(writes), fired)
     for ref, remaining in runtime.items():

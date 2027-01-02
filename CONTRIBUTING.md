@@ -32,6 +32,7 @@ reflect-cpp headers are not under `build/_deps/reflectcpp-src/include`.
 Tests use the checked-in example registry by default. To use a fresh dump, run
 `build/cpp/tests/dump_test_registry > build/nodes.json`
 and set `TAPEOUT_TEST_REGISTRY=build/nodes.json`.
+Set `TAPEOUT_TEST_BACKEND=slow` to run board tests with table-driven groups, except where a test chooses its own group modes.
 
 ## Building a node library in another project
 
