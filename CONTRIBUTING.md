@@ -9,6 +9,9 @@ Boards also build with GCC 13, tested on Linux. On macOS use Clang: GCC 13 expor
 symbols from shared boards, and its exceptions crash with Apple's current linker. Some C++ tests
 expect Clang's error messages, so run those with Clang.
 
+To test a node rule, add a bad node and its expected message to
+[node_rules.cpp](cpp/tests/compile_fail/node_rules.cpp). One Clang compile checks all of them.
+
 ```
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
