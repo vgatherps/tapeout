@@ -2,11 +2,40 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from itertools import combinations
 from typing import Any
 
 import numpy as np
 
 from tapeout.ir.nodes import DimIndex, DimRange, DimSpec
+
+RANK_HINT = "use v[None, :] for a row or v[:, None] for a column"
+AXIS_HINT = "each axis needs the same size or size 1"
+
+
+def broadcast_shape(shapes: Sequence[tuple[int, ...]]) -> tuple[int, ...] | None:
+    """Combine nonempty tensor shapes without aligning axes of different ranks."""
+    first = shapes[0]
+    if all(shape == first for shape in shapes):
+        return first
+    if any(len(shape) != len(first) for shape in shapes):
+        return None
+    result = []
+    for sizes in zip(*shapes, strict=True):
+        size = max(sizes)
+        if any(n != 1 and n != size for n in sizes):
+            return None
+        result.append(size)
+    return tuple(result)
+
+
+def conflicting_operands(shapes: Sequence[tuple[int, ...]]) -> tuple[int, int]:
+    """Find two incompatible operands for a failed broadcast diagnostic."""
+    return next(
+        (i, j) for i, j in combinations(range(len(shapes)), 2)
+        if broadcast_shape((shapes[i], shapes[j])) is None
+    )
 
 
 def _check_int_index(val: Any) -> int:

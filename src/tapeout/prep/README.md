@@ -74,8 +74,9 @@ Tensor dimensions, indices, slice coordinates and transpose axes must be integer
 in both [raw IR](../ir/nodes.py) and JSON. Neither accepts `True` or `1.5` as `1`.
 Typed indexing (`x[i]`) also accepts NumPy integers.
 
-For `NodeCall.map_shape`, validation checks the original scalar registry contract,
-then records the [mapped ports](../registry/mapping.py) in `ValidatedGraph.node_defs`.
+For `NodeCall.map_shape`, each tensor input must have the same rank as the result.
+Each dimension must match the result or be 1. Validation checks the original scalar
+registry contract, then records the [mapped ports](../registry/mapping.py) in `ValidatedGraph.node_defs`.
 Two calls of the same node can map different inputs or use different shapes.
 See the [mapping errors](../../../tests/prep/test_mapping.py).
 

@@ -18,6 +18,7 @@ from tapeout.registry.contracts import _transitive_type_contracts
 from tapeout.types.edge import ensure_same_graph
 from tapeout.types.links import Value
 from tapeout.types.scalar import Scalar, ScalarFactory, _endpoint_key
+from tapeout.types.slice_utils import AXIS_HINT, RANK_HINT, broadcast_shape, conflicting_operands
 
 if TYPE_CHECKING:
     from tapeout.registry.structural import ValueType
@@ -297,10 +298,16 @@ def _apply(symbol: str, op: Callable[..., object], *args: object) -> Tensor[Any,
         return cast("Tensor[Any, Any]", NotImplemented)
     edges = {i: x for i, x in enumerate(args) if isinstance(x, (Tensor, Scalar))}
     graph = ensure_same_graph(*edges.values())
-    shape = next(x.shape for x in edges.values() if isinstance(x, Tensor))
-    for x in edges.values():
-        if isinstance(x, Tensor) and x.shape != shape:
-            raise ValueError(f"operator {symbol}: shapes {shape} and {x.shape} must match")
+    shapes = [x.shape for x in edges.values() if isinstance(x, Tensor)]
+    shape = broadcast_shape(shapes)
+    if shape is None:
+        i, j = conflicting_operands(shapes)
+        a, b = shapes[i], shapes[j]
+        reason = (
+            f"have different ranks; {RANK_HINT}" if len(a) != len(b)
+            else f"don't broadcast; {AXIS_HINT}"
+        )
+        raise ValueError(f"operator {symbol}: shapes {a} and {b} {reason}")
 
     # Scalar operators can compare refs or call tapeout.order(), even on lazy operands.
     keys = {i: _endpoint_key(x._to_data) for i, x in edges.items()}
@@ -308,6 +315,7 @@ def _apply(symbol: str, op: Callable[..., object], *args: object) -> Tensor[Any,
     lhs, rhs = args[0], args[-1]
     if (
         isinstance(lhs, Tensor) and isinstance(rhs, Tensor)
+        and lhs.shape == rhs.shape
         and lhs.element_type is rhs.element_type
         and lhs.element_value_type == rhs.element_value_type
         and (handler := getattr(
@@ -326,7 +334,7 @@ def _apply(symbol: str, op: Callable[..., object], *args: object) -> Tensor[Any,
         )
         expected = graph._tensor_op_results.get(key)
         if expected is None:
-            trace = _trace(symbol, op, args, graph, edges, keys)
+            trace = _trace(symbol, op, args, graph, edges, keys, shape)
             expected = type(trace.result), trace.result.value_type
             graph._tensor_op_results[key] = expected
         with graph:
@@ -338,7 +346,7 @@ def _apply(symbol: str, op: Callable[..., object], *args: object) -> Tensor[Any,
             return _checked_tensor_result(symbol, lhs, replacement, shape, *expected)
 
     if trace is None:
-        trace = _trace(symbol, op, args, graph, edges, keys)
+        trace = _trace(symbol, op, args, graph, edges, keys, shape)
     return _replay(graph, shape, trace)
 
 
@@ -346,12 +354,14 @@ class _Trace(NamedTuple):
     result: Scalar[Any]
     inputs: dict[ExternalRef, Scalar[Any] | Tensor[Any, Any]]
     nodes: list[tuple[int, NodeCall | FieldAccess]]
-    tensors: set[Endpoint]
+    shapes: dict[Endpoint, tuple[int, ...]]
+    map_shapes: dict[int, tuple[int, ...]]
 
 
 def _trace(
     symbol: str, op: Callable[..., object], args: tuple[object, ...], graph: Graph,
     edges: dict[int, Scalar[Any] | Tensor[Any, Any]], keys: dict[int, tuple[int, str]],
+    shape: tuple[int, ...],
 ) -> _Trace:
     from tapeout.types.tensor import Tensor
 
@@ -405,25 +415,37 @@ def _trace(
             live[ref.node_id] = node
     nodes = sorted(live.items())  # creation order
 
-    tensors: set[Endpoint] = {r for r, x in inputs.items() if isinstance(x, Tensor)}
+    shapes: dict[Endpoint, tuple[int, ...]] = {
+        r: x.shape for r, x in inputs.items() if isinstance(x, Tensor)
+    }
+    map_shapes: dict[int, tuple[int, ...]] = {}
     for i, node in nodes:
         if isinstance(node, FieldAccess):
-            if node.source in tensors:
+            if node.source in shapes:
                 raise fail(f"it reads field {node.field_name!r} of an element")
-        elif any(r in tensors for _, r in node.inputs):
+        elif operands := [shapes[r] for _, r in node.inputs if r in shapes]:
             if reason := map_error(scratch._node_contracts[node.definition]):
                 raise fail(f"{node.definition}: {reason}")
-            tensors.update(OutputRef(i, port) for port in scratch._output_types[i])
-    if result._to_data not in tensors:
+            # A unary step before a broadcast runs once per input, not once per result.
+            local = broadcast_shape(operands)
+            assert local is not None  # All operands already broadcast to the result shape.
+            map_shapes[i] = local
+            shapes.update((OutputRef(i, port), local) for port in scratch._output_types[i])
+    if result._to_data not in shapes:
         raise fail("its result doesn't depend on a tensor")
+    if shapes[result._to_data] != shape:
+        raise fail(
+            f"its result has shape {shapes[result._to_data]}, not {shape}, "
+            "because it doesn't use every operand"
+        )
 
-    return _Trace(result, inputs, nodes, tensors)
+    return _Trace(result, inputs, nodes, shapes, map_shapes)
 
 
 def _replay(graph: Graph, shape: tuple[int, ...], trace: _Trace) -> Tensor[Any, Any]:
     from tapeout.types.tensor import Tensor
 
-    result, inputs, nodes, tensors = trace
+    result, inputs, nodes, shapes, map_shapes = trace
     scratch = result.graph
     contracts = {
         n.definition: scratch._node_contracts[n.definition]
@@ -450,10 +472,12 @@ def _replay(graph: Graph, shape: tuple[int, ...], trace: _Trace) -> Tensor[Any, 
             new = graph.add_node(replace(node, source=refs[node.source]))
             refs[OutputRef(i, "field")] = OutputRef(new, "field")
         else:
-            mapped = tuple((k, TensorSpec(refs[r], shape)) for k, r in node.inputs if r in tensors)
+            mapped = tuple(
+                (k, TensorSpec(refs[r], shapes[r])) for k, r in node.inputs if r in shapes
+            )
             call = replace(
-                node, map_shape=shape if mapped else None, tensor_inputs=mapped,
-                inputs=tuple((k, refs[r]) for k, r in node.inputs if r not in tensors),
+                node, map_shape=map_shapes.get(i), tensor_inputs=mapped,
+                inputs=tuple((k, refs[r]) for k, r in node.inputs if r not in shapes),
             )
             outputs = scratch._output_types[i]
             new = graph._add_generated_call(call, outputs)

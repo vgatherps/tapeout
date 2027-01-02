@@ -13,7 +13,9 @@ import pytest
 from tapeout import ExternalRef, Graph, NodeCall, OutputRef, Tensor, active_graph, order
 from tapeout.codegen import MagicSpec, binary_op, generate_bundle, unary_op
 from tapeout.codegen.magic_spec import BINARY_DUNDERS, REFLECTED_DUNDERS, UNARY_DUNDERS
+from tapeout.registry import load_registry_schema
 from tests.compile.test_compile_board import _registry_with_constant_f64
+from tests.emit import dump_registry
 from tests.emit.server import run_board
 from tests.test_magic_spec import _port, _render_typed_ops, _rich_registry_dict
 from tests.test_structural_codegen_and_prep import _family_registry_payload
@@ -94,6 +96,64 @@ def test_tensor_operators_match_map(m: Any, shape: tuple[int, ...]) -> None:
         quiet = (t < s) & flag
         assert quiet.element_type is m.FancyBool and quiet.shape == shape
         assert quiet.ref == m.BoolAnd.map(a=flag, b=m.Less.map(a=t, b=s)).ref
+
+
+def test_broadcast_matches_map_and_rejects_rank(m: Any) -> None:
+    with Graph() as g:
+        t = m.F64.external_tensor("a", (3, 4))
+        c = m.F64.external_tensor("c", (3,))
+        w = m.F64.external_tensor("w", (4,))
+        column, row = c[:, None], w[None, :]
+        assert (t + column).ref == m.Add.map(a=t, b=column).ref
+        assert (column + row).shape == m.Add.map(a=column, b=row).shape == (3, 4)
+        m.sub_f64 = lambda a, b: m.Add(a=a, b=m.Neg(b))
+        assert (t - column).ref == m.Add.map(a=t, b=m.Neg.map(column)).ref
+        before = _state(g)
+        with pytest.raises(ValueError, match=r"different ranks; use v\[None, :\].*v\[:, None\]"):
+            _ = t + w
+        m.sub_f64 = lambda a, b: m.Neg(a)
+        with pytest.raises(TypeError, match=r"shape \(1, 4\).*\(3, 4\).*doesn't use every operand"):
+            _ = row - t
+        assert _state(g) == before
+
+
+def test_broadcast_on_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "nodes.hpp").symlink_to(Path(__file__).resolve().parents[1] / "bench/nodes.hpp")
+    registry = load_registry_schema(dump_registry(tmp_path, """\
+#include "nodes.hpp"
+#include <nodes/basic.hpp>
+#include <tapeout/registry.hpp>
+#include <iostream>
+tapeout::Register<bench::Multiply> multiply{};
+tapeout::Register<tapeout_test::Add> add{};
+tapeout::Register<tapeout_test::Interleaved> interleaved{};
+tapeout::Register<tapeout_test::Counter> counter{};
+int main() { return tapeout::dump_registry(std::cout, std::cerr); }
+"""))
+    m = _bindings(registry, MagicSpec(types={"F64": (
+        binary_op("__sub__", "element_ops:subtract"),
+        binary_op("__mul__", "element_ops:multiply"),
+    )}), monkeypatch)
+    m.subtract = lambda a, b: m.Add(a=a, b=m.Interleaved(b).negated)
+    m.multiply = lambda a, b: m.Multiply(a=a, b=b)
+    with Graph() as g:
+        matrix = m.F64.external_tensor("matrix", (3, 4))
+        v = m.F64.external_tensor("v", (3,))
+        w = m.F64.external_tensor("w", (4,))
+        ticks = m.Unit.external_tensor("ticks", (3, 4))
+        g.add_output("centered", matrix - v[:, None])
+        g.add_output("scaled", matrix * w[None, :])
+        g.add_output("relative", matrix - matrix[1, :][None, :])
+        g.add_output("sampled", m.Counter.map(
+            trigger=ticks, new_value=w[None, :].trigger_like(w), initial=0,
+        ))
+    with run_board(tmp_path, g, registry) as board:
+        board.set(matrix=list(range(1, 13)), v=[1, 3, 5], w=[2, 3, 4, 5])
+        board.call()
+        assert board.get("centered") == [0, -1, -2, 3, 2, 1, 6, 5, 4, 9, 8, 7]
+        assert board.get("scaled") == [2, 4, 6, 12, 15, 18, 28, 32, 36, 50, 55, 60]
+        assert board.get("relative") == [-1, 0, 1] * 4
+        assert board.get("sampled") == [2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5]
 
 
 def test_shared_calls_and_literal(m: Any) -> None:
@@ -224,8 +284,11 @@ def test_tensor_handler_replaces_same_shape_operator(monkeypatch: pytest.MonkeyP
         big2 = m.F64.external_tensor("big2", (4,))
         small = m.F64.external_tensor("small", (3,))
         small2 = m.F64.external_tensor("small2", (3,))
+        one = m.F64.external_tensor("one", (1,))
         assert (big + big2).ref == m.AddVectors(a=big, b=big2).ref
+        assert (big + one).ref == m.Add.map(a=big, b=one).ref
         assert (small + small2).ref == m.Add.map(a=small, b=small2).ref
+        assert (small + small).ref == m.Add.map(a=small, b=small).ref
         assert (big + 1.0).ref == m.Add.map(a=big, b=m.ConstantF64(1)).ref
 
         matrix = m.F64.external_tensor("matrix", (2, 4))

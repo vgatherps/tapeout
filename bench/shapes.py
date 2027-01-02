@@ -236,6 +236,16 @@ def transposemap(nodes: ModuleType, n: int) -> Shape:
         return _copy(nodes, g, x.T, n * n, [k // n + (k % n) * n for k in range(n * n)])
 
 
+def rowbroadcast(nodes: ModuleType, n: int) -> Shape:
+    with Graph() as g:
+        x = nodes.F64.external_tensor("x", (n, n))
+        w = nodes.F64.external_tensor("w", (n,))
+        g.add_output("result", nodes.Add.map(a=x, b=w[None, :]))
+    inputs: Values = {"x": [float(i) for i in range(n * n)], "w": [float(j) for j in range(n)]}
+    expected = [float(i + i // n) for i in range(n * n)]
+    return Shape(g, (Step(inputs, {"result": expected}),), ("x", "w"))
+
+
 def rowslice(nodes: ModuleType, n: int) -> Shape:
     with Graph() as g:
         x = nodes.F64.external_tensor("x", (4, n))

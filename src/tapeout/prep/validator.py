@@ -44,6 +44,7 @@ from tapeout.registry import (
     verify_family_contracts,
 )
 from tapeout.registry.family import recorded_output_shapes
+from tapeout.types.slice_utils import broadcast_shape
 
 PTRDIFF_MAX = (1 << 63) - 1
 MAX_TENSOR_ELEMENTS = 1 << 62
@@ -827,6 +828,15 @@ class _GraphValidator:
                 port=pname,
             )
             input_shapes[pname] = tev_spec.shape
+        if node.map_shape is not None:
+            for pname, shape in input_shapes.items():
+                assert shape is not None
+                if broadcast_shape((shape, node.map_shape)) != node.map_shape:
+                    raise GraphValidationError(
+                        f"mapped {node.definition!r} input {pname!r} has shape {shape}, "
+                        f"which doesn't broadcast to {node.map_shape}", node_id=nid,
+                    )
+                input_shapes[pname] = node.map_shape
         for pname, links in ports.aggregate_inputs.items():
             agg_types[pname] = [
                 self._check_scalar_link(

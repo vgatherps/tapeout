@@ -38,6 +38,7 @@ Their times show how well the sorter finds and orders parallel work.
 - `cleanupall`: the same graph, with both inputs marked so every node runs on every timed call.
 - `transpose`: gather a square matrix in transposed order.
 - `transposemap`: read the same transpose in place during the mapped add.
+- `rowbroadcast`: add a row vector to every row of a square matrix.
 - `rowslice`: take the second row of a four-row matrix.
 - `shortruns`: copy two adjacent elements out of every four.
 - `gather`: reverse a vector.

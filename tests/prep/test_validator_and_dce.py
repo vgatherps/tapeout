@@ -51,6 +51,21 @@ from tests.prep.builders import (
 )
 
 
+def test_mapped_input_must_broadcast() -> None:
+    g = Graph()
+    g.declare_tensor_external("a", "F64", (3, 1))
+    g.declare_tensor_external("b", "F64", (4,))
+    g.add_node(NodeCall("Add", map_shape=(3, 4), tensor_inputs=(
+        ("a", TensorSpec(ExternalRef("a"), (3, 1))),
+        ("b", TensorSpec(ExternalRef("b"), (4,))),
+    )))
+    with pytest.raises(
+        GraphValidationError,
+        match=r"mapped 'Add' input 'b' has shape \(4,\), which doesn't broadcast to \(3, 4\)",
+    ):
+        prepare_graph(g, load_registry(BASIC_REGISTRY_PATH))
+
+
 def test_real_generated_constant_counter_add_validate_and_prune_live_and_wire(
     tmp_path: Path,
 ) -> None:
