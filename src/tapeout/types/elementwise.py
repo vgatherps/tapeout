@@ -1,7 +1,8 @@
-"""Tensor operators and the mapped loops for scalar operators."""
+"""Tensor operators and mapped loops for scalar operators and methods."""
 
 from __future__ import annotations
 
+import inspect
 import operator
 from collections.abc import Callable
 from dataclasses import replace
@@ -104,100 +105,100 @@ D = TypeVar("D", bound=tuple[int, ...])
 
 class Elementwise(Generic[E, S]):
     def __neg__(self: Elementwise[_Neg[R], D]) -> Tensor[R, D]:
-        return _apply("-", operator.neg, self)
+        return _apply("operator -", operator.neg, self)
 
     def __pos__(self: Elementwise[_Pos[R], D]) -> Tensor[R, D]:
-        return _apply("+", operator.pos, self)
+        return _apply("operator +", operator.pos, self)
 
     def __abs__(self: Elementwise[_Abs[R], D]) -> Tensor[R, D]:
-        return _apply("abs", operator.abs, self)
+        return _apply("operator abs", operator.abs, self)
 
     def __invert__(self: Elementwise[_Invert[R], D]) -> Tensor[R, D]:
-        return _apply("~", operator.invert, self)
+        return _apply("operator ~", operator.invert, self)
 
     def __add__(self: Elementwise[_Add[X, R], D], rhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("+", operator.add, self, rhs)
+        return _apply("operator +", operator.add, self, rhs)
 
     def __radd__(self: Elementwise[_RAdd[X, R], D], lhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("+", operator.add, lhs, self)
+        return _apply("operator +", operator.add, lhs, self)
 
     def __sub__(self: Elementwise[_Sub[X, R], D], rhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("-", operator.sub, self, rhs)
+        return _apply("operator -", operator.sub, self, rhs)
 
     def __rsub__(self: Elementwise[_RSub[X, R], D], lhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("-", operator.sub, lhs, self)
+        return _apply("operator -", operator.sub, lhs, self)
 
     def __mul__(self: Elementwise[_Mul[X, R], D], rhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("*", operator.mul, self, rhs)
+        return _apply("operator *", operator.mul, self, rhs)
 
     def __rmul__(self: Elementwise[_RMul[X, R], D], lhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("*", operator.mul, lhs, self)
+        return _apply("operator *", operator.mul, lhs, self)
 
     def __truediv__(self: Elementwise[_Truediv[X, R], D], rhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("/", operator.truediv, self, rhs)
+        return _apply("operator /", operator.truediv, self, rhs)
 
     def __rtruediv__(self: Elementwise[_RTruediv[X, R], D], lhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("/", operator.truediv, lhs, self)
+        return _apply("operator /", operator.truediv, lhs, self)
 
     def __floordiv__(self: Elementwise[_Floordiv[X, R], D], rhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("//", operator.floordiv, self, rhs)
+        return _apply("operator //", operator.floordiv, self, rhs)
 
     def __rfloordiv__(self: Elementwise[_RFloordiv[X, R], D], lhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("//", operator.floordiv, lhs, self)
+        return _apply("operator //", operator.floordiv, lhs, self)
 
     def __mod__(self: Elementwise[_Mod[X, R], D], rhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("%", operator.mod, self, rhs)
+        return _apply("operator %", operator.mod, self, rhs)
 
     def __rmod__(self: Elementwise[_RMod[X, R], D], lhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("%", operator.mod, lhs, self)
+        return _apply("operator %", operator.mod, lhs, self)
 
     def __pow__(self: Elementwise[_Pow[X, R], D], rhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("**", operator.pow, self, rhs)
+        return _apply("operator **", operator.pow, self, rhs)
 
     def __rpow__(self: Elementwise[_RPow[X, R], D], lhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("**", operator.pow, lhs, self)
+        return _apply("operator **", operator.pow, lhs, self)
 
     def __lshift__(self: Elementwise[_Lshift[X, R], D], rhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("<<", operator.lshift, self, rhs)
+        return _apply("operator <<", operator.lshift, self, rhs)
 
     def __rlshift__(self: Elementwise[_RLshift[X, R], D], lhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("<<", operator.lshift, lhs, self)
+        return _apply("operator <<", operator.lshift, lhs, self)
 
     def __rshift__(self: Elementwise[_Rshift[X, R], D], rhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply(">>", operator.rshift, self, rhs)
+        return _apply("operator >>", operator.rshift, self, rhs)
 
     def __rrshift__(self: Elementwise[_RRshift[X, R], D], lhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply(">>", operator.rshift, lhs, self)
+        return _apply("operator >>", operator.rshift, lhs, self)
 
     def __and__(self: Elementwise[_And[X, R], D], rhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("&", operator.and_, self, rhs)
+        return _apply("operator &", operator.and_, self, rhs)
 
     def __rand__(self: Elementwise[_RAnd[X, R], D], lhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("&", operator.and_, lhs, self)
+        return _apply("operator &", operator.and_, lhs, self)
 
     def __xor__(self: Elementwise[_Xor[X, R], D], rhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("^", operator.xor, self, rhs)
+        return _apply("operator ^", operator.xor, self, rhs)
 
     def __rxor__(self: Elementwise[_RXor[X, R], D], lhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("^", operator.xor, lhs, self)
+        return _apply("operator ^", operator.xor, lhs, self)
 
     def __or__(self: Elementwise[_Or[X, R], D], rhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("|", operator.or_, self, rhs)
+        return _apply("operator |", operator.or_, self, rhs)
 
     def __ror__(self: Elementwise[_ROr[X, R], D], lhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("|", operator.or_, lhs, self)
+        return _apply("operator |", operator.or_, lhs, self)
 
     def __lt__(self: Elementwise[_Lt[X, R], D], rhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("<", operator.lt, self, rhs)
+        return _apply("operator <", operator.lt, self, rhs)
 
     def __le__(self: Elementwise[_Le[X, R], D], rhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply("<=", operator.le, self, rhs)
+        return _apply("operator <=", operator.le, self, rhs)
 
     def __gt__(self: Elementwise[_Gt[X, R], D], rhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply(">", operator.gt, self, rhs)
+        return _apply("operator >", operator.gt, self, rhs)
 
     def __ge__(self: Elementwise[_Ge[X, R], D], rhs: _Operand[X, D]) -> Tensor[R, D]:
-        return _apply(">=", operator.ge, self, rhs)
+        return _apply("operator >=", operator.ge, self, rhs)
 
     @overload
     def __matmul__(
@@ -225,7 +226,7 @@ class Elementwise(Generic[E, S]):
 
 
 def _checked_tensor_result(
-    symbol: str, lhs: Tensor[Any, Any], out: object, shape: tuple[int, ...],
+    what: str, lhs: Tensor[Any, Any], out: object, shape: tuple[int, ...],
     element_type: type, value_type: ValueType, *, matmul_rhs: Tensor[Any, Any] | None = None,
 ) -> Tensor[Any, Any]:
     from tapeout.types.tensor import Tensor
@@ -250,7 +251,7 @@ def _checked_tensor_result(
     else:
         operands, fallback = f"{lhs.shape} and {matmul_rhs.shape}", ""
     raise TypeError(
-        f"operator {symbol} on {lhs.element_value_type.format_display()} tensors {operands}: "
+        f"{what} on {lhs.element_value_type.format_display()} tensors {operands}: "
         f"the handler returned {actual}; expected {value_type.format_display()} tensor "
         f"of shape {shape}{fallback}"
     )
@@ -280,7 +281,7 @@ def _matmul(lhs: Tensor[Any, Any], rhs: object) -> Any:
     with lhs.graph:
         out = handler(a, b)
     shape = (a.shape[0], b.shape[1])
-    out = _checked_tensor_result("@", lhs, out, shape, elem, value_type, matmul_rhs=rhs)
+    out = _checked_tensor_result("operator @", lhs, out, shape, elem, value_type, matmul_rhs=rhs)
     if lhs.ndim == rhs.ndim == 2:
         return out
     result = out[0, 0] if lhs.ndim == rhs.ndim == 1 else out.squeeze()
@@ -289,12 +290,42 @@ def _matmul(lhs: Tensor[Any, Any], rhs: object) -> Any:
     return result
 
 
-def _apply(symbol: str, op: Callable[..., object], *args: object) -> Tensor[Any, Any]:
+def _unsupported_types(args: tuple[object, ...]) -> tuple[str, ...]:
+    from tapeout.types.tensor import Tensor
+
+    return tuple(
+        type(x).__name__ for x in args if not isinstance(x, (Tensor, Scalar, bool, int, float, str))
+    )
+
+
+def _apply_method(
+    name: str, tensor: Tensor[Any, Any], /, *args: object, **kwargs: object,
+) -> Tensor[Any, Any]:
+    method = getattr(tensor.element_type, name)
+    try:
+        bound = inspect.signature(method).bind(tensor, *args, **kwargs)
+    except TypeError as exc:
+        raise TypeError(f"method {name}: {exc}") from exc
+
+    def invoke(*values: object) -> object:
+        try:
+            return method(*values)
+        except TypeError as exc:
+            raise TypeError(f"method {name} cannot run on a tensor: {exc}") from exc
+
+    result = _apply(f"method {name}", invoke, *bound.args)
+    if result is NotImplemented:
+        types = _unsupported_types(bound.args)
+        raise TypeError(f"method {name}: unsupported argument types {types}")
+    return result
+
+
+def _apply(what: str, op: Callable[..., object], *args: object) -> Tensor[Any, Any]:
     from tapeout.types.tensor import Tensor
 
     # NumPy hands its scalars to scalar operators as Python numbers.
     args = tuple(x.item() if isinstance(x, np.generic) else x for x in args)
-    if not all(isinstance(x, (Tensor, Scalar, bool, int, float, str)) for x in args):
+    if _unsupported_types(args):
         return cast("Tensor[Any, Any]", NotImplemented)
     edges = {i: x for i, x in enumerate(args) if isinstance(x, (Tensor, Scalar))}
     graph = ensure_same_graph(*edges.values())
@@ -307,7 +338,7 @@ def _apply(symbol: str, op: Callable[..., object], *args: object) -> Tensor[Any,
             f"have different ranks; {RANK_HINT}" if len(a) != len(b)
             else f"don't broadcast; {AXIS_HINT}"
         )
-        raise ValueError(f"operator {symbol}: shapes {a} and {b} {reason}")
+        raise ValueError(f"{what}: shapes {a} and {b} {reason}")
 
     # Scalar operators can compare refs or call tapeout.order(), even on lazy operands.
     keys = {i: _endpoint_key(x._to_data) for i, x in edges.items()}
@@ -334,7 +365,7 @@ def _apply(symbol: str, op: Callable[..., object], *args: object) -> Tensor[Any,
         )
         expected = graph._tensor_op_results.get(key)
         if expected is None:
-            trace = _trace(symbol, op, args, graph, edges, keys, shape)
+            trace = _trace(what, op, args, graph, edges, keys, shape)
             expected = type(trace.result), trace.result.value_type
             graph._tensor_op_results[key] = expected
         with graph:
@@ -343,10 +374,10 @@ def _apply(symbol: str, op: Callable[..., object], *args: object) -> Tensor[Any,
                 handler(plain) if len(args) == 1 else handler(plain, Tensor(_data=rhs._data))
             )
         if replacement is not NotImplemented:
-            return _checked_tensor_result(symbol, lhs, replacement, shape, *expected)
+            return _checked_tensor_result(what, lhs, replacement, shape, *expected)
 
     if trace is None:
-        trace = _trace(symbol, op, args, graph, edges, keys, shape)
+        trace = _trace(what, op, args, graph, edges, keys, shape)
     return _replay(graph, shape, trace)
 
 
@@ -359,7 +390,7 @@ class _Trace(NamedTuple):
 
 
 def _trace(
-    symbol: str, op: Callable[..., object], args: tuple[object, ...], graph: Graph,
+    what: str, op: Callable[..., object], args: tuple[object, ...], graph: Graph,
     edges: dict[int, Scalar[Any] | Tensor[Any, Any]], keys: dict[int, tuple[int, str]],
     shape: tuple[int, ...],
 ) -> _Trace:
@@ -383,7 +414,7 @@ def _trace(
         result = op(*values)
 
     def fail(reason: str) -> TypeError:
-        return TypeError(f"operator {symbol} cannot run on a tensor: {reason}")
+        return TypeError(f"{what} cannot run on a tensor: {reason}")
 
     if not isinstance(result, Scalar) or result.graph is not scratch or result.is_event:
         raise fail("it must return a plain scalar built from its operands")

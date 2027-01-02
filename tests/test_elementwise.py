@@ -1,5 +1,6 @@
 """Tensor operator handlers and scalar operator mapping."""
 
+import copy
 import operator
 import sys
 from collections.abc import Callable
@@ -11,7 +12,7 @@ import numpy as np
 import pytest
 
 from tapeout import ExternalRef, Graph, NodeCall, OutputRef, Tensor, active_graph, order
-from tapeout.codegen import MagicSpec, binary_op, generate_bundle, unary_op
+from tapeout.codegen import MagicSpec, OpMethod, OpOverload, binary_op, generate_bundle, unary_op
 from tapeout.codegen.magic_spec import BINARY_DUNDERS, REFLECTED_DUNDERS, UNARY_DUNDERS
 from tapeout.registry import load_registry_schema
 from tests.compile.test_compile_board import _registry_with_constant_f64
@@ -58,6 +59,13 @@ def m(monkeypatch: pytest.MonkeyPatch) -> Any:
     magic = MagicSpec(types={
         "F64": (
             _ADD, _NEG, unary_op("__pos__", "element_ops:identity"),
+            unary_op("log", "element_ops:log_f64", self_event=True),
+            OpMethod(
+                name="clamp", params=("lo", "hi"),
+                overloads=(OpOverload(
+                    target="element_ops:clamp_f64", args=(("F64", "float"), ("F64", "float")),
+                ),),
+            ),
             binary_op("__sub__", "element_ops:sub_f64", rhs=("F64", "float"), reflected="__rsub__"),
             binary_op("__mul__", "element_ops:mul", rhs="float", reflected="__rmul__",
                       commutative=True),
@@ -96,6 +104,31 @@ def test_tensor_operators_match_map(m: Any, shape: tuple[int, ...]) -> None:
         quiet = (t < s) & flag
         assert quiet.element_type is m.FancyBool and quiet.shape == shape
         assert quiet.ref == m.BoolAnd.map(a=flag, b=m.Less.map(a=t, b=s)).ref
+
+
+def test_named_method_runs_on_each_element(m: Any) -> None:
+    with Graph() as g:
+        t = m.F64.external_tensor("t", (3, 4))
+        s = m.F64.external("s")
+        lo = m.F64.external_tensor("lo", (3, 4))
+        v = m.F64.external_tensor("v", (3,))
+        one = m.ConstantF64(1.0)
+        expected = m.ClampF64.map(value=t, lo=s, hi=one)
+        assert t.clamp(s, 1.0).ref == copy.copy(t).clamp(hi=1.0, lo=s).ref == expected.ref
+        for lower in (lo, v[:, None]):
+            assert t.clamp(lower, 1.0).ref == m.ClampF64.map(value=t, lo=lower, hi=one).ref
+        before = _state(g)
+        with pytest.raises(AttributeError, match=r"Tensor\[F64\] has no attribute 'nope'"):
+            t.nope()
+        with pytest.raises(TypeError, match="method clamp: .*missing .*'hi'"):
+            t.clamp(lo=s)
+        with pytest.raises(
+            TypeError, match=r"method clamp: unsupported argument types \('list',\)",
+        ):
+            t.clamp([], 1.0)
+        with pytest.raises(TypeError, match="method log cannot run on a tensor: .*event"):
+            t.log()
+        assert _state(g) == before
 
 
 def test_broadcast_matches_map_and_rejects_rank(m: Any) -> None:

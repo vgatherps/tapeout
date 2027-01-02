@@ -70,7 +70,9 @@ Operators broadcast like `.map()`. For a matrix `m` and vector `v`, `m - v` rais
 
 A scalar or literal is shared by all elements. Tapeout runs the handwritten operator function once on a stand-in for one element. Each node it builds from that element gets its own loop. The function can use nodes that have only plain scalar inputs, and can read fields of a shared struct. Anything else, including an operator that returns an event, raises `TypeError` without adding the operator's nodes.
 
-With a scalar on the left, Python and type checkers look at the tensor's reflected operator. Give an operator `reflected=` in the `MagicSpec` so that mypy accepts `price - prices`. A comparison has no separate reflection. `s < t` runs the element's `>` function, or its `<` if it has no `>`. mypy accepts `s < t` only if the element has `__gt__`. For an overloaded operator, type checkers use only the first signature. Named methods such as `.clamp()` aren't included. See the [operator tests](../../../tests/test_elementwise.py) and [type checks](../../../tests/test_magic_spec.py).
+A named `MagicSpec` method such as `prices.clamp(0.0, limit)` runs per element when `prices` is a tensor. `limit` can be a scalar or a tensor. For a scalar receiver, use the node's `.map()` instead. Type checkers see `Tensor[Any, shape]` because the method names and return types depend on the library. Existing tensor attributes take precedence.
+
+With a scalar on the left, Python and type checkers look at the tensor's reflected operator. Give an operator `reflected=` in the `MagicSpec` so that mypy accepts `price - prices`. A comparison has no separate reflection. `s < t` runs the element's `>` function, or its `<` if it has no `>`. mypy accepts `s < t` only if the element has `__gt__`. For an overloaded operator, type checkers use only the first signature. See the [operator tests](../../../tests/test_elementwise.py) and [type checks](../../../tests/test_magic_spec.py).
 
 To replace a mapped loop, define both the scalar operator and its tensor handler:
 

@@ -644,7 +644,7 @@ def test_magic_spec_end_to_end_merge_guards_mypy_and_ruff(tmp_path: Path) -> Non
     consumer.write_text(
         """from __future__ import annotations
 
-from typing import assert_type
+from typing import Any, assert_type
 
 from magic_pkg import F32, F64, FancyBool, Price, Quote, Spread, Unit
 from tapeout import Event, Graph, Tensor, Value
@@ -664,6 +664,12 @@ def tensor_types() -> None:
         vector @ f32s  # type: ignore[operator]
         prices @ prices  # type: ignore[misc, operator]
         assert_type(vector + vector, Tensor[F64, tuple[int]])
+        assert_type(vector.clamp(0.0, 1.0), Tensor[Any, tuple[int]])
+        list(vector)  # type: ignore[call-overload]
+        vector[0] = scalar  # type: ignore[misc]
+        del vector[0]  # type: ignore[misc]
+        scalar in vector  # type: ignore[misc]
+        round(vector)  # type: ignore[call-overload]
         assert_type(-matrix, Tensor[F64, tuple[int, int]])
         assert_type(prices - prices, Tensor[Spread, tuple[int]])
         assert_type(scalar + vector, Tensor[F64, tuple[int]])
