@@ -62,9 +62,11 @@ The single entry point `prepare_graph(graph, registry)` runs all four stages in 
 
 ## Data and events
 
-Ordinary inputs, view sources and gather elements take data endpoints (`ExternalRef`
-or `OutputRef`). Event ports take `EventRef(trigger, data)`. An export can use either
-form. Live IR construction and [wire decoding](snapshot.py) reject the wrong kind.
+Ordinary inputs and view sources take data endpoints (`ExternalRef` or `OutputRef`).
+A gather slot takes a scalar endpoint or a tensor element. In graph JSON an element
+has a `tensor` spec and `indices`. Event ports take `EventRef(trigger, data)`.
+An export can use a data or event reference. Live IR construction and
+[wire decoding](snapshot.py) reject the wrong kind.
 Validation and dead code elimination follow both endpoints of an event, even if
 only an export uses it.
 

@@ -12,12 +12,13 @@ from tapeout import Event, EventRef, ExternalRef, Graph, LazyBag, Tensor, Tensor
 from tapeout.ir import Tags
 from tapeout.ir.nodes import (
     EventTensorSpec,
+    GatherSource,
     TensorGather,
     TensorReshape,
     TensorSpec,
     TensorTranspose,
 )
-from tapeout.ir.refs import Endpoint, OutputRef, data_of
+from tapeout.ir.refs import OutputRef, data_of
 from tapeout.ir.tensor_view import tensor_view
 from tests._sample_types import Price, Tick
 
@@ -93,7 +94,7 @@ def test_lazy_tensor_trigger_like_and_output_name_for() -> None:
     assert g1.node_count == 1
 
 
-def _elements(tensor: Tensor[Price]) -> tuple[Endpoint, ...]:
+def _elements(tensor: Tensor[Price]) -> tuple[GatherSource, ...]:
     """Return the scalars a node reading ``tensor`` sees, in column-major order."""
     nodes = tensor.graph.nodes
     view = tensor_view(nodes, tensor.materialize().ref)
@@ -279,17 +280,41 @@ def test_explicit_tags_keep_both_gathers_up_to_date() -> None:
     assert [node["tags"] for node in g.to_dict()["nodes"]] == [["late"], ["late"]]
 
 
-def test_stacking_dense_tensors_captures_namespace_on_new_and_reused_indices() -> None:
+def test_dense_stack_adds_one_node() -> None:
+    g = Graph()
+    a = g.add_external_tensor("a", Price, (100,))
+    b = g.add_external_tensor("b", Price, (100,))
+    x = g.add_external_tensor("x", Price, (3, 100))
+    y = g.add_external_tensor("y", Price, (3, 100))
+    stacked = Tensor.hstack([a, b])
+    g.add_output("across", stacked)
+    assert g.node_count == 1
+    g.add_output("down", Tensor.vstack([x, y]))
+    assert g.node_count == 2
+    assert stacked[150].ref == b[50].ref
+
+    indexed = Tensor.from_1d([v[i] for v in (a, b) for i in range(100)])
+    assert indexed.ref == stacked.ref
+    # Materialize the explicit gather first for the opposite order.
+    reversed_rows = Tensor.from_1d([v[i] for v in (b, a) for i in range(100)])
+    assert reversed_rows.ref == Tensor.hstack([b, a]).ref
+
+    rows = Tensor.vstack([x[2, :], x[0, :]])
+    direct = Tensor.from_2d([[x[r, c] for c in range(100)] for r in (2, 0)])
+    assert rows.ref == direct.ref
+    assert Tensor.from_1d([x[:, c][1] for c in range(100)]).ref == Tensor.hstack([x[1, :]]).ref
+
+
+def test_dense_stack_tags_new_and_reused_indices_when_selected() -> None:
     g = Graph()
     v = g.add_external_tensor("v", Price, (2,))
     v[0].tag("first")
-    with g.namespace("across"):
-        Tensor.hstack([v, v])
-    with g.namespace("down"):
-        Tensor.vstack([v, v])
-    assert [node["tags"] for node in g.to_dict()["nodes"]] == [
-        ["across", "down", "first"], ["across", "down"]
-    ]
+    with g.namespace("stack"):
+        stacked = Tensor.vstack([v, v])
+    with g.namespace("select"):
+        stacked[1, 0]
+        stacked[0, 1]
+    assert [node["tags"] for node in g.to_dict()["nodes"]] == [["first", "select"], ["select"]]
 
 
 def test_lazy_link_and_split_share_realization() -> None:

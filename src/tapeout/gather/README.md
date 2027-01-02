@@ -1,7 +1,8 @@
 # `tapeout.gather` — Flat Bag-of-Scalars Gather Allocation Planner
 
-This package plans **where each scalar lives** when one or more `TensorGather`
-nodes assemble scalar values into contiguous tensor buffers.
+This package decides where each scalar lives when `TensorGather` assembles a
+contiguous tensor. Each slot holds a scalar endpoint or a tensor element.
+Tensor elements always get copied because their storage belongs to the source tensor.
 
 ## Why It Is Flat (Zero `TypeRegistry`, Zero Byte Offsets)
 
@@ -17,8 +18,8 @@ Because gather buffers never nest inside one another, nesting is strictly
 
 ## Allocation Formalism
 
-A `GatherBuffer` lists data endpoints (`OutputRef` or `ExternalRef`) in column-major
-order. Given these buffers and a set of `immovable` endpoints:
+A `GatherBuffer` lists its sources in column-major order. Given these buffers
+and a set of `immovable` sources:
 
 > Slot `p` of buffer `B` holds canonical source `e` **in-place** if and only if
 > `e` is movable (`e not in immovable`), `B` is `e`'s **winner buffer**, and `p`
@@ -86,7 +87,7 @@ Some scalars cannot be relocated into a gather buffer's backing array:
 
 ## Repeated sources
 
-`CopySourceGroup` lists the destination slots copied from one endpoint in one
+`CopySourceGroup` lists the destination slots copied from one source in one
 buffer. In `[x, x, x]`, if `x` lives in slot 0, the group covers slots 1 and 2.
 If `x` is pinned, the group covers all three. [Scheduling](../compile/README.md)
 orders the copies after the writer of `x`. See the
@@ -119,11 +120,3 @@ plan = plan_graph_gathers(validated.snapshot, extra_immovable={pinned_ref})
 buffers, immovable = extract_gather_inputs(validated.snapshot, extra_immovable={pinned_ref})
 validate_gather_plan(plan, buffers, immovable=immovable)
 ```
-
-## Future Extensions (Out of Scope for v1)
-
-- **Stay flat**: keep gather planning single-level with no buffer aliasing or
-  recursive placement.
-- **Static selection & repetition stay in Python**: operations such as
-  `take([2, 0, 2])` and row/column/diagonal extraction remain in Python /
-  `LazyBag` until materialized.

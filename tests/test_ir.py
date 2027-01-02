@@ -119,6 +119,10 @@ def test_external_ref_and_node_invariant_validation() -> None:
         TensorReshape(source=spec, shape=(3,), element_type="F32")
     with pytest.raises(IndexError, match="out of bounds"):
         TensorIndex(source=spec, indices=(2,), element_type="F32")
+    with pytest.raises(
+        ValueError, match="TensorGather source 0 has element type F32, expected F64"
+    ):
+        TensorGather((TensorIndex(spec, (1,), "F32"),), (1,), "F64")
 
 
 def test_raw_inputs_reject_events_in_data_positions() -> None:

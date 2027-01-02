@@ -13,7 +13,9 @@ from tapeout.ir.graph import Graph, resolve_graph
 from tapeout.ir.nodes import (
     DimIndex,
     DimSpec,
+    GatherSource,
     TensorGather,
+    TensorIndex,
     TensorReshape,
     TensorSlice,
     TensorSpec,
@@ -21,6 +23,7 @@ from tapeout.ir.nodes import (
 )
 from tapeout.ir.refs import Endpoint, OutputRef
 from tapeout.ir.tags import TagSet
+from tapeout.ir.tensor_view import TensorView, tensor_view
 from tapeout.registry.structural import ValueType
 from tapeout.types.links import Value
 from tapeout.types.scalar import Scalar, ScalarFactory
@@ -73,11 +76,34 @@ class _TensorData(Generic[E]):
 class _Sources:
     """One flat order and its storage, shared by every reshape."""
 
-    endpoints: tuple[Endpoint, ...]
+    endpoints: tuple[GatherSource, ...]
     stride: int = 1
     # The slice, its source and its indices, until neighbouring elements of a bag are stored.
     slice_of: tuple[LazyBag[Any], LazyBag[Any], tuple[DimSpec, ...]] | None = None
     storage: TensorSpec | None = None
+
+    @classmethod
+    def gather(cls, graph: Graph, elements: Iterable[GatherSource]) -> _Sources:
+        """Index the storage tensor so equivalent views share a gather."""
+        nodes = graph.nodes
+        views: dict[OutputRef, TensorView] = {}
+
+        def canonical(source: GatherSource) -> GatherSource:
+            if not isinstance(source, TensorIndex) or not isinstance(source.source.ref, OutputRef):
+                return source
+            ref = source.source.ref
+            if ref not in views:
+                views[ref] = tensor_view(nodes, ref)
+            view = views[ref]
+            if not view.transforms:
+                return source
+            root = view.transforms[-1].source
+            flat = view.source_index(source)
+            rows = root.shape[0]
+            indices = (flat,) if len(root.shape) == 1 else (flat % rows, flat // rows)
+            return TensorIndex(root, indices, source.element_type)
+
+        return cls(tuple(map(canonical, elements)))
 
     def transpose(self, rows: int, cols: int) -> _Sources:
         if rows == 1 or cols == 1:
@@ -87,7 +113,7 @@ class _Sources:
         # The last element stays last, distinct from index zero.
         return _Sources(self.endpoints, self.stride * rows % (rows * cols - 1))
 
-    def select(self, indices: Iterable[int]) -> tuple[Endpoint, ...]:
+    def select(self, indices: Iterable[int]) -> tuple[GatherSource, ...]:
         endpoints, stride = self.endpoints, self.stride
         if stride == 1:
             return tuple(endpoints[i] for i in indices)
@@ -122,8 +148,9 @@ class LazyBag(_TensorData[E]):
             _validate_positive_shape(shape, context="LazyBag")
             value_type = element_value_type
 
-            def endpoints() -> Iterator[Endpoint]:
+            def endpoints() -> Iterator[GatherSource]:
                 nonlocal value_type
+                nodes = graph.nodes
                 for elem in elements:
                     if not isinstance(elem, Scalar) or type(elem) is not element_type:
                         raise TypeError(
@@ -139,9 +166,16 @@ class LazyBag(_TensorData[E]):
                             f"mixed element types: expected {value_type.format_display()}, "
                             f"got {elem.value_type.format_display()}"
                         )
-                    yield elem._to_data
+                    ref = elem._to_data
+                    # Use the same gather key as a stack of the original tensors.
+                    if isinstance(ref, OutputRef) and ref.port == "element":
+                        node = nodes.get(ref.node_id)
+                        if isinstance(node, TensorIndex):
+                            yield node
+                            continue
+                    yield ref
 
-            sources = _Sources(tuple(endpoints()))
+            sources = _Sources.gather(graph, endpoints())
             if len(sources.endpoints) != prod(shape):
                 raise ValueError(
                     f"LazyBag shape {shape} requires {prod(shape)} elements, "
@@ -165,7 +199,7 @@ class LazyBag(_TensorData[E]):
             raise TypeError(f"expected Scalar edges, got {type(first).__name__}")
         return LazyBag(factory, shape, elements, first.graph)
 
-    def _at(self, row: int, col: int = 0) -> Endpoint:
+    def _at(self, row: int, col: int = 0) -> GatherSource:
         index = col * self.shape[0] + row
         sources = self._sources
         if sources.stride != 1 and index != len(sources.endpoints) - 1:
@@ -182,6 +216,8 @@ class LazyBag(_TensorData[E]):
 
     def _value_at(self, dims: tuple[DimSpec, ...]) -> E:
         ref = self._at(*(d.index for d in dims if isinstance(d, DimIndex)))
+        if isinstance(ref, TensorIndex):
+            ref = OutputRef(self.graph.add_node(ref), "element")
         return self.element_type._make_value(ref, self.graph, value_type=self.element_value_type)
 
     def slice_by_dims(self, dims: tuple[DimSpec, ...]) -> E | LazyBag[E]:

@@ -72,6 +72,10 @@ raises `ValueError` because the first row of `c` is spread across columns.
 On a lazy gather `x`, even `x.view[::2]` works: the selected elements form
 their own packed gather. Slices such as `x[:2]` read the gather of all of `x`.
 
+`Tensor.hstack` and `Tensor.vstack` add one graph node when the stack is
+materialized. Indexing a stack selects the original element. For a dense input,
+the index node gets the namespace tags in effect when you select it.
+Stacking slices and gathering the same elements by hand share one buffer.
 `Tensor.hstack([x, y])` copies two input vectors in two loops. Each loop copies
 elements at a fixed forward step from one input or node output to slots at a fixed step.
 For example, `Tensor.vstack([x, y, z])` copies each vector into every third slot

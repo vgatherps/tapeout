@@ -13,6 +13,7 @@ from tapeout.emit.bindings import Entry
 from tapeout.gather import GatherAllocationPlan, GatherCopy, plan_graph_gathers
 from tapeout.ir.nodes import (
     FieldAccess,
+    GatherSource,
     NodeCall,
     TensorGather,
     TensorIndex,
@@ -275,10 +276,10 @@ def lower_schedule(
             views[ep] = tensor_view(snapshot.nodes, ep)
         return views[ep]
 
-    def copy_element(ep: Endpoint) -> tuple[Endpoint, int] | None:
-        if not isinstance(ep, OutputRef):
+    def copy_element(ep: GatherSource) -> tuple[Endpoint, int] | None:
+        if isinstance(ep, ExternalRef):
             return None
-        node = snapshot.nodes[ep.node_id]
+        node = ep if isinstance(ep, TensorIndex) else snapshot.nodes[ep.node_id]
         if not isinstance(node, TensorIndex):
             return None
         view = view_for(node.source.ref)
@@ -341,7 +342,7 @@ def lower_schedule(
         ext_handlers[ext_ref] = nid
         return nid
 
-    def read_storage(ep: Endpoint) -> tuple[Endpoint, int | TensorView | None]:
+    def read_storage(ep: GatherSource) -> tuple[Endpoint, int | TensorView | None]:
         """Return the root and gather selection: one slot, a slice or None for all."""
         while isinstance(ep, OutputRef):
             node = snapshot.nodes[ep.node_id]
@@ -349,20 +350,22 @@ def lower_schedule(
                 ep = node.source
                 continue
             if isinstance(node, TensorIndex):
-                ep = node.source.ref
+                ep = node
             elif not isinstance(node, (TensorSlice, TensorReshape, TensorTranspose)):
-                break
-            view = view_for(ep)
-            source = view.source
-            if isinstance(source, OutputRef) and isinstance(
-                snapshot.nodes[source.node_id], TensorGather
-            ):
-                if isinstance(node, TensorIndex):
-                    return source, view.source_index(node)
-                if view.has_slice:
-                    return source, view
-            return source, None
-        return ep, None
+                return ep, None
+            break
+        if isinstance(ep, ExternalRef):
+            return ep, None
+        view = view_for(ep.source.ref if isinstance(ep, TensorIndex) else ep)
+        source = view.source
+        if isinstance(source, OutputRef) and isinstance(
+            snapshot.nodes[source.node_id], TensorGather
+        ):
+            if isinstance(ep, TensorIndex):
+                return source, view.source_index(ep)
+            if view.has_slice:
+                return source, view
+        return source, None
 
     # 1. Wire each copy to its writers.
     runtime_writers: dict[OutputRef, list[NodeId]] = defaultdict(list)
@@ -391,7 +394,9 @@ def lower_schedule(
             else:
                 gather = snapshot.nodes[source.node_id]
                 assert isinstance(gather, TensorGather)
-                upstream = gather.sources[slot]
+                placed = gather.sources[slot]
+                assert not isinstance(placed, TensorIndex)
+                upstream = placed
 
         if isinstance(upstream, ExternalRef):
             shared = [ensure_external_handler(upstream)]

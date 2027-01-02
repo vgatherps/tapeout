@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 
 from tapeout.ir.nodes import (
@@ -113,11 +113,11 @@ def iter_node_call_links(
             yield tev.ref
 
 
-def transparent_sources(node: GraphNode) -> tuple[Endpoint, ...]:
+def transparent_sources(node: GraphNode) -> Iterable[Endpoint]:
     """Return the data sources of a view or gather."""
     assert not isinstance(node, NodeCall)
     if isinstance(node, TensorGather):
-        return node.sources
+        return node._iter_endpoints()
     if isinstance(node, FieldAccess):
         return (node.source,)
     return (node.source.ref,)

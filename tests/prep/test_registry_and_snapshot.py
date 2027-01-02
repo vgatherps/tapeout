@@ -300,6 +300,20 @@ def test_wire_tensor_coordinates_require_integers() -> None:
         load_graph_json(json.dumps(payload))
 
 
+def test_wire_gather_index_error_names_the_slot() -> None:
+    g = Graph()
+    g.declare_tensor_external("v", "F64", (2,))
+    v = TensorSpec(ExternalRef("v"), (2,))
+    first = g.add_node(TensorIndex(v, (0,), "F64"))
+    gather = g.add_node(
+        TensorGather((OutputRef(first, "element"), TensorIndex(v, (1,), "F64")), (2,), "F64")
+    )
+    payload = g.to_dict()
+    payload["nodes"][gather]["sources"][1]["indices"] = [2]
+    with pytest.raises(GraphLoadError, match=rf"nodes\[{gather}\]\.sources\[1\].*2 out of bounds"):
+        load_graph_dict(payload)
+
+
 def test_wire_square_transpose_rejects_identity_axes() -> None:
     g = Graph()
     g.declare_tensor_external("m", "F32", (2, 2))
