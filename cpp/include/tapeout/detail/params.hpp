@@ -311,6 +311,36 @@ struct ParamReader<std::array<T, N>> {
     }
 };
 
+template <class T>
+std::vector<T> read_rows(const json_dom::Array& rows, std::size_t cols, const std::string& path) {
+    for (std::size_t r = 1; r < rows.size(); ++r) {
+        const auto row_path = path + "[" + std::to_string(r) + "]";
+        const auto& row = param_array(rows[r], row_path);
+        if (row.size() != cols)
+            throw std::invalid_argument(row_path + ": expected " + std::to_string(cols) +
+                                        " values like row 0, got " + std::to_string(row.size()));
+    }
+    // Append in column order so even struct elements need no default constructor.
+    std::vector<T> result;
+    result.reserve(rows.size() * cols);
+    for (std::size_t c = 0; c < cols; ++c) {
+        for (std::size_t r = 0; r < rows.size(); ++r) {
+            const auto& row = std::get<json_dom::Array>(rows[r].data);
+            result.push_back(param_item<T>(row, c, path + "[" + std::to_string(r) + "]"));
+        }
+    }
+    return result;
+}
+
+template <class T>
+struct ParamReader<ParamMatrix<T>> {
+    static ParamMatrix<T> read(const json_dom::Value& value, const std::string& path) {
+        const auto& rows = param_array(value, path);
+        const auto cols = rows.empty() ? 0 : param_array(rows.front(), path + "[0]").size();
+        return {rows.size(), cols, read_rows<T>(rows, cols, path)};
+    }
+};
+
 class ParamFields {
 public:
     ParamFields(const json_dom::Value& value, const std::string& path, std::initializer_list<std::string_view> names)

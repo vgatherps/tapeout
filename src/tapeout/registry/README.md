@@ -38,8 +38,9 @@ Keeping wire declarations and C++ structural invariants here guarantees that `co
     known field types, and acyclic struct type graphs.
   - Template parameters are scalars or non-empty structs of scalars. Runtime parameter structs
     can nest. Each field describes its own type, including `fields` for a nested struct.
-    A `list`, `array` or `optional` describes its element in `item`. An `array` also has a
-    positive `length`. Only scalars and structs have a `cpp_type`.
+    A `list`, `array`, `optional` or `matrix` describes its element in `item`. An `array`
+    also has a positive `length`. A matrix item must be `f32` or `f64`. Only scalars and
+    structs have a `cpp_type`.
     Declarations for the same C++ struct must agree. The registry and saved graph contracts
     reject the obsolete `bounds` key. Put node-specific constraints in C++, such as
     `static_assert(N % 2 == 0)` for a node that reads pairs of elements. Python still checks

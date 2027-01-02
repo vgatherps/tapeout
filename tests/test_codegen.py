@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any, get_type_hints
 
+import numpy as np
 import pytest
 from pydantic import BaseModel, ValidationError
 
@@ -321,6 +322,30 @@ def test_ephemeral_writers_must_agree_even_in_init() -> None:
     next(p for p in init["ports"] if p["access"] == "write")["ephemeral"] = True
     with pytest.raises(ValueError, match="Counter.*value.*conflicts across methods"):
         load_registry(data)
+
+
+def test_matrix_params_keep_numpy_shapes(tmp_path: Path) -> None:
+    matrix = {"type": "matrix", "item": {"type": "f64", "cpp_type": "double"}}
+    x = {"name": "x", "access": "read", "kind": "scalar", "type": "F64"}
+    y = {**x, "name": "y", "access": "write"}
+    param = {"name": "weights", "access": "read", "kind": "param", "type": "list"}
+    node = {
+        **_NODE,
+        "params": {"type": "list", "item": matrix},
+        "methods": [{**_INIT, "ports": [param]}, {**_COMPUTE, "ports": [x, y]}],
+    }
+    registry = load_registry({"schema_version": 2, "nodes": [node], "types": [_F64]})
+    path = tmp_path / "weights.py"
+    path.write_text(generate_bundle(registry))
+    m = _import_module_from_path("weights", path)
+    with Graph():
+        source = m.F64.external("x")
+        stack = np.empty((2, 0, 3))
+        for values in (list(stack), stack):
+            with pytest.raises(ValueError, match=r"cannot encode matrix shape \(0, 3\)"):
+                m.Read(x=source, weights=values)
+        with pytest.raises(ValueError, match="expected float"):
+            m.Read(x=source, weights=np.zeros((2, 1, 3), dtype="datetime64[ns]"))
 
 
 @pytest.mark.parametrize("split", [False, True])

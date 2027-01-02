@@ -362,6 +362,29 @@ SEQUENCE = BeforeValidator(_sequence)
 TUPLE = AfterValidator(tuple)
 
 
+def _matrix_rows(value: Any) -> Any:
+    if not isinstance(value, np.ndarray):
+        return value
+    if value.ndim != 2:
+        raise ValueError(f"expected a two-dimensional matrix, got shape {value.shape}")
+    if value.shape[0] == 0 and value.shape[1] != 0:
+        raise ValueError(f"cannot encode matrix shape {value.shape}: [] represents a 0-by-0 matrix")
+    return _sequence(value)
+
+
+def _matrix(rows: Sequence[Sequence[float]], info: ValidationInfo) -> tuple[tuple[float, ...], ...]:
+    cols = len(rows[0]) if rows else 0
+    for row in rows:
+        if len(row) != cols:
+            name = info.field_name or info.context
+            raise ValueError(f"{name}: rows have different lengths ({cols} and {len(row)})")
+    return tuple(map(tuple, rows))
+
+
+MATRIX_ROWS = BeforeValidator(_matrix_rows)
+MATRIX = AfterValidator(_matrix)
+
+
 def length(n: int) -> AfterValidator:
     def check(value: Sequence[Any]) -> Sequence[Any]:
         if len(value) != n:

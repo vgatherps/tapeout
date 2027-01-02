@@ -198,6 +198,7 @@ ParamsDesc params_desc(std::string_view name = {}) {
     } else {
         ParamsDesc desc{{}, {}, {}, {}, std::string(name)};
         if constexpr (kind == ParamKind::list) desc.type = "list";
+        if constexpr (kind == ParamKind::matrix) desc.type = "matrix";
         if constexpr (kind == ParamKind::optional) desc.type = "optional";
         if constexpr (kind == ParamKind::array) {
             desc.type = "array";

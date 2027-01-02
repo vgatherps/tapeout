@@ -74,7 +74,8 @@ Registration reads every field in declaration order. Use an aggregate without ba
 [integer graph value](cpp/tests/nodes/count.hpp) for `ValueSpec` and `TAPEOUT_TYPE`.
 
 `Param<T, "name">` accepts `double`, `float`, `std::int64_t`, `std::uint64_t`, 64-bit `std::size_t`,
-`bool`, `std::string`, parameter structs, `std::vector<T>` and `std::array<T, N>` with `N > 0`.
+`bool`, `std::string`, parameter structs, `std::vector<T>`, `std::array<T, N>` with `N > 0`,
+and [`tapeout::ParamMatrix<double>` or `tapeout::ParamMatrix<float>`](cpp/README.md).
 Fields and elements can use any of those types or `std::optional<T>`. A missing optional field
 or JSON `null` means `std::nullopt`, regardless of the C++ member initializer. Don't wrap a whole
 port or another optional in `std::optional`.

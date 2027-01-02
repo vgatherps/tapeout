@@ -38,6 +38,8 @@ After updating Tapeout, regenerate boards (`tapeout_board_v4`) and catalogs (`ta
 
 Use [`Vector` or `Matrix`](include/tapeout/tensor.hpp) to index a flat buffer without copying it. For a column-major buffer with two rows, `tapeout::Matrix<const double, 2> m{p, cols}` takes only the column count after the pointer. `m.col(c)` is contiguous. `m.row(r)` steps by two elements at a time. See the [view tests](tests/tensor_test.cpp).
 
+For matrix parameters, include [`tapeout/param_matrix.hpp`](include/tapeout/param_matrix.hpp). `ParamMatrix<double>` and `ParamMatrix<float>` own column-major storage. Pass rows in JSON, for example `[[1, 2, 3], [4, 5, 6]]` for a 2-by-3 matrix. Every row needs the same length. `[]` is 0-by-0. Call `weights->view()` in `init` for a read-only `Matrix` view. Copy the matrix itself if you need it after `init`.
+
 In a node, write `In<Vector<double, 4>, "x">` without `const`. `In` and `EventIn` make the elements read-only. Use `valid_ref(i)` or `valid_ref(r, c)` to get a pointer or null. Direct reads require an always-loadable element type. `Out` writes the original buffer and leaves untouched elements alone. `invalidate()` marks every element invalid. See the [port tests](tests/tensor_port_test.cpp).
 
 Use [`ListIn` for a list of scalars, vectors or matrices](../CONTRIBUTING.md#lists-of-inputs). Pass a [sequence of edges](../src/tapeout/codegen/README.md) from Python. Lists can be empty. See [Changes](tests/nodes/lists.hpp) for a node that keeps history for each member and the [port tests](tests/port_test.cpp) for validity checks.

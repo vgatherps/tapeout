@@ -45,6 +45,9 @@ def param_annotation(t: ParamsSpec, *, struct_prefix: str = "") -> str:
     item = param_annotation(t.item, struct_prefix=struct_prefix)
     if t.type == "optional":
         return f"{item} | None"
+    if t.type == "matrix":
+        row = f"_to_rt.Annotated[_to_rt.Sequence[{item}], _to_rt.SEQUENCE]"
+        return f"_to_rt.Annotated[_to_rt.Sequence[{row}], _to_rt.MATRIX_ROWS, _to_rt.MATRIX]"
     length = f", _to_rt.length({t.length})" if t.type == "array" else ""
     return f"_to_rt.Annotated[_to_rt.Sequence[{item}], _to_rt.SEQUENCE{length}, _to_rt.TUPLE]"
 

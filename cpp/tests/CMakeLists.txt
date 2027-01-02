@@ -178,6 +178,7 @@ tapeout_compile_fail(param_pair_alias "tapeout: unsupported runtime parameter ty
 tapeout_compile_fail(param_reference "tapeout: unsupported runtime parameter type")
 tapeout_compile_fail(param_base "tapeout: parameter structs cannot have bases")
 tapeout_compile_fail(param_optional "tapeout: a Param cannot be std::optional; put the optional value in a struct field")
+tapeout_compile_fail(param_matrix_int "tapeout: ParamMatrix holds double or float")
 tapeout_compile_fail(value_field_not_ascii "tapeout: every field of a struct value type is named by an ASCII identifier")
 
 tapeout_compile_fail(foreign_static "tapeout: every method in tapeout_methods is a member function of the node")
