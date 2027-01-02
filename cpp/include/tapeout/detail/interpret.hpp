@@ -90,12 +90,12 @@ struct Node {
     nlohmann::json definition;
     Storage state;
     Storage param{};
-    void (*load)(std::byte*, Parameters&, std::uint64_t) = nullptr;
+    void (*load)(std::byte*, Parameters&, std::uint64_t, std::size_t, std::size_t, std::size_t&) = nullptr;
     void (*construct)(const p::Memory&, const p::Call&, const p::Arg*, std::size_t&) = nullptr;
     std::function<void(std::byte*, std::span<Offset>)> constant{};
     std::vector<MethodDesc> methods{};
     std::vector<std::vector<const Type*>> types{};
-    std::vector<decltype(p::Call::invoke)> calls{};
+    std::vector<decltype(p::Call::invoke)> calls[2]{};
 };
 
 std::vector<const Type*>& types();
@@ -168,7 +168,18 @@ const Type* add_port(Node& node) {
     if constexpr (port_traits<P>::kind == PortKind::param) {
         using T = typename port_traits<P>::value;
         node.param = storage<T>();
-        node.load = [](std::byte* out, Parameters& params, std::uint64_t id) { ::new (out) T(params.take<T>(id)); };
+        node.load = [](std::byte* out, Parameters& params, std::uint64_t id, std::size_t rows,
+                       std::size_t cols, std::size_t& constructed) {
+            if (!rows) {
+                ::new (out) T(params.take<T>(id));
+                ++constructed;
+                return;
+            }
+            auto values = params.take_mapped<T>(id, rows, cols);
+            // Keep real objects in the arena even when take_mapped returns vector<bool>.
+            for (; constructed < values.size(); ++constructed)
+                ::new (out + constructed * sizeof(T)) T(std::move(values[constructed]));
+        };
         return nullptr;
     } else {
         return value_type<typename port_traits<P>::element>();
@@ -178,7 +189,8 @@ const Type* add_port(Node& node) {
 template <class Tag, class... P>
 void add_method(Node& node, PortList<P...>) {
     node.types.push_back({add_port<P>(node)...});
-    auto& invoke = node.calls.emplace_back();
+    auto& invoke = node.calls[0].emplace_back();
+    auto& mapped = node.calls[1].emplace_back();
     if constexpr ((port_traits<P>::immutable || ...)) {
         using Holder = Constant<Tag, std::index_sequence_for<P...>, P...>;
         node.state = storage<Holder>();
@@ -186,17 +198,24 @@ void add_method(Node& node, PortList<P...>) {
     } else if constexpr (Tag::kind == MethodKind::init) {
         node.construct = [](const p::Memory& mem, const p::Call& op, const p::Arg* args, std::size_t& count) {
             using N = typename Tag::owner;
-            [&]<std::size_t... I>(std::index_sequence<I...>) {
+            auto init = [&]<std::size_t... I>(p::Index at, std::index_sequence<I...>) {
                 if constexpr (std::is_empty_v<N>) {
-                    (void)Tag::pointer(p::port<false, P>(mem, args[op.first + I], {})...);
+                    (void)Tag::pointer(p::port<true, P>(mem, args[op.first + I], at)...);
                 } else {
-                    ::new (mem.base + op.state) N(Tag::pointer(p::port<false, P>(mem, args[op.first + I], {})...));
+                    auto* state = mem.base + op.state + count * sizeof(N);
+                    ::new (state) N(Tag::pointer(p::port<true, P>(mem, args[op.first + I], at)...));
                     ++count;
                 }
-            }(std::index_sequence_for<P...>{});
+            };
+            for (Offset col = 0; col < op.shape[1]; ++col)
+                for (Offset row = 0; row < op.shape[0]; ++row)
+                    init({row, col}, std::index_sequence_for<P...>{});
         };
     } else {
         invoke = p::call<false, Tag, P...>;
+        if constexpr (!((Tensor<typename port_traits<P>::value> || requires { port_traits<P>::length; } ||
+                         port_traits<P>::kind == PortKind::event) || ...))
+            mapped = p::call<true, Tag, P...>;
     }
 }
 
@@ -209,10 +228,13 @@ Node make_node() {
         (add_method<Tags>(node, ports_of<Tags>{}), ...);
         if constexpr (((Tags::kind != MethodKind::init) && ...)) {
             node.construct = [](const p::Memory& mem, const p::Call& op, const p::Arg*, std::size_t& count) {
-                if constexpr (std::is_empty_v<N>) (void)N{};
-                else {
-                    ::new (mem.base + op.state) N{};
-                    ++count;
+                using Owner = typename std::tuple_element_t<0, std::tuple<Tags...>>::owner;
+                for (std::size_t i = 0; i < std::size_t{op.shape[0]} * op.shape[1]; ++i) {
+                    if constexpr (std::is_empty_v<Owner>) (void)Owner{};
+                    else {
+                        ::new (mem.base + op.state + count * sizeof(Owner)) Owner{};
+                        ++count;
+                    }
                 }
             };
         }

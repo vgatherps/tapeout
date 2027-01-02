@@ -57,17 +57,6 @@ def emit_plan(registry: RegistrySpec, spec: BoardSpec, *, name: str) -> str:
         for field in _transitive_type_contracts(root, families)[1:]:
             types[ValueType.plain(field.name)] = None
     type_ids = {vt: i for i, vt in enumerate(types)}
-    for i, spec_node in bound.nodes.items():
-        for method in spec_node.methods:
-            for port in method.ports:
-                if port.is_tensor or port.is_aggregate or i in bound.map_sizes:
-                    raise ValueError(
-                        f"node {i} ({spec_node.name}) port {port.name}: "
-                        "the interpreter does not support tensors, lists or mapped nodes"
-                    )
-    if bound.buffers:
-        raise ValueError("the interpreter does not support tensors")
-
     order = sorted(spec.entries, key=lambda name: name == "all")
     flags = flag_indices(spec, bound, order, True)
     clears = {
@@ -86,11 +75,22 @@ def emit_plan(registry: RegistrySpec, spec: BoardSpec, *, name: str) -> str:
     def address(ref: Ref, slot: int | None = None) -> object:
         ref = bound.resolve(ref)
         index = slots[ref.base] if slot is None else len(slots) + slot
-        return (index, ref.fields) if ref.fields else index
+        if ref.index is not None or ref.fields:
+            return index, ref.index, ref.shape, ref.fields
+        return index
 
-    def argument(arg: Arg | ListArg) -> object:
-        assert isinstance(arg, Arg)
-        at = address(arg.ref, arg.slot)
+    def argument(arg: Arg | ListArg, shape: tuple[int, ...] | None) -> object:
+        if isinstance(arg, ListArg):
+            members = spec.instances[arg.instance].reads[arg.port]
+            assert isinstance(members, tuple)
+            return [address(ref) for ref in members]
+        ref = arg.ref
+        if arg.slot is not None and ref.index is None and arg.dims:
+            # Equal-size tensors of different shapes can use the same scratch slot.
+            ref = Ref(ref.base, 0, shape=shape or arg.dims)
+        at = address(ref, arg.slot)
+        if shape and arg.dims:
+            return at, arg.flag_or_count, arg.dims
         return at if isinstance(at, int) and not arg.flag_or_count else (at, arg.flag_or_count)
 
     def initializer(i: int, port: PortSpec) -> object:
@@ -101,10 +101,17 @@ def emit_plan(registry: RegistrySpec, spec: BoardSpec, *, name: str) -> str:
             if port.immutable:
                 immutable.add(root)
                 return slots[root]
-            return address(Ref(root)), flags[root] if port.is_event else 0
-        source = spec.instances[i].reads[port.name]
-        assert isinstance(source, Ref)
-        return address(source), 0
+            ref = bound.resolve(Ref(root))
+            flag = flags[root] if port.is_event else 0
+        else:
+            source = spec.instances[i].reads[port.name]
+            if isinstance(source, tuple):
+                return [address(ref) for ref in source]
+            ref = bound.resolve(source)
+            flag = 0
+        shape = spec.instances[i].map_shape
+        dims = (ref.strides or (1, shape[0])) if port.is_tensor and shape else ()
+        return argument(Arg(ref, ref, flag, dims), shape)
 
     declarations: dict[str, object] = {}
     definitions: list[dict[str, object]] = []
@@ -125,12 +132,14 @@ def emit_plan(registry: RegistrySpec, spec: BoardSpec, *, name: str) -> str:
                 "args": _arguments(node.nttp_params, args),
             })
         ports = next((m.ports for m in node.methods if m.kind == "init"), ())
-        nodes.append((i, definition_ids[definition], [initializer(i, p) for p in ports]))
+        nodes.append((i, definition_ids[definition], [initializer(i, p) for p in ports],
+                      spec.instances[i].map_shape))
 
     def tables(code: Program) -> dict[str, object]:
         return {
             "calls": [
-                (node_ids[c.instance], c.method, [argument(a) for a in c.args])
+                (node_ids[c.instance], c.method, [argument(a, c.shape) for a in c.args],
+                 c.shape, c.members)
                 for c in code.calls
             ],
             "copies": [
@@ -169,7 +178,8 @@ def emit_plan(registry: RegistrySpec, spec: BoardSpec, *, name: str) -> str:
             for vt in types
         ],
         "values": [
-            (type_ids[bound.types[root]], root in immutable, root in layout.off_board)
+            (type_ids[bound.types[root]], root in immutable, root in layout.off_board,
+             None if root in bound.loop_locals else bound.shape_of(Ref(root)))
             for root in slots
         ],
         "scratch": [slots[program.scratch[i]] for i in range(len(program.scratch))],

@@ -88,7 +88,14 @@ A missing template specialization is a load error. `ConstantF32` and `ConstantF6
 any literal without a separate registration. Regenerate plans when you change the registry.
 
 All groups run through the same tables as slow groups on compiled boards. Events and
-cleanup follow the rules above. The arena must fit in 4 GiB. This version accepts scalar
-graphs only. To run a plan from the command line, use
+cleanup follow the rules above. The arena must fit in 4 GiB.
+
+Tensor ports and lists use the same views as on a compiled board. Mapped nodes keep
+one state per element and accept shared or per-element parameters. A `map_expr` runs
+all its methods for one element before starting the next, in column-major order.
+If a method throws, earlier writes remain visible and later elements keep their
+previous values.
+
+To run a plan from the command line, use
 `tapeout_server --interpret LIBRARY PLAN [PARAMS_FILE]`. See the
 [interpreter tests](../tests/emit/test_interpreter.py).
