@@ -500,3 +500,18 @@ def test_structural_constants_and_parameter_metadata_invariants() -> None:
         check_board(registry, replace(spec, dead_params=frozenset({9})))
     with pytest.raises(ValueError, match="unknown node 8"):
         check_board(registry, replace(spec, unique_names={"old": 8}))
+
+
+@pytest.mark.parametrize(("arguments", "error"), [
+    ({}, "missing required NTTP argument"),
+    ({"value": StructuralScalar("f64", 1), "other": StructuralScalar("f64", 2)},
+     "unexpected NTTP argument"),
+    ({"value": StructuralScalar("u64", 1)}, "expected f64, got StructuralScalar"),
+])
+def test_board_checks_template_arguments(
+    arguments: dict[str, StructuralValue], error: str,
+) -> None:
+    spec = _structural("ConstantF64", StructuralScalar("f64", 1))
+    instance = replace(spec.instances[9], nttp_args=arguments)
+    with pytest.raises(ValueError, match=error):
+        check_board(registry_with_constant_f64(REGISTRY), replace(spec, instances={9: instance}))
