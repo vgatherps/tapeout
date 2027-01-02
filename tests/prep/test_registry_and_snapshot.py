@@ -257,7 +257,7 @@ def test_wire_rejects_wrong_link_kinds_coords_and_transpose() -> None:
         _BadWireMutation(rolling, "shape", r"tensor_inputs\.x\.shape"),
     )
     for mutation in bad_mutations:
-        payload = g.to_dict()
+        payload = json.loads(g.to_json())
         nid = mutation.node_id
         if mutation.kind == "indices":
             payload["nodes"][nid]["indices"][0] = 0.5

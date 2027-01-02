@@ -6,7 +6,7 @@ import dataclasses
 import json
 import math
 from collections.abc import Mapping
-from typing import Any
+from typing import NotRequired, TypedDict
 
 import numpy as np
 from pydantic import BaseModel
@@ -33,8 +33,19 @@ from tapeout.ir.nodes import (
 from tapeout.ir.refs import Endpoint, EventRef, ExternalRef, Link
 from tapeout.registry.structural import ValueType
 
+type _Record = dict[str, object]
 
-def encode_wire_value(value: Any) -> Any:
+
+class _GraphRecord(TypedDict):
+    schema_version: int
+    externals: list[_Record]
+    nodes: list[_Record]
+    outputs: list[_Record]
+    trigger_groups: list[_Record]
+    contracts: NotRequired[_Record]
+
+
+def encode_wire_value(value: object) -> object:
     """Convert params/models/floats/NumPy values into strict JSON-safe values (no raw NaN/Inf)."""
     if isinstance(value, DecodedParamStruct):
         return {k: encode_wire_value(v) for k, v in value.fields}
@@ -64,7 +75,7 @@ def encode_wire_value(value: Any) -> Any:
     if isinstance(value, np.ndarray):
         return encode_wire_value(value.tolist())
     if isinstance(value, Mapping):
-        out: dict[str, Any] = {}
+        out: _Record = {}
         for k, v in value.items():
             if not isinstance(k, str):
                 raise TypeError(f"JSON object keys must be str, got {type(k).__name__}: {k!r}")
@@ -75,11 +86,11 @@ def encode_wire_value(value: Any) -> Any:
     return value
 
 
-def _ser_value_type(vt: ValueType) -> dict[str, Any]:
+def _ser_value_type(vt: ValueType) -> _Record:
     return vt.to_wire()
 
 
-def encode_wire_json(value: Any) -> str:
+def encode_wire_json(value: object) -> str:
     """Encode a parameter structure into a canonical, strict RFC-8259 JSON string."""
     return json.dumps(
         encode_wire_value(value),
@@ -89,25 +100,25 @@ def encode_wire_json(value: Any) -> str:
     )
 
 
-def _ser_endpoint(ref: Endpoint) -> dict[str, Any]:
+def _ser_endpoint(ref: Endpoint) -> _Record:
     if isinstance(ref, ExternalRef):
         return {"ext": ref.name}
     return {"node": int(ref.node_id), "port": ref.port}
 
 
-def _ser_event(ref: EventRef) -> dict[str, Any]:
+def _ser_event(ref: EventRef) -> _Record:
     return {"event": {"trigger": _ser_endpoint(ref.trigger), "data": _ser_endpoint(ref.data)}}
 
 
-def _ser_link(ref: Link) -> dict[str, Any]:
+def _ser_link(ref: Link) -> _Record:
     return _ser_event(ref) if isinstance(ref, EventRef) else _ser_endpoint(ref)
 
 
-def _ser_tensor_spec(spec: TensorSpec | EventTensorSpec) -> dict[str, Any]:
+def _ser_tensor_spec(spec: TensorSpec | EventTensorSpec) -> _Record:
     return {"ref": _ser_link(spec.ref), "shape": list(spec.shape)}
 
 
-def _ser_dim(dim: DimSpec) -> dict[str, Any]:
+def _ser_dim(dim: DimSpec) -> dict[str, int]:
     if isinstance(dim, DimIndex):
         return {"index": dim.index}
     if isinstance(dim, DimRange):
@@ -115,15 +126,15 @@ def _ser_dim(dim: DimSpec) -> dict[str, Any]:
     raise TypeError(f"unsupported DimSpec: {dim!r}")
 
 
-def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) -> dict[str, Any]:
-    meta: dict[str, Any] = {}
+def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) -> _Record:
+    meta: dict[str, list[str]] = {}
     if tags:
         meta["tags"] = sorted(tags)
     if unique_names:
         meta["unique_names"] = sorted(unique_names)
 
     if isinstance(node, NodeCall):
-        payload: dict[str, Any] = {
+        payload: _Record = {
             "kind": "NodeCall",
             "definition": node.definition,
             "inputs": {k: _ser_endpoint(v) for k, v in node.inputs},
@@ -216,11 +227,11 @@ def _ser_node(node: GraphNode, tags: frozenset[str], unique_names: list[str]) ->
     raise TypeError(f"unsupported GraphNode: {node!r}")
 
 
-def serialize_graph(graph: Graph) -> dict[str, Any]:
+def serialize_graph(graph: Graph) -> _GraphRecord:
     """Serialize a Graph into a strict JSON-safe graph.json v2 dictionary."""
     externals = []
     for ext in graph.externals.values():
-        entry: dict[str, Any] = {
+        entry: _Record = {
             "name": ext.name,
             "kind": "tensor" if ext.is_tensor else "scalar",
             "type": _ser_value_type(ext.value_type),
@@ -236,7 +247,7 @@ def serialize_graph(graph: Graph) -> dict[str, Any]:
 
     outputs = []
     for decl in graph.outputs.values():
-        out_entry: dict[str, Any] = {
+        out_entry: _Record = {
             "name": decl.name,
             "ref": _ser_link(decl.ref),
             "type": _ser_value_type(decl.value_type),
@@ -245,11 +256,11 @@ def serialize_graph(graph: Graph) -> dict[str, Any]:
             out_entry["shape"] = list(decl.shape)
         outputs.append(out_entry)
 
-    trigger_groups = [
+    trigger_groups: list[_Record] = [
         {"name": name, "externals": list(exts)} for name, exts in graph.trigger_groups.items()
     ]
 
-    result: dict[str, Any] = {
+    result: _GraphRecord = {
         "schema_version": 2,
         "externals": externals,
         "nodes": nodes,
