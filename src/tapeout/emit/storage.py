@@ -215,12 +215,14 @@ def _lifetimes(
 
 def _color(
     crossing: list[_Lifetime], types: Mapping[OutputRef, Hashable] | None,
+    pool: dict[tuple[Hashable, int], int] | None = None,
 ) -> Mapping[OutputRef, int]:
     active: list[tuple[_Position, int, int]] = []
     free: defaultdict[int, list[int]] = defaultdict(list)
     kind_ids: dict[Hashable, int] = {}
     slots: dict[OutputRef, int] = {}
     count = 0
+    counts: defaultdict[int, int] = defaultdict(int)
     for life in crossing:
         # Closed intervals: a last input read and first output write in the same
         # call cannot alias, even when the two values have the same type.
@@ -231,9 +233,12 @@ def _color(
         kind = kind_ids.setdefault(raw_kind, len(kind_ids))
         if free[kind]:
             slot = heappop(free[kind])
-        else:
+        elif pool is None:
             slot = count
             count += 1
+        else:
+            slot = pool.setdefault((raw_kind, counts[kind]), len(pool))
+            counts[kind] += 1
         heappush(active, (life.last, slot, kind))
         slots[life.value] = slot
     return MappingProxyType(slots)
@@ -242,16 +247,20 @@ def _color(
 def _route(
     runs: Dispatch, lives: dict[OutputRef, _Lifetime],
     off_board: frozenset[OutputRef], candidates: Mapping[OutputRef, Hashable],
+    pool: dict[tuple[Hashable, int], int] | None,
 ) -> Routes:
     def needs_slot(life: _Lifetime) -> bool:
         kind = candidates[life.value]
-        return life.first[0] != life.last[0] or (
+        return pool is not None or life.first[0] != life.last[0] or (
             isinstance(kind, TensorSlot)
             and (not kind.arithmetic or kind.size > _MAX_LOCAL_TENSOR_ELEMENTS)
         )
 
     # Insertion order is writer order, so the coloring sweep needs no sort.
     scratch = [life for life in lives.values() if life.value in off_board and needs_slot(life)]
+    if pool is not None:
+        slots = _color(scratch, candidates, pool)
+        return Routes(runs, slots, slots)
     slots = _color(scratch, None)
     kinds: dict[int, Hashable] = {}
     for value, slot in slots.items():
@@ -264,6 +273,7 @@ def _route(
 def plan_storage(
     plans: Sequence[ExecutionPlan], access: Mapping[NodeId, Access | None],
     candidates: Mapping[OutputRef, Hashable],
+    *, force_slots: frozenset[int] = frozenset(),
 ) -> Layout:
     """Plan validated runtime entries together. An uncovered read pins every entry.
 
@@ -278,5 +288,9 @@ def plan_storage(
         lives = _lifetimes(runs, access, plan.external_events, eligible, writers)
         entries.append((runs, lives))
     off_board = frozenset(eligible)
-    routes = tuple(_route(runs, lives, off_board, candidates) for runs, lives in entries)
+    pool: dict[tuple[Hashable, int], int] = {}
+    routes = tuple(
+        _route(runs, lives, off_board, candidates, pool if i in force_slots else None)
+        for i, (runs, lives) in enumerate(entries)
+    )
     return Layout(off_board, routes)

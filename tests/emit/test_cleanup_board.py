@@ -1,9 +1,12 @@
 """Per-update state shared by a node's handlers."""
 
+from dataclasses import replace
+
 import pytest
 
 from tapeout import Graph
-from tapeout.compile import compile_board
+from tapeout.compile import lower_board
+from tapeout.emit import emit_board
 from tapeout.registry import RegistrySpec, load_registry_schema
 from tests.emit import dump_registry
 from tests.emit._generated import generate_and_load
@@ -52,7 +55,10 @@ def cleanup_server(
             active = many[i].trigger_like(many)
             g.add_output(f"active_{i}", nodes.CleanupCount(buy=active, sell=other))
         g.add_trigger_group("many", [many])
-    return build_server(directory, compile_board(g, registry, chunks_per_tu=1))
+    spec = lower_board(g, registry)
+    slow = replace(spec.entries["many"], slow=True)
+    spec = replace(spec, entries={**spec.entries, "many_slow": slow})
+    return build_server(directory, emit_board(registry, spec, chunks_per_tu=1))
 
 
 def test_cleanup_runs_after_construction_host_reads_and_a_failed_update(
@@ -78,10 +84,11 @@ def test_cleanup_runs_after_construction_host_reads_and_a_failed_update(
         assert board.get("volume") == 1
 
 
-def test_cleanup_runs_once_per_active_node_across_words(cleanup_server: Server) -> None:
+@pytest.mark.parametrize("group", ["many", "many_slow"])
+def test_cleanup_runs_once_per_active_node_across_words(cleanup_server: Server, group: str) -> None:
     with cleanup_server.start() as board:
         board.set(many=[1] * 64, other=2)
-        board.call("many")
+        board.call(group)
         board.set(many=[3] * 64)
         board.call()
         assert board.get("idle") == 0

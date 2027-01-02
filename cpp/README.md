@@ -23,6 +23,8 @@ For a shared board, use `Board::load(path, params)` without a catalog. A filenam
 
 Bind once. Handles borrow the board and refer to live storage. Never run an instance concurrently.
 
+Compiled and [slow groups](../src/tapeout/emit/README.md#execution-and-storage) share the same state and cleanup rules. If you use the descriptor directly, pass `group.target` to `group.run`. The target of a slow group is a record owned by the board, not the board pointer.
+
 A group propagates its selected inputs, not every pending mark. For example, running `{x, a}` leaves a mark on `b` pending. Writes change input storage immediately, so groups don't provide snapshot isolation. Include all inputs whose updates you need for a consistent result, or run `all`.
 
 The host checks scalar versus buffer and compares the element's C++ RTTI name, size and alignment. It rejects `Vec<5>` for a `Vec<3>` port and catches an added field if it changes the size. Port values must have the same layout: the host can't detect reordered fields with the same size and alignment. To print a port name, use `std::cout << std::string_view(port.name)`.

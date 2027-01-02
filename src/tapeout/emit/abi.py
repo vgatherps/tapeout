@@ -5,6 +5,7 @@ from collections.abc import Iterator, Sequence
 from itertools import batched
 
 from tapeout.emit.bindings import Ref
+from tapeout.emit.program import ranges
 from tapeout.emit.render import Render
 from tapeout.emit.storage import Chunk
 from tapeout.ir.refs import ExternalRef
@@ -268,25 +269,22 @@ def _groups(render: Render) -> list[str]:
     cleanup = [
         *(f"TAPEOUT_CHUNK void cleanup_{w}(Board*) noexcept;"
           for w in range(len(render.cleanup_words))),
-        "static void cleanup(void* ptr) noexcept {",
+        ("" if render.slow else "static ") + "void cleanup(void* ptr) noexcept {",
         "    auto* b = static_cast<Board*>(ptr);",
         "    switch (b->pending) {",
     ]
     groups = []
     funcs: list[str] = []
     for i, (name, entry) in enumerate(render.spec.entries.items()):
-        flags = render.clear_flags(entry)
+        groups.append(f"    {{{_literal(name)}}},")
+        if entry.slow:
+            continue
         cleanup.append(f"    case {i}:")
-        first = 0
-        for end, flag in enumerate(flags, 1):
-            if end < len(flags) and flags[end] == flag + 1:
-                continue
-            count = end - first
+        for flag, count in ranges(render.clear_flags(entry)):
             if count == 1:
                 cleanup.append(f"        b->flags[{flag}] = false;")
             else:
-                cleanup.append(f"        std::fill_n(b->flags + {flags[first]}, {count}, false);")
-            first = end
+                cleanup.append(f"        std::fill_n(b->flags + {flag}, {count}, false);")
         cleanup.append("        break;")
         funcs.extend(f"{signature};" for signature, _ in chunk_functions(render, i))
         funcs.extend(
@@ -302,8 +300,13 @@ def _groups(render: Render) -> list[str]:
                 "}",
             ]
         )
-        groups.append(f"    {{{_literal(name)}}},")
-    cleanup.extend(["    default: return;", "    }"])
+    if render.slow:
+        cleanup.extend(["    default:", "        if (b->pending < 0) return;"])
+        if render.flags:
+            cleanup.append("        b->slow[b->pending].group->clear(b->flags);")
+    else:
+        cleanup.append("    default: return;")
+    cleanup.append("    }")
     if render.cleanup_words:
         cleanup.extend([
             "    static constexpr void (*words[])(Board*) noexcept = {",
@@ -328,9 +331,13 @@ def _groups(render: Render) -> list[str]:
         "};",
         "static tapeout::abi::GroupHandle group(void* ptr, std::size_t index) noexcept {",
         "    static constexpr char* (*runs[])(void*) noexcept = {",
-        *(f"        run_{i}," for i in range(len(groups))),
+        *("        nullptr," if i in render.slow else f"        run_{i},"
+          for i in range(len(groups))),
         "    };",
         "    if (!ptr || index >= std::size(runs)) return {};",
+        *([
+            "    if (!runs[index]) return {&static_cast<Board*>(ptr)->slow[index], run_entry};",
+        ] if render.slow else []),
         "    return {ptr, runs[index]};",
         "}",
     ]

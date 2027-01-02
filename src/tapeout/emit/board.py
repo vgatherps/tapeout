@@ -6,6 +6,7 @@ from itertools import batched
 from tapeout.emit.abi import abi_files, chunk_functions
 from tapeout.emit.bindings import BoardSpec, Fused, Method
 from tapeout.emit.render import Render
+from tapeout.emit.slow import slow_file
 from tapeout.emit.storage import Chunk
 from tapeout.registry import RegistrySpec
 from tapeout.sort.types import NodeItem
@@ -24,6 +25,7 @@ def _layout(render: Render, namespace: str) -> str:
         "#include <type_traits>",
         "#include <utility>",
         "#include <tapeout/detail/storage.hpp>",
+        *(["#include <tapeout/detail/program.hpp>"] if render.slow else []),
         *_includes(render.headers),
         "",
         f"namespace {namespace} {{",
@@ -31,12 +33,24 @@ def _layout(render: Render, namespace: str) -> str:
         *render.constants,
         "struct Board {",
         *(f"    {member}" for member in render.members),
+        *([
+            "    struct SlowEntry {",
+            "        Board* board;",
+            "        int index;",
+            "        const tapeout::detail::program::Group* group;",
+            f"    }} slow[{len(render.spec.entries)}]{{}};",
+        ] if render.slow else []),
         "",
         "    Board();",
         "    ~Board();",
         "    Board(const Board&) = delete;",
         "    Board& operator=(const Board&) = delete;",
         "};",
+        *([
+            "void init_slow(Board*) noexcept;",
+            "void cleanup(void*) noexcept;",
+            "char* run_entry(void*) noexcept;",
+        ] if render.slow else []),
         *render.list_tables(),
         f"}}  // namespace {namespace}",
         "",
@@ -107,6 +121,8 @@ def _init(render: Render, namespace: str) -> str:
     args = "[[maybe_unused]] Board* b, [[maybe_unused]] const Params& params"
     extra = ", [[maybe_unused]] Init& init" if render.init_members else ""
     body = []
+    if render.slow:
+        body.append("    init_slow(b);")
     if render.init_members:
         body.append("    auto init = std::make_unique_for_overwrite<Init>();")
     for i, batch in enumerate(batched(_initializers(render), 128)):
@@ -130,6 +146,8 @@ def _init(render: Render, namespace: str) -> str:
 
 def _chunks(render: Render) -> Iterator[tuple[int, str, Chunk]]:
     for i in range(len(render.layout.entries)):
+        if i in render.slow:
+            continue
         for signature, chunk in chunk_functions(render, i):
             yield i, signature, chunk
 
@@ -220,6 +238,8 @@ def emit_board(
         files[f"chunks_{i:02}.cpp"] = _chunk_file(render, namespace, batch)
     for i, words in enumerate(batched(enumerate(render.cleanup_words), chunks_per_tu)):
         files[f"cleanup_{i:02}.cpp"] = _cleanup_file(render, namespace, words)
+    if render.program:
+        files["slow.cpp"] = slow_file(render, namespace, render.program)
     files.update(abi_files(render, name, namespace, shared))
     mode = "SHARED" if shared else "STATIC"
     files["board.cmake"] = "\n".join([

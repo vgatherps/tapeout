@@ -169,6 +169,7 @@ class Copy:
 class Entry:
     plan: ExecutionPlan
     clears: tuple[str, ...]
+    slow: bool = False
 
 
 @dataclass(frozen=True)

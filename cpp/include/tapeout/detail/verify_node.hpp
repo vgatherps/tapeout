@@ -1,6 +1,7 @@
 #pragma once
 
 #include <tapeout/detail/param_scalar.hpp>
+#include <tapeout/detail/port_traits.hpp>
 #include <tapeout/name.hpp>
 #include <tapeout/node.hpp>
 #include <tapeout/type.hpp>
@@ -26,14 +27,6 @@ consteval bool verify_value_contract() {
     return std::is_nothrow_destructible_v<ValueT> &&
            (!ExpectedCopyAssignable || std::is_copy_assignable_v<ValueT>);
 }
-
-template <class Methods>
-struct methods_tuple;
-
-template <class... Ms>
-struct methods_tuple<methods<Ms...>> {
-    using type = std::tuple<Ms...>;
-};
 
 template <bool Matches>
 consteval bool verify_tensor_size() {
@@ -75,44 +68,11 @@ inline constexpr bool port_matches<TensorListPort<ListIn<Graph, Name, Count>, Ta
     verify_tensor_size<list_sizes_match<V, Table, Count>()>() &&
     port_matches<ListIn<Graph, Name, Count>, ListIn<V, Name, N>>;
 
-template <class F>
-struct verify_sig {
-    static constexpr bool valid = false;
-};
-template <class R, class... Args>
-struct verify_sig<R (*)(Args...)> {
-    static constexpr bool valid = true;
-    static constexpr bool is_static = true;
-    using owner = void;
-    using result = R;
-
-    template <class... Expected>
-    static consteval bool matches_ports() {
-        if constexpr (sizeof...(Expected) == sizeof...(Args)) return (port_matches<Expected, Args> && ...);
-        else return false;
-    }
-};
-template <class R, class... Args>
-struct verify_sig<R (*)(Args...) noexcept> : verify_sig<R (*)(Args...)> {};
-template <class R, class C, class... Args>
-struct verify_sig<R (C::*)(Args...)> : verify_sig<R (*)(Args...)> {
-    using owner = C;
-    static constexpr bool is_static = false;
-};
-template <class R, class C, class... Args>
-struct verify_sig<R (C::*)(Args...) noexcept> : verify_sig<R (C::*)(Args...)> {};
-template <class R, class C, class... Args>
-struct verify_sig<R (C::*)(Args...) const> : verify_sig<R (C::*)(Args...)> {};
-template <class R, class C, class... Args>
-struct verify_sig<R (C::*)(Args...) const noexcept> : verify_sig<R (C::*)(Args...)> {};
-template <class R, class C, class... Args>
-struct verify_sig<R (C::*)(Args...) &> : verify_sig<R (C::*)(Args...)> {};
-template <class R, class C, class... Args>
-struct verify_sig<R (C::*)(Args...) & noexcept> : verify_sig<R (C::*)(Args...)> {};
-template <class R, class C, class... Args>
-struct verify_sig<R (C::*)(Args...) const &> : verify_sig<R (C::*)(Args...)> {};
-template <class R, class C, class... Args>
-struct verify_sig<R (C::*)(Args...) const & noexcept> : verify_sig<R (C::*)(Args...)> {};
+template <class... Expected, class... Actual>
+consteval bool matches_ports(PortList<Expected...>, PortList<Actual...>) {
+    if constexpr (sizeof...(Expected) == sizeof...(Actual)) return (port_matches<Expected, Actual> && ...);
+    else return false;
+}
 
 template <class Node, bool ExpectedHasState, std::size_t ExpectedMethodCount>
 consteval bool verify_node_contract() {
@@ -132,7 +92,7 @@ template <class Node, std::size_t Index, MethodKind ExpectedKind, FixedString Ex
 consteval bool verify_method_contract() {
     using mt = typename methods_tuple<typename Node::tapeout_methods>::type;
     using tag = std::tuple_element_t<Index, mt>;
-    using sig = verify_sig<std::remove_cv_t<decltype(tag::pointer)>>;
+    using sig = method_signature<std::remove_cv_t<decltype(tag::pointer)>>;
     static_assert(sig::valid, "tapeout: specialization method has invalid signature");
     static_assert(std::is_same_v<typename tag::owner, Node>,
                   "tapeout: specialization method tag owner does not match node specialization");
@@ -159,7 +119,7 @@ consteval bool verify_method_contract() {
         static_assert(std::is_nothrow_invocable_v<decltype(tag::pointer), Node&>,
                       "tapeout: cleanup is noexcept");
     }
-    static_assert(sig::template matches_ports<ExpectedPorts...>(),
+    static_assert(matches_ports(PortList<ExpectedPorts...>{}, typename sig::ports{}),
                   "tapeout: specialization method port types/names do not match registry family contract");
     return true;
 }

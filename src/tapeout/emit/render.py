@@ -1,6 +1,6 @@
 """Lower resolved calls and storage routes to addressable C++ expressions."""
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from itertools import batched, chain
 
@@ -23,6 +23,7 @@ from tapeout.emit.bindings import (
     Ref,
     check_board,
 )
+from tapeout.emit.program import lower_program
 from tapeout.emit.storage import Chunk, plan_storage
 from tapeout.ir.refs import ExternalRef, OutputRef
 from tapeout.registry import (
@@ -254,9 +255,10 @@ class Render:
             for vt in ordered_used
         }
         self.cpp = {root: self.types[vt] for root, vt in bound.types.items()}
-        self.verification_checks: list[str] = self._build_verification_checks(projections)
+        self.slow = frozenset(i for i, e in enumerate(spec.entries.values()) if e.slow)
         self.layout = plan_storage(
-            [e.plan for e in spec.entries.values()], bound.access, bound.candidates if reuse else {}
+            [e.plan for e in spec.entries.values()], bound.access,
+            bound.candidates if reuse else {}, force_slots=self.slow,
         )
         self.cleanups = {
             i: method for i, node in bound.nodes.items()
@@ -268,6 +270,18 @@ class Render:
             for bit, i in enumerate(instances)
         }
         self.flags: dict[ExternalRef | OutputRef, int] = self._init_flags()
+        self.program = lower_program(
+            spec, bound, self.layout, self.flags, self.cleanup_slots,
+            {i: self.clear_flags(e) for i, e in enumerate(spec.entries.values()) if e.slow},
+        ) if self.slow else None
+        if self.program:
+            # The thunk sees only an offset, even when a handler reads a projected field.
+            for call in self.program.calls:
+                for arg in call.args:
+                    ref = arg.ref
+                    if ref.fields:
+                        projections[bound.types[ref.base], ref.fields] = bound.type_of(ref)
+        self.verification_checks = self._build_verification_checks(projections)
         self.members: list[str] = ["std::int32_t pending = -1;"]
         if self.flags:
             self.members.append(f"bool flags[{len(self.flags)}] = {{}};")
@@ -483,8 +497,9 @@ class Render:
     def _init_flags(self) -> dict[ExternalRef | OutputRef, int]:
         """Keep flags cleared by the same group together, including internal events."""
         flags: dict[ExternalRef | OutputRef, int] = {}
-        for name, entry in self.spec.entries.items():
-            if name != "all":
+        for name in self._ordered_entries():
+            entry = self.spec.entries[name]
+            if name != "all" or self.slow:
                 for flag in self._entry_flags(entry):
                     flags.setdefault(flag, len(flags))
         for name in self.spec.externals:
@@ -498,15 +513,23 @@ class Render:
 
     def _init_constexpr_constants(self, members: dict[Root | int, str]) -> None:
         """Emit in-place inline constexpr holders in board_layout.hpp for ConstOut nodes."""
-        listed = {
+        addressed = {
             ref.base.node_id for refs in self.lists.values() for ref in refs
             if isinstance(ref.base, OutputRef)
         }
+        if self.program:
+            addresses = chain(
+                (arg for call in self.program.calls for arg in call.args),
+                (copy.source for copy in self.program.copies),
+            )
+            addressed.update(
+                arg.ref.base.node_id for arg in addresses if isinstance(arg.ref.base, OutputRef)
+            )
         for i, node in self.bound.nodes.items():
             if not node.has_immutable_outputs:
                 continue
             self._constant_nodes.add(i)
-            if i in listed:
+            if i in addressed:
                 members[i] = f"Const{i} c{i} = Const{i}::make();"
             init_m = node.methods[0]
             outs = [port for port in init_m.ports if port.access == "write"]
@@ -533,9 +556,12 @@ class Render:
                 f"// ConstOut node {node.name} (outputs: {out_names})",
             ])
 
+    def _ordered_entries(self) -> list[str]:
+        return sorted(self.spec.entries, key=lambda k: (self.spec.entries[k].slow, k == "all"))
+
     def _storage_order(self) -> Iterator[Root | int]:
-        """Visit reads, state and writes in the named plans before the full plan."""
-        for name in sorted(self.spec.entries, key=lambda key: key == "all"):
+        """Visit fast named groups, then fast all, then slow groups."""
+        for name in self._ordered_entries():
             for call in self.spec.entries[name].plan.all_nodes():
                 op = self.spec.calls[call]
                 if op is None:
@@ -607,18 +633,26 @@ class Render:
         if any(node.has_state for node in self.bound.nodes.values()):
             self.members.append("std::size_t constructed = 0;")
 
-    def _list_entry(self, ref: Ref) -> str:
-        ref = self.bound.resolve(ref)
-        member = self._values[ref.base]
+    def offset(self, ref: Ref, slot: int | None = None) -> str:
         root = self.bound.types[ref.base]
         path = ".".join(field_name(name, f"type {root!r}") for name in ref.fields)
-        if ref.index is None:
-            offset = f"offsetof(Board, {member}{'.' + path if path else ''})"
+        if slot is not None:
+            offset = f"offsetof(Board, scratch) + offsetof(SlowScratch, s{slot})"
         else:
-            t = self.cpp[ref.base]
-            offset = f"offsetof(Board, {member}) + {ref.index} * sizeof({t})"
-            if path:
-                offset += f" + offsetof({t}, {path})"
+            member = self._values[ref.base]
+            if ref.index is None:
+                return f"offsetof(Board, {member}{'.' + path if path else ''})"
+            offset = f"offsetof(Board, {member})"
+        t = self.cpp[ref.base]
+        if ref.index is not None:
+            offset += f" + {ref.index} * sizeof({t})"
+        if path:
+            offset += f" + offsetof({t}, {path})"
+        return offset
+
+    def _list_entry(self, ref: Ref) -> str:
+        ref = self.bound.resolve(ref)
+        offset = self.offset(ref)
         shape = self.bound.shape_of(ref)
         if shape is None:
             return offset
@@ -650,16 +684,16 @@ class Render:
     def _slot_type(self, root: OutputRef) -> str:
         return self.cpp[root] + self._extent(root)
 
-    def _packing(self, name: str, slots: Mapping[OutputRef, int]) -> list[str]:
-        cells: list[set[tuple[str, str]]] = [set() for _ in range(max(slots.values()) + 1)]
-        for root, index in slots.items():
+    def _packing(self, name: str, slots: Iterable[tuple[OutputRef, int]]) -> list[str]:
+        cells: dict[int, set[tuple[str, str]]] = {}
+        for root, index in slots:
             t = self._slot_type(root)
             align = _tensor_alignment(t) if root in self.bound.buffers else f"alignof({t})"
-            cells[index].add((t, align))
+            cells.setdefault(index, set()).add((t, align))
 
         lines = [f"struct {name} {{"]
-        for i, cell in enumerate(cells):
-            types = sorted(cell)
+        for i in range(len(cells)):
+            types = sorted(cells[i])
             align = _maximum([a for _, a in types])
             size = _maximum([f"sizeof({t})" for t, _ in types])
             lines.append(f"    alignas({align}) std::byte s{i}[{size}];")
@@ -670,12 +704,12 @@ class Render:
         self.packings: list[str] = []
         layouts: list[str] = []
         for i, routes in enumerate(self.layout.entries):
-            if not routes.slots:
+            if not routes.slots or i in self.slow:
                 continue
-            self.packings.extend(self._packing(f"Mixed{i}", routes.slots))
+            self.packings.extend(self._packing(f"Mixed{i}", routes.slots.items()))
             if routes.typed_slots is not routes.slots:
                 self._typed.add(i)
-                self.packings.extend(self._packing(f"Typed{i}", routes.typed_slots))
+                self.packings.extend(self._packing(f"Typed{i}", routes.typed_slots.items()))
                 self.packings.extend([
                     f"inline constexpr bool typed{i} = sizeof(Typed{i}) < sizeof(Mixed{i});",
                     f"using Scratch{i} = std::conditional_t<typed{i}, Typed{i}, Mixed{i}>;",
@@ -683,6 +717,10 @@ class Render:
                 layouts.append(f"Scratch{i}")
             else:
                 layouts.append(f"Mixed{i}")
+        if self.program and self.program.scratch:
+            slots = ((root, slot) for slot, root in self.program.scratch.items())
+            self.packings.extend(self._packing("SlowScratch", slots))
+            layouts.append("SlowScratch")
         size = _maximum([f"sizeof({t})" for t in layouts]) if layouts else "0"
         self.members.append(f"static constexpr std::size_t scratch_bytes = {size};")
         if layouts:
