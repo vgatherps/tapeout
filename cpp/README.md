@@ -23,7 +23,11 @@ Bind once. Handles borrow the board and refer to live storage. Never run an inst
 
 A group propagates its selected inputs, not every pending mark. For example, running `{x, a}` leaves a mark on `b` pending. Writes change input storage immediately, so groups don't provide snapshot isolation. Include all inputs whose updates you need for a consistent result, or run `all`.
 
-The host checks scalar versus buffer and compares the element's C++ RTTI name, size and alignment. It rejects `Vec<5>` for a `Vec<3>` port and catches an added field if it changes the size. It can't detect reordered fields with the same size and alignment. Use the same value definitions and a compatible compiler ABI on both sides. Regenerate and rebuild boards and catalogs for `tapeout_board_v3`.
+The host checks scalar versus buffer and compares the element's C++ RTTI name, size and alignment. It rejects `Vec<5>` for a `Vec<3>` port and catches an added field if it changes the size. Port values must have the same layout: the host can't detect reordered fields with the same size and alignment. To print a port name, use `std::cout << std::string_view(port.name)`.
+
+On Linux the host and board can use different compilers and C++ standard libraries, but [on macOS use Clang for both](../CONTRIBUTING.md#build-and-test) because a GCC host can lose error messages. Ports of standard library types such as `std::array` don't bind across libc++ and libstdc++ because their RTTI names differ. Across these libraries, port structs must not contain standard library types. Members such as `std::string_view` and `std::tuple` can pass the binding check but have different layouts.
+
+After updating Tapeout, regenerate boards (`tapeout_board_v4`) and catalogs (`tapeout_boards_v4`) and rebuild node libraries, boards and hosts.
 
 - Use `input<tapeout::Unit>("tick").mark()` for a pulse. For each buffer update, call `values()` again on the input handle, fill the span and call `mark()`.
 - Read a scalar with `valid_ref()` (null when invalid), or `*output` for always-loadable types. `output_buffer<T>(name).values()` returns a read-only flat span.

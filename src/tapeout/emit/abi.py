@@ -20,23 +20,25 @@ def _literal(text: str) -> str:
 
 
 def _symbol(name: str) -> str:
-    return f"tapeout_board_v3_{name.encode().hex()}"
+    return f"tapeout_board_v4_{name.encode().hex()}"
 
 
 def emit_catalog(names: Sequence[str]) -> str:
     """Link the given non-shared boards into one catalog, in caller order."""
     if not names or len(set(names)) != len(names):
         raise ValueError("a catalog needs distinct board names")
-    lines = ["#include <tapeout/board_abi.hpp>"]
+    lines = ["#include <tapeout/board_abi.hpp>", "#include <iterator>"]
     lines.extend(f'extern "C" const tapeout::abi::Descriptor {_symbol(name)};' for name in names)
     lines.append("static constexpr const tapeout::abi::Descriptor* catalog[] = {")
     lines.extend(f"    &{_symbol(name)}," for name in names)
-    lines.extend([
-        "};",
-        'extern "C" const std::span<const tapeout::abi::Descriptor* const> '
-        "tapeout_boards{catalog};",
-        "",
-    ])
+    lines.extend(
+        [
+            "};",
+            'extern "C" const tapeout::abi::Array<const tapeout::abi::Descriptor*> '
+            "tapeout_boards_v4{catalog, std::size(catalog)};",
+            "",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -203,7 +205,8 @@ def _ports(render: Render, inputs: bool) -> list[str]:
         is_event = "true" if event is not None else "false"
         element = render.types[vt]
         table.append(
-            f"    {{{_literal(key)}, {_literal(abi_type)}, typeid({element}).name(), "
+            f"    {{{_literal(key)}, {_literal(abi_type)}, "
+            f"tapeout::abi::String::from(typeid({element}).name()), "
             f"sizeof({element}), alignof({element}), {count}, {is_event}}},"
         )
         value = render.value(ref) + ("[0]" if count and resolved.index is None else "")
@@ -281,45 +284,54 @@ def _groups(render: Render) -> list[str]:
         funcs.extend(f"{signature};" for signature, _ in chunk_functions(render, i))
         funcs.extend(
             [
-                f"static void run_{i}(void* ptr) {{",
+                f"static char* run_{i}(void* ptr) noexcept {{",
                 "    auto* b = static_cast<Board*>(ptr);",
                 "    if (b->pending >= 0) cleanup(b);",
                 f"    b->pending = {i};",
                 "    try {",
                 *_dispatch(render, i),
-                "    } catch (...) { rethrow_board_error(); }",
+                "    } catch (...) { return tapeout::detail::board_error(); }",
+                "    return nullptr;",
                 "}",
             ]
         )
-        groups.append(f"    {{{_literal(name)}, run_{i}}},")
+        groups.append(f"    {{{_literal(name)}}},")
     cleanup.extend(["    default: return;", "    }", "    b->pending = -1;", "}"])
-    return [*cleanup, *funcs, "static constexpr tapeout::abi::Group groups[] = {", *groups, "};"]
+    return [
+        *cleanup,
+        *funcs,
+        "static constexpr tapeout::abi::Group groups[] = {",
+        *groups,
+        "};",
+        "static tapeout::abi::GroupHandle group(void* ptr, std::size_t index) noexcept {",
+        "    static constexpr char* (*runs[])(void*) noexcept = {",
+        *(f"        run_{i}," for i in range(len(groups))),
+        "    };",
+        "    if (!ptr || index >= std::size(runs)) return {};",
+        "    return {ptr, runs[index]};",
+        "}",
+    ]
 
 
 def abi_files(render: Render, name: str, ns: str, shared: bool) -> dict[str, str]:
     spec = render.spec
     files = _configuration(render, ns)
-    symbol = "tapeout_board_v3" if shared else _symbol(name)
+    symbol = "tapeout_board_v4" if shared else _symbol(name)
     export = '[[gnu::visibility("default")]] ' if shared else ""
     lines = [
         '#include "board_layout.hpp"',
         "#include <tapeout/board_abi.hpp>",
+        "#include <tapeout/detail/board_error.hpp>",
         "#include <tapeout/detail/chunk.hpp>",
         "#include <algorithm>",
-        "#include <exception>",
+        "#include <iterator>",
         "#include <memory>",
-        "#include <stdexcept>",
         "#include <typeinfo>",
         f"namespace {ns} {{",
         "Board* create_board(const char*, std::size_t);",
-        "[[noreturn]] static void rethrow_board_error() {",
-        "    try { throw; }",
-        "    catch (const std::exception& e) { throw std::runtime_error(e.what()); }",
-        '    catch (...) { throw std::runtime_error("unknown C++ exception"); }',
-        "}",
-        "static void* create(std::string_view params) {",
-        "    try { return create_board(params.data(), params.size()); }",
-        "    catch (...) { rethrow_board_error(); }",
+        "static void* create(const char* params, std::size_t size, char** error) noexcept {",
+        "    try { return create_board(params, size); }",
+        "    catch (...) { if (error) *error = tapeout::detail::board_error(); return nullptr; }",
         "}",
         "static void destroy(void* ptr) noexcept { delete static_cast<Board*>(ptr); }",
         *_groups(render),
@@ -327,8 +339,10 @@ def abi_files(render: Render, name: str, ns: str, shared: bool) -> dict[str, str
         *_ports(render, False),
         f'extern "C" {export}const tapeout::abi::Descriptor {symbol} = {{',
         f"    {_literal(name)}, sizeof(Board), Board::scratch_bytes,",
-        f"    {'inputs' if spec.externals else '{}'}, {'outputs' if spec.outputs else '{}'},",
-        "    groups, create, destroy, input, output, cleanup",
+        "    {inputs, std::size(inputs)}," if spec.externals else "    {},",
+        "    {outputs, std::size(outputs)}," if spec.outputs else "    {},",
+        "    {groups, std::size(groups)}, create, tapeout::detail::free_board_error,",
+        "    destroy, input, output, group, cleanup",
         "};",
         "}",
         "",
