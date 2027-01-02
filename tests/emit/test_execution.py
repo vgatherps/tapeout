@@ -47,6 +47,7 @@ def test_cleanup_preserves_marks_between_consecutive_ranges(tmp_path: Path) -> N
             "all": Entry(main, names),
             "overlap": Entry(main, ("x10", "x2", "x0")),
             "some": Entry(main, ("x10", "x2", "x9", "x3", "x11")),
+            "slow": Entry(main, ("x10", "x2", "x9", "x3", "x11"), slow=True),
         },
     )
     compile_cpp(tmp_path, """
@@ -66,6 +67,11 @@ def test_cleanup_preserves_marks_between_consecutive_ranges(tmp_path: Path) -> N
             h.api.cleanup(h.board);
             assert(!*h.input("x0").flag && !*h.input("x2").flag);
             assert(*h.input("x3").flag);
+            for (const auto& input : h.api.inputs) h.input(input.name).mark();
+            h.run("slow");
+            h.api.cleanup(h.board);
+            assert(!*h.input("x11").flag && !*h.input("x2").flag);
+            assert(*h.input("x0").flag);
         }
     """, board=emit_board(load_registry_schema(REGISTRY_PATH), spec, shared=False))
 
@@ -295,7 +301,7 @@ def test_values_survive_a_cut_inside_a_conditional_handler(tmp_path: Path) -> No
             outer: Instance("Add", {"a": x, "b": x}),
             local: Instance("Add", {"a": x, "b": twice}),
             sample: Instance("EventLogger", {"log": twice}),
-            inner: Instance("Add", {"a": last, "b": last}),
+            inner: Instance("Add", {"a": last, "b": twice}),
             save: Instance("Add", {"a": four, "b": four}),
             total: Instance("Add", {"a": twice, "b": Ref(OutputRef(local, "output"))}),
         },
@@ -305,7 +311,8 @@ def test_values_survive_a_cut_inside_a_conditional_handler(tmp_path: Path) -> No
             "inside": Ref(OutputRef(save, "output")),
             "after": Ref(OutputRef(total, "output")),
         },
-        entries={"all": Entry(main, ("x",))}, propagation=main,
+        entries={"all": Entry(main, ("x",)), "slow": Entry(main, ("x",), slow=True)},
+        propagation=main,
     )
     compile_cpp(tmp_path, """
         #include <host.hpp>
@@ -319,6 +326,9 @@ def test_values_survive_a_cut_inside_a_conditional_handler(tmp_path: Path) -> No
             *static_cast<double*>(x.data) = 3;
             host.run();
             assert(value(host.output("inside")) == 16 && value(host.output("after")) == 15);
+            *static_cast<double*>(x.data) = 4;
+            host.run("slow");
+            assert(value(host.output("inside")) == 16 && value(host.output("after")) == 20);
         }
     """, board=emit_board(load_registry_schema(REGISTRY_PATH), spec, shared=False, chunks_per_tu=1))
 

@@ -76,6 +76,8 @@ For outputs with a [shape function](../codegen/README.md#tensor-output-shapes), 
 
 ## Execution and storage
 
+For a `BoardSpec`, set `slow=True` on an `Entry` to run that group from the tables in `slow.cpp` instead of generating chunk functions. Slow groups support scalar methods, events and copies. Tensor ports, `ListIn`, mapped nodes and `map_expr` need compiled groups. See the [mixed board tests](../../../tests/emit/test_slow.py).
+
 The sorter counts work across event frames and marks chunk boundaries with `CutContinuation`. [`plan_storage`](storage.py) keeps a frame that fits in one chunk as an `if` block. The group function tests longer frames and calls chunks in order, passing the board pointer to each one. Neither cuts nor event nesting add stack frames. Every writer of a flag must precede its first test. `chunks_per_tu` changes file grouping only.
 
 One method owns each `EphemeralOut`. For a scalar, call `set`, `emplace` or `invalidate` exactly once on normal return. For a tensor, write every element or call `invalidate()`. Never read unwritten elements or retain a reference after the call. `Out` and conditional `EventOut` payloads stay on the board. A trigger can have several writers; firing proves only the conditions common to all of them.
@@ -84,10 +86,10 @@ One method owns each `EphemeralOut`. For a scalar, call `set`, `emplace` or `inv
 
 The board stores tensor elements and mapped node states in typed arrays. It constructs each element in place, so values and states need not be movable. Compiler-owned tensor buffers of 32 bytes or more start on at least a 32-byte boundary. Don't assume that alignment inside a node: a slice or matrix column can start partway through a buffer, so Eigen maps remain unaligned.
 
-The board places values and node states in order of first use, visiting named groups in declaration order before `all`. Each call visits its inputs, state and outputs in that order. Nodes still initialize in construction order and are destroyed in reverse. Flags follow the first named group that clears them. Cleanup clears consecutive flags together and leaves other groups' pending marks alone.
+The board places values and node states in order of first use, visiting compiled named groups before compiled `all`, then slow groups. Each call visits its inputs, state and outputs in that order. Nodes still initialize in construction order and are destroyed in reverse. Cleanup clears consecutive flags together and leaves other groups' pending marks alone.
 
 A node with a [cleanup method](../../../CONTRIBUTING.md#cleanup) runs it once per update, even if several handlers ran. Cleanup skips idle nodes. `chunks_per_tu` also limits how many groups of 64 cleanup methods share a source file. See the [cleanup tests](../../../tests/emit/test_cleanup_board.py).
 
-For scratch, the compiler chooses the smaller of mixed and type-grouped layouts. Construction uses separate heap storage. Use `reuse=False` for comparison.
+For compiled groups, the compiler chooses the smaller of mixed and type-grouped scratch layouts. Slow groups use the same scratch area, even for values that would be local in a compiled group. They share one layout with enough slots of each type for the busiest group. Slow groups read constants from a board copy, like lists. Construction uses separate heap storage. Use `reuse=False` for comparison.
 
 See [construction](../../../tests/emit/test_construction.py), [group execution and scratch reuse](../../../tests/emit/test_execution.py), [storage planning](../../../tests/emit/test_storage.py), [native lifetimes](../../../tests/emit/test_native.py) and [loading](../../../tests/emit/test_loader.py).
