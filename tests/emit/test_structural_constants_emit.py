@@ -9,12 +9,11 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import Any
 
 import numpy as np
 import pytest
 
-from tapeout import Graph
+from tapeout import Graph, Scalar, Value
 from tapeout.compile import compile_board, export_params_json, lower_board
 from tapeout.ir.nodes import DecodedParamStruct, NodeCall, TensorGather, TensorIndex, TensorSpec
 from tapeout.ir.refs import ExternalRef, OutputRef
@@ -77,7 +76,7 @@ template <typename T> struct NanVecSpec {
     static constexpr bool is_valid(const T& v) noexcept { return v.data[0] == v.data[0]; }
 };
 
-struct Point2D { double x; double y; };
+struct Point2D { double x; double y; unsigned char color[3]{}; };
 struct ImmovableVal {
     double x = 0.0;
     std::int64_t tag = 0;
@@ -466,7 +465,7 @@ def _replace_checked(text: str, old: str, new: str) -> str:
 
 
 def _with_cpp_type(raw_json: str, cpp_type: str, *paths: tuple[str | int, ...]) -> RegistrySpec:
-    payload: dict[str, Any] = json.loads(raw_json)
+    payload = json.loads(raw_json)
     for section, name, *path in paths:
         entry = next(item for item in payload[str(section)] if item["name"] == name)
         for key in path:
@@ -1096,7 +1095,8 @@ _ORDER_ERROR = "NTTP parameter name/order does not match registry"
     ),
 ])
 def test_compile_time_safety_gates(
-    tmp_path: Path, structural_fixture: StructuralFixture, output: Callable[[ModuleType], Any],
+    tmp_path: Path, structural_fixture: StructuralFixture,
+    output: Callable[[ModuleType], Scalar[Value]],
     changes: tuple[tuple[str, str], ...], diagnostics: tuple[str, ...],
 ) -> None:
     header = structural_fixture.header_text

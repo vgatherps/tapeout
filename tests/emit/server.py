@@ -21,6 +21,7 @@ from tests.emit import (
     _cache_dir,
     _cached_board_obj,
     _compile_to,
+    _compile_units,
     _current_toolchain,
     _Toolchain,
 )
@@ -285,3 +286,28 @@ def build_server(
 
     plugin = _build_shared_board(toolchain, tmp_path / "board", bundle, node_source=node_source)
     return Server((str(server_exe), str(plugin)))
+
+
+@functools.cache
+def _interpreter_runtime(toolchain: _Toolchain) -> list[Path]:
+    directory = _cache_dir() / f"interpreter_{toolchain.key_digest}"
+    directory.mkdir()
+    return _compile_units(toolchain, directory, directory, {
+        name: f'#define TAPEOUT_INTERPRETER\n#include "{_CPP / "src" / name}"\n'
+        for name in ("registry.cpp", "interpreter.cpp")
+    })
+
+
+def build_interpreter(tmp_path: Path, registration: str) -> Path:
+    """Build a shared library of node implementations, independent of any graph."""
+    toolchain = _current_toolchain()
+    return _build_shared_board(toolchain, tmp_path / "plugin", {
+        "nodes.cpp": "#define TAPEOUT_INTERPRETER\n" + registration,
+        "exports.list": "_tapeout_interpreter_v4\n",
+        "exports.map": "{ global: tapeout_interpreter_v4; local: *; };\n",
+    }, extra_objects=_interpreter_runtime(toolchain))
+
+
+def interpreted_server(plugin: Path, plan: Path, *, server: Server | None = None) -> Server:
+    exe = server.args[0] if server else str(_server_runtime(_current_toolchain()).default_server)
+    return Server((exe, "--interpret", str(plugin), str(plan)))

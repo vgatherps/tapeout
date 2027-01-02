@@ -440,12 +440,12 @@ def _compile_units(
 
 def _build_shared_board(
     toolchain: _Toolchain, directory: Path, bundle: Mapping[str, str],
-    *, node_source: Path | None = None,
+    *, node_source: Path | None = None, extra_objects: Sequence[Path] = (),
 ) -> Path:
     directory.mkdir()
-    objects = _compile_units(
+    objects = [*extra_objects, *_compile_units(
         toolchain, directory, directory.parent, bundle, node_source=node_source
-    )
+    )]
     if sys.platform == "darwin":
         flags = ("-dynamiclib", "-Xlinker", "-exported_symbols_list", "-Xlinker",
                  str(directory / "exports.list"))

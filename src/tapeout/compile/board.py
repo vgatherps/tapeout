@@ -18,6 +18,7 @@ from tapeout.emit import (
     emit_board,
 )
 from tapeout.emit.bindings import check_board
+from tapeout.emit.interpret import emit_plan
 from tapeout.ir.graph import Graph
 from tapeout.ir.nodes import (
     DimIndex,
@@ -311,4 +312,27 @@ def compile_board(
     )
 
 
-__all__ = ["compile_board", "lower_board"]
+def plan_board(
+    graph: Graph | GraphSnapshot,
+    registry: RegistrySpec | NodeRegistry,
+    *,
+    name: str = "board",
+    extra_roots: Collection[int] = (),
+    scheduler: SchedulerFactory | None = None,
+    cut_config: CutConfig | None = None,
+    require_contracts: bool = False,
+) -> str:
+    """Return a JSON plan for Board::interpret."""
+    reg_spec, spec = _assemble_board(
+        graph,
+        registry,
+        extra_roots=extra_roots,
+        scheduler=scheduler,
+        cut_config=cut_config,
+        require_contracts=require_contracts,
+        groups_cold=True,
+    )
+    return emit_plan(reg_spec, spec, name=name)
+
+
+__all__ = ["compile_board", "lower_board", "plan_board"]

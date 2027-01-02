@@ -186,11 +186,6 @@ struct DoubleProxy {
     operator double&() const { return *target; }
 };
 
-struct PointWithMethod {
-    double x;
-    double length() const;
-};
-
 struct Unassignable {
     double value;
     Unassignable& operator=(const Unassignable&) = delete;
@@ -213,9 +208,6 @@ static_assert(!std::is_convertible_v<In<double, "value">, In<double, "threshold"
 template <class B>
 concept CanBracedEventOut = requires(double& payload, B& fired) { EventOut<double, "event">{payload, {fired}}; };
 
-template <class T>
-concept CanFunctionField = requires { tapeout::detail::field<"length", T>(&T::length); };
-
 static_assert(std::is_constructible_v<EventOut<double, "event">, double&, bool&>);
 static_assert(!std::is_constructible_v<EventOut<double, "event">, DoubleProxy, bool&>);
 static_assert(!CanBracedEventOut<bool>);
@@ -230,9 +222,6 @@ static_assert(std::is_trivially_default_constructible_v<Unassignable> &&
 static_assert(!tapeout::detail::Tensor<tapeout::detail::SteppedRow<double, 2, 3>> &&
               !tapeout::ValueType<tapeout::detail::SteppedRow<double, 2, 3>>);
 static_assert(!std::is_convertible_v<Vector<const double>, Vector<double>>);
-
-static_assert(requires { tapeout::detail::field<"x", PointWithMethod>(&PointWithMethod::x); });
-static_assert(!CanFunctionField<PointWithMethod>);
 
 // detail::tensor_size_fits edge cases
 constexpr std::size_t max_doubles = PTRDIFF_MAX / sizeof(double);

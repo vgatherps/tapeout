@@ -56,6 +56,18 @@ Output paths are absolute or relative to the calling directory's build directory
 `PYTHON_MODULE` for a registry-only build. Otherwise, set `Python3_EXECUTABLE` to a Python 3.12+
 interpreter with the dependencies in `pyproject.toml`. The generator runs from this checkout.
 
+To [run graphs without compiling a board](cpp/README.md#run-a-graph-without-compiling-a-board),
+add `INTERPRETER my_nodes_interp` to `tapeout_add_node_library`. This builds a shared library
+from the same sources, including any out-of-line methods. `Register` includes each concrete
+node. For a template, keep `RegisterFamily` and register each specialization the interpreter
+needs in the same source file:
+
+```cpp
+static const tapeout::RegisterInstance<lib::SampleSum<3>> sum3{};
+```
+
+`RegisterInstance` doesn't change the registry or the compiled board.
+
 ## Declaring and registering C++ nodes
 
 Include `<tapeout/node.hpp>` in the public header. Inside a node, list its methods in call-table order:

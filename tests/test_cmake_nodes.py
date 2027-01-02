@@ -152,9 +152,18 @@ def test_cmake_nodes_without_python_and_bad_magic_error(
 ) -> None:
     nodes = tmp_path / "nodes"
     (nodes / "ops.py").write_text(MAGIC_OPS)
+    (nodes / "vendor").mkdir()
+    (nodes / "vendor/third_party.hpp").write_text("inline void f() { int unused; }\n")
+    (nodes / "add.cpp").write_text(
+        '#include <third_party.hpp>\nstatic_assert(__cplusplus > 202002L);\n'
+        + REGISTRATION % "Add"
+    )
     (nodes / "CMakeLists.txt").write_text("""\
 tapeout_add_node_library(TARGET my_nodes SOURCES add.cpp
-    REGISTRY "generated files/nodes.json")
+    REGISTRY "generated files/nodes.json" INTERPRETER plugin)
+target_compile_features(my_nodes PRIVATE cxx_std_23)
+target_compile_options(my_nodes PRIVATE -Wconversion -Werror -Wunused-variable)
+target_include_directories(my_nodes SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/vendor")
 target_include_directories(my_nodes PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 """)
     build = tmp_path / "build space"

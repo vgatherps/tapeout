@@ -17,11 +17,12 @@ from tapeout.emit.bindings import (
     BoardSpec,
     BufferRef,
     Copy,
-    Entry,
     Fused,
     Method,
     Ref,
     check_board,
+    cleared_flags,
+    flag_indices,
 )
 from tapeout.emit.program import Arg, lower_program
 from tapeout.emit.storage import Chunk, plan_storage
@@ -270,10 +271,11 @@ class Render:
             i: (word, bit) for word, instances in enumerate(self.cleanup_words)
             for bit, i in enumerate(instances)
         }
-        self.flags: dict[ExternalRef | OutputRef, int] = self._init_flags()
+        self.flags = flag_indices(spec, bound, self._ordered_entries(), bool(self.slow))
         self.program = lower_program(
             spec, bound, self.layout, self.flags, self.cleanup_slots,
-            {i: self.clear_flags(e) for i, e in enumerate(spec.entries.values()) if e.slow},
+            {i: cleared_flags(spec, bound, self.flags, e)
+             for i, e in enumerate(spec.entries.values()) if e.slow},
         ) if self.slow else None
         if self.program:
             # The thunk sees only an offset, even when a handler reads a projected field.
@@ -486,33 +488,6 @@ class Render:
     def node_cpp_type(self, i: int) -> str:
         """Return the fully qualified C++ type (including NTTP arguments) for instance ``i``."""
         return self._node_cpp_types[i]
-
-    def _entry_flags(self, entry: Entry) -> Iterator[ExternalRef | OutputRef]:
-        for name in entry.clears:
-            yield ExternalRef(name)
-        for call in entry.plan.all_nodes():
-            op = self.spec.calls[call]
-            if isinstance(op, Method):
-                for port in self.bound.methods[call].ports:
-                    if port.access == "write" and port.is_event:
-                        yield OutputRef(op.instance, port.name)
-
-    def _init_flags(self) -> dict[ExternalRef | OutputRef, int]:
-        """Keep flags cleared by the same group together, including internal events."""
-        flags: dict[ExternalRef | OutputRef, int] = {}
-        for name in self._ordered_entries():
-            entry = self.spec.entries[name]
-            if name != "all" or self.slow:
-                for flag in self._entry_flags(entry):
-                    flags.setdefault(flag, len(flags))
-        for name in self.spec.externals:
-            flags.setdefault(ExternalRef(name), len(flags))
-        for i, node in self.bound.nodes.items():
-            for method in node.methods:
-                for port in method.ports:
-                    if port.access == "write" and port.is_event:
-                        flags.setdefault(OutputRef(i, port.name), len(flags))
-        return flags
 
     def _init_constexpr_constants(self, members: dict[Root | int, str]) -> None:
         """Emit in-place inline constexpr holders in board_layout.hpp for ConstOut nodes."""
@@ -733,9 +708,6 @@ class Render:
 
     def flag(self, base: ExternalRef | OutputRef) -> str:
         return f"b->flags[{self.flags[base]}]"
-
-    def clear_flags(self, entry: Entry) -> list[int]:
-        return sorted({self.flags[flag] for flag in self._entry_flags(entry)})
 
     def locals(self, chunk: Chunk, entry: int) -> list[str]:
         slots = self.layout.entries[entry].slots

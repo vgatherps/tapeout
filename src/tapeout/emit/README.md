@@ -74,6 +74,11 @@ In a `map_expr` loop, an `EphemeralOut` used only by the same loop needs just on
 
 For outputs with a [shape function](../codegen/README.md#tensor-output-shapes), the board allocates the number of elements recorded in the graph.
 
+For a [prebuilt node library](../../../cpp/README.md#run-a-graph-without-compiling-a-board),
+[`emit_plan`](interpret.py) writes the [same program](program.py) as `slow.cpp`, with
+symbolic references instead of byte offsets. The library supplies sizes and alignments.
+Groups share scratch slots. Construction gets separate storage until propagation finishes.
+
 ## Execution and storage
 
 For a `BoardSpec`, set `slow=True` on an `Entry` to run that group from the tables in `slow.cpp` instead of generating chunk functions. Slow groups use the same tensor views and `ListIn` tables as compiled groups. A `map_expr` runs all its methods for one element before moving to the next, using one scalar scratch slot for each loop-local value. See the [mixed board tests](../../../tests/emit/test_slow.py).

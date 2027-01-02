@@ -4,7 +4,15 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Literal
 
-from tapeout.emit.bindings import BoardSpec, BoundBoard, Copy, Fused, Ref
+from tapeout.emit.bindings import (
+    BoardSpec,
+    BoundBoard,
+    Construct,
+    Copy,
+    Fused,
+    Ref,
+    construction_steps,
+)
 from tapeout.emit.storage import Layout, Routes, walk
 from tapeout.ir.refs import Endpoint, OutputRef
 from tapeout.registry import MethodSpec, StructuralValue
@@ -73,6 +81,7 @@ class Program:
     clears: list[tuple[int, int]] = field(default_factory=list)
     groups: dict[int, tuple[int, int, int, int]] = field(default_factory=dict)
     scratch: dict[int, OutputRef] = field(default_factory=dict)
+    init: list[Construct | Step] = field(default_factory=list)
 
     def arg(
         self, route: Routes, ref: Ref, flag_or_count: int = 0, dims: tuple[int, ...] = (),
@@ -87,6 +96,7 @@ class Program:
 def lower_program(
     spec: BoardSpec, bound: BoundBoard, layout: Layout, flags: Mapping[Endpoint, int],
     cleanup_slots: Mapping[int, tuple[int, int]], clears: Mapping[int, list[int]],
+    *, construction: bool = False,
 ) -> Program:
     program = Program()
     static: dict[tuple[str, tuple[tuple[str, StructuralValue], ...]], int] = {}
@@ -144,6 +154,17 @@ def lower_program(
             offsets_by_call[calls] = len(program.calls)
             program.calls.extend(calls)
         return Step("call", offsets_by_call[calls])
+
+    if construction:
+        # Propagation needs each temporary's initial value, even without an event.
+        route = Routes((), {}, {})
+        for action in construction_steps(spec):
+            if isinstance(action, Construct):
+                program.init.append(action)
+            elif spec.calls[action] is not None and (
+                action not in bound.methods or bound.methods[action].kind != "event"
+            ):
+                program.init.append(operation(route, NodeItem(action)))
 
     starts: dict[tuple[Step, ...], int] = {}
     offsets: dict[tuple[tuple[int, int], ...], int] = {}

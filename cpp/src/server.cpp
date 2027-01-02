@@ -62,17 +62,17 @@ Json execute(Board& board, std::span<const Adapter> adapters, const json_dom::Va
     return response;
 }
 
-std::string read_params(const char* path) {
+std::string read_file(const char* path, const std::string& kind) {
     std::ifstream file(path, std::ios::binary);
     if (!file || std::filesystem::is_directory(path))
-        throw std::runtime_error("cannot open parameter file: " + std::string(path));
+        throw std::runtime_error("cannot open " + kind + " file: " + path);
     std::string params;
     char buffer[8192];
     do {
         file.read(buffer, sizeof buffer);
         params.append(buffer, file.gcount());
     } while (file);
-    if (file.bad()) throw std::runtime_error("cannot read parameter file: " + std::string(path));
+    if (file.bad()) throw std::runtime_error("cannot read " + kind + " file: " + path);
     return params;
 }
 
@@ -80,8 +80,14 @@ std::string read_params(const char* path) {
 
 int serve(int argc, char** argv, std::span<const Adapter> adapters) {
     try {
-        if (argc != 2 && argc != 3) throw std::invalid_argument("usage: tapeout_server BOARD [PARAMS_FILE]");
-        auto board = argc == 3 ? Board::load(argv[1], read_params(argv[2])) : Board::load(argv[1]);
+        const bool interpret = argc > 1 && std::string_view(argv[1]) == "--interpret";
+        const int required = interpret ? 4 : 2;
+        if (argc != required && argc != required + 1)
+            throw std::invalid_argument("usage: tapeout_server BOARD [PARAMS_FILE] | "
+                                        "tapeout_server --interpret LIBRARY PLAN [PARAMS_FILE]");
+        auto params = argc == required ? "[]" : read_file(argv[required], "parameter");
+        auto board = interpret ? Board::interpret(argv[2], read_file(argv[3], "plan"), params)
+                               : Board::load(argv[1], params);
         std::string line;
         while (std::getline(std::cin, line)) {
             try {
