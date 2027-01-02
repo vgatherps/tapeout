@@ -57,6 +57,13 @@ node reading `x` would run. Update history in an event handler so it advances
 only when a new sample arrives.
 See the [mapped board tests](../../../tests/emit/test_mapped_board.py).
 
+The compiler schedules the full-shape operations of a [`map_expr`](../codegen/README.md#operators-on-tensors)
+as one call. It waits for all their inputs and runs the writers before their readers.
+A reader waits for the loop but keeps the events of the particular results it reads.
+This also applies to copies into gathers and to subsequent loops.
+When splitting generated functions, the sorter counts each method in the loop once,
+regardless of the number of elements.
+
 Native nodes can read a whole external tensor, gather or node output without a copy.
 For example, `DotTensor(a=x, b=RollingTensor(x=x, window=100))` reads the current
 vector and its rolling sum. The vector length fixes the C++ node type. The window is

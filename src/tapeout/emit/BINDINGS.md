@@ -10,7 +10,7 @@ A gather can repeat an output by copying it to another element of the same buffe
 
 When you export or copy `books[1].bid.price`, the board compiler checks the C++ type of `price` against the registry. It doesn't check unused fields or need a separate header for `bid`. Runtime and template parameter structs must match the registry's field count, even if a new field has a C++ default.
 
-`calls` maps schedule IDs to `Method`, `Copy` or an explicit synthetic `None`. After construction, `propagation` runs every compute and copy in order, ignoring guards and skipping handlers. Runtime `entries` contain reachable calls. Each entry clears the externals it tests, and the first clears all externals. `events` binds triggers independently of the payloads handlers read.
+`calls` maps schedule IDs to `Method`, `Fused`, `Copy` or an explicit synthetic `None`. `Fused` binds stateless compute methods of the same map shape in writer-first order. Within the loop, a reader sees the current element of an earlier method's output. After construction, `propagation` runs every compute and copy in order, ignoring guards and skipping handlers. Runtime `entries` contain reachable calls. Each entry clears the externals it tests, and the first clears all externals. `events` binds triggers independently of the payloads handlers read.
 
 A real producer must write the flag its frame tests. A synthetic join can stand in for a producer only if the plan schedules a writer before that frame.
 

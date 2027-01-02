@@ -11,6 +11,7 @@ from tapeout.emit import (
     Buffer,
     BufferRef,
     Copy,
+    Fused,
     Instance,
     Method,
     Ref,
@@ -39,6 +40,7 @@ from tapeout.prep import (
     index_registry,
     prepare_graph,
 )
+from tapeout.prep.access_table import CallId
 from tapeout.registry import RegistrySpec, ValueType
 from tapeout.sort import CutConfig, NodeId, SchedulerFactory
 
@@ -192,7 +194,12 @@ def _assemble_board(
     views: dict[Endpoint, TensorView] = {}
     instances = {nid: _build_instance(validated, nid, views) for nid in sched.instance_order}
 
-    calls: dict[NodeId, Method | Copy | None] = {}
+    def method(cid: CallId) -> Method:
+        ma = prepared.access_table[cid]
+        assert ma.graph_node_id is not None
+        return Method(ma.graph_node_id, ma.method_name)
+
+    calls: dict[NodeId, Method | Fused | Copy | None] = {}
     for call_nid, binding in sched.call_bindings.items():
         if binding is None:
             calls[call_nid] = None
@@ -203,10 +210,10 @@ def _assemble_board(
                 src_ref, dst_ref, count=binding.count,
                 source_stride=binding.source_stride, target_stride=binding.target_stride,
             )
+        elif isinstance(binding, tuple):
+            calls[call_nid] = Fused(tuple(map(method, binding)))
         else:
-            ma = prepared.access_table[binding]
-            assert ma.graph_node_id is not None
-            calls[call_nid] = Method(ma.graph_node_id, ma.method_name)
+            calls[call_nid] = method(binding)
 
     outputs: dict[str, Ref] = {}
     output_events: dict[str, Endpoint] = {}

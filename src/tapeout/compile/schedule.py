@@ -32,6 +32,7 @@ from tapeout.sort import (
     EdgeId,
     EventHandler,
     EventId,
+    ExecutionClass,
     ExecutionGraph,
     ExecutionHints,
     ExecutionPlan,
@@ -111,6 +112,9 @@ class ScheduledCopy:
     target_stride: int
 
 
+type _Binding = CallId | tuple[CallId, ...] | ScheduledCopy | None
+
+
 @dataclass(frozen=True, slots=True)
 class LoweredSchedule:
     """Validated schedules, construction order, and call/event bindings for a pruned graph.
@@ -126,7 +130,7 @@ class LoweredSchedule:
     graph: ExecutionGraph
     events: Mapping[EventId, Endpoint]
     event_ids: Mapping[Endpoint, EventId]
-    call_bindings: Mapping[NodeId, CallId | ScheduledCopy | None]
+    call_bindings: Mapping[NodeId, _Binding]
     instance_order: tuple[int, ...]
     init_copies: Mapping[int, tuple[NodeId, ...]]
     propagation: ExecutionPlan
@@ -252,6 +256,52 @@ def _hints_for_call(prepared: PreparedGraph, call: MethodAccess) -> ExecutionHin
     return ExecutionHints()
 
 
+def _fuse_map_exprs(
+    prepared: PreparedGraph, instance_order: tuple[int, ...], graph: ExecutionGraph,
+    call_bindings: dict[NodeId, _Binding], next_nid: int,
+) -> None:
+    """Keep each operation's event dependencies, but execute its code in the loop."""
+    groups: dict[int, list[CallId]] = defaultdict(list)
+    nodes = prepared.validated.snapshot.nodes
+    for i in instance_order:
+        node = nodes[i]
+        assert isinstance(node, NodeCall)
+        if node.map_expr is not None:
+            (compute,) = prepared.access_table.calls_for_node(i)
+            groups[node.map_expr].append(compute.call_id)
+
+    owners: dict[NodeId, NodeId] = {}
+    for members in groups.values():
+        if len(members) == 1:
+            continue
+        loop = NodeId(next_nid)
+        next_nid += 1
+        # The loop runs wherever any member runs. The original calls are now
+        # zero-cost markers, so readers still follow only the results they use.
+        graph.add_node(loop, map(NodeId, members))
+        graph.set_hints(loop, ExecutionHints(ExecutionClass.INLINE, weight=len(members)))
+        call_bindings[loop] = tuple(members)
+        for cid in members:
+            marker = NodeId(cid)
+            owners[marker] = loop
+            graph.set_hints(marker, ExecutionHints.synthetic())
+            call_bindings[marker] = None
+            for edge in graph.node_outputs.pop(marker, ()):
+                graph.add_output_edge(loop, edge)
+            for edge in graph.edge_consumers.pop(marker, ()):
+                graph.add_consumed_edge(loop, edge)
+        if loop in graph.edge_consumers:
+            graph.edge_consumers[loop].difference_update(graph.node_outputs[loop])
+
+    if owners:
+        for nid, deps in graph.nodes.items():
+            reader = owners.get(nid, nid)
+            for dep in deps:
+                writer = owners.get(dep)
+                if writer is not None and writer != reader:
+                    graph.order_after.setdefault(reader, set()).add(writer)
+
+
 def lower_schedule(
     prepared: PreparedGraph,
     gather_plan: GatherAllocationPlan | None = None,
@@ -317,8 +367,8 @@ def lower_schedule(
 
     graph = ExecutionGraph()
     events, event_ids = _register_events(prepared, graph)
-    call_bindings: dict[NodeId, CallId | ScheduledCopy | None] = {}
-
+    call_bindings: dict[NodeId, _Binding] = {}
+    instance_order = _compute_instance_order(validated)
     ext_handlers: dict[ExternalRef, NodeId] = {
         ext_ref: NodeId(cid) for ext_ref, cid in prepared.external_handler_calls.items()
     }
@@ -463,6 +513,14 @@ def lower_schedule(
                     elif selected in slots:
                         deps_set.add(slots[selected].call_id)
 
+        if call.kind not in _SYNTHETIC_KINDS:
+            for ep in call.upstream_reads:
+                if (
+                    isinstance(ep, OutputRef) and ep in single_writer_edges
+                    and runtime_writers[ep][0] != nid
+                ):
+                    graph.add_consumed_edge(nid, single_writer_edges[ep])
+
         triggered = tuple(
             event_ids[ev_ref]
             for ev_ref in call.event_writes
@@ -482,14 +540,11 @@ def lower_schedule(
         graph.set_hints(nid, _hints_for_call(prepared, call))
         call_bindings[nid] = None if call.kind in _SYNTHETIC_KINDS else call.call_id
 
-        if call.kind not in _SYNTHETIC_KINDS:
-            for ep in call.upstream_reads:
-                if isinstance(ep, OutputRef) and ep in single_writer_edges:
-                    graph.add_consumed_edge(nid, single_writer_edges[ep])
-
     for cid, (_, src_ref) in copy_sources.items():
         if isinstance(src_ref, OutputRef) and src_ref in single_writer_edges:
             graph.add_consumed_edge(cid, single_writer_edges[src_ref])
+
+    _fuse_map_exprs(prepared, instance_order, graph, call_bindings, next_nid)
 
     # 4. Within a construction boundary the same copy-before-read order applies at init.
     def _run_sort(target: ExecutionGraph) -> ExecutionPlan:
@@ -500,7 +555,6 @@ def lower_schedule(
 
     full_plan = _run_sort(graph)
     init_only: set[NodeId] = set()
-    instance_order = _compute_instance_order(validated)
     instance_pos = {nid: idx for idx, nid in enumerate(instance_order)}
     init_copies_map: dict[int, list[NodeId]] = defaultdict(list)
     if copy_sources:

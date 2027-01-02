@@ -1,15 +1,16 @@
 """Mapped scalar calls, from graph IR through a native board."""
 
 import json
+import random
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tapeout import map_expr
+from tapeout import Tensor, map_expr
 from tapeout.compile import compile_board, export_params_json, lower_board
-from tapeout.emit import Ref
+from tapeout.emit import Copy, Method, Ref
 from tapeout.emit.bindings import check_board
 from tapeout.ir import (
     DimIndex,
@@ -30,6 +31,7 @@ from tapeout.ir import (
 )
 from tapeout.prep import load_graph_json
 from tapeout.registry import RegistrySpec, StructuralScalar, load_registry_schema
+from tapeout.sort import EventId, ExecutionFrame, ExecutionItem, NodeItem
 from tests.emit import compile_cpp, dump_registry
 from tests.emit.server import Server, build_server, run_board
 from tests.emit.test_ephemeral_tensor import run
@@ -40,6 +42,7 @@ from tests.emit.test_output_shapes import bindings
 def registry(tmp_path_factory: pytest.TempPathFactory) -> RegistrySpec:
     return load_registry_schema(dump_registry(tmp_path_factory.mktemp("mapped"), """\
 #include <nodes/basic.hpp>
+#include <nodes/cleanup.hpp>
 #include <nodes/mapped.hpp>
 #include <nodes/tensors.hpp>
 #include <tapeout/constant.hpp>
@@ -51,6 +54,9 @@ tapeout::Register<tapeout_test::Counter> counter{};
 tapeout::Register<tapeout_test::CountComputes> computes{};
 tapeout::Register<tapeout_test::InitBias> bias{};
 tapeout::Register<tapeout_test::Interleaved> interleaved{};
+tapeout::Register<tapeout_test::EventLogger> logger{};
+tapeout::Register<tapeout_test::Pulse> pulse{};
+tapeout::Register<tapeout_test::ScratchCount> scratch{};
 tapeout::RegisterFamily<tapeout_test::SampleSum> samples{};
 tapeout::Register<tapeout_test::Snapshot> snapshot{};
 tapeout::Register<tapeout_test::ReverseThree> reverse{};
@@ -73,28 +79,6 @@ def add(g: Graph, a: TensorSpec, b: TensorSpec | ExternalRef) -> TensorSpec:
     return TensorSpec(OutputRef(g.add_node(call), "output"), a.shape)
 
 
-def test_map_expr_returns_each_result(tmp_path: Path, registry: RegistrySpec) -> None:
-    m = bindings(tmp_path, registry)
-
-    def signal(a: Any, off: Any) -> tuple[Any, Any]:
-        return m.Add(a=a, b=off), m.Add(a=m.Add(a=a, b=off), b=a)
-
-    with Graph() as g:
-        x = m.F64.external_tensor("x", (3,))
-        first, second = map_expr(signal, x, m.F64.external("offset"))
-        g.add_output("first", first)
-        g.add_output("second", second)
-    with run_board(tmp_path, g, registry) as board:
-        board.set(x=[2, 5, 7], offset=3)
-        board.call()
-        assert board.get("first") == [5, 8, 10]
-        assert board.get("second") == [7, 13, 17]
-        board.set(offset=-1)
-        board.call()
-        assert board.get("first") == [1, 4, 6]
-        assert board.get("second") == [3, 9, 13]
-
-
 def test_map_expr_rejects_state_without_adding_nodes(
     tmp_path: Path, registry: RegistrySpec,
 ) -> None:
@@ -104,6 +88,201 @@ def test_map_expr_rejects_state_without_adding_nodes(
         with pytest.raises(TypeError, match=r"map_expr\(.*\).*CountComputes keeps state"):
             map_expr(lambda a: m.CountComputes(x=m.Add(a=a, b=a)), x)
         assert g.node_count == 0
+
+
+def test_map_expr_needs_no_scratch(tmp_path: Path, registry: RegistrySpec) -> None:
+    m = bindings(tmp_path, registry)
+
+    def signal(a: Any, b: Any) -> Any:
+        return m.Add(a=m.Add(a=a, b=b), b=m.Add(a=b, b=b))
+
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (4096,))
+        y = m.F64.external_tensor("y", (4096,))
+        g.add_output("signal", map_expr(signal, x, y))
+    run(tmp_path, """
+        Host h(lookup("board"));
+        assert(h.api.scratch_bytes == 0);
+        assert(h.api.board_bytes < 4 * 4096 * sizeof(double));
+        write(h, "x", 4096);
+        write(h, "y", 4096, 10);
+        h.run();
+        auto out = static_cast<const double*>(h.output("signal").data);
+        for (int i = 0; i < 4096; ++i) assert(out[i] == 4 * i + 31);
+    """, board=compile_board(g, registry, shared=False))
+
+
+def test_map_expr_partial_updates_and_escaping_outputs(
+    tmp_path: Path, registry: RegistrySpec,
+) -> None:
+    m = bindings(tmp_path, registry)
+
+    def signal(a: Any, off: Any) -> tuple[Any, Any, Any]:
+        s = m.Add(a=a, b=off)
+        pair = m.Interleaved(input=s)
+        return m.Add(a=pair.doubled, b=s), pair.negated, s
+
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (3,))
+        triple, negative, s = map_expr(signal, x, m.F64.external("offset"))
+        g.add_output("triple", triple)
+        g.add_output("negative", negative)
+        g.add_output("reverse", m.ReverseThree(x=negative))
+        g.add_output("ends", Tensor.from_1d([s[2], s[0]]))
+        tick = m.Unit.external("tick")
+        g.add_trigger_group("sample", [tick])
+        g.add_output("middle", m.EventLogger(log=s[1].trigger_like(tick)))
+    files = compile_board(g, registry)
+    assert compile_board(load_graph_json(g.to_json()), registry) == files
+    with build_server(tmp_path, files).start("[]") as board:
+        board.set(x=[1, 4, 7], offset=2)
+        board.call()
+        assert board.get("triple") == [9, 18, 27]
+        assert board.get("negative") == [-3, -6, -9]
+        board.set(x=[4, 5, 1])
+        board.call()
+        assert board.get("reverse") == [-3, -7, -6]
+        board.set(offset=-1)
+        board.call()
+        assert board.get("triple") == [9, 12, 0]
+        assert board.get("ends") == [0, 3]
+        board.set(tick=None)
+        board.call("sample")
+        assert board.get("middle") == 4
+
+
+def test_map_expr_does_not_repeat_an_unrelated_pulse(
+    tmp_path: Path, registry: RegistrySpec,
+) -> None:
+    m = bindings(tmp_path, registry)
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (3,))
+        y = m.F64.external_tensor("y", (3,))
+        p, q = map_expr(lambda a, b: (m.Add(a=a, b=a), m.Add(a=b, b=b)), x, y)
+        g.add_output("q", q)
+        g.add_output("pulse", m.Pulse(input=p[0]))
+        g.add_trigger_group("only_y", [y])
+
+    with run_board(tmp_path, g, registry) as board:
+        board.set(x=[1, 2, 3], y=[4, 5, 6])
+        board.call(cleanup=False)
+        fired = [board.event("pulse")[1]]
+        board.cleanup()
+        for i, group in enumerate(("only_y", None), 1):
+            board.set(y=[i, 2, 3])
+            board.call(group, cleanup=False)
+            assert board.get("q") == [2 * i, 4, 6]
+            fired.append(board.event("pulse")[1])
+            board.cleanup()
+        assert fired == [True, False, False]
+
+
+def test_map_expr_reader_events_match_separate_maps(
+    tmp_path: Path, registry: RegistrySpec,
+) -> None:
+    m = bindings(tmp_path, registry)
+
+    def events(seed: int, fused: bool) -> dict[tuple[str, Method | Copy], EventId | None]:
+        rng = random.Random(seed)
+
+        def pair(a: Any, b: Any) -> tuple[Any, ...]:
+            add = m.Add if fused else m.Add.map
+            chained = rng.choice((True, False))
+
+            def compute(x: Any, y: Any) -> tuple[Any, Any]:
+                first = add(a=x, b=x)
+                return first, add(a=first if chained else y, b=y)
+
+            return map_expr(compute, a, b) if fused else compute(a, b)
+
+        with Graph() as g:
+            inputs = [m.F64.external_tensor(name, (3,)) for name in ("x", "y", "z")]
+            for mask in range(1, 7):
+                g.add_trigger_group(f"g{mask}", [x for i, x in enumerate(inputs) if mask >> i & 1])
+            x, y, z = rng.sample(inputs, 3)
+            p, q = pair(x, y)
+            r, s = pair(rng.choice((p, q)), z)
+            inside = g.snapshot_node_ids()
+            values = [p, q, r, s, m.Add.map(a=p, b=q)]
+            for i in range(5):
+                a, b = rng.sample(values, 2)
+                values.append(m.Add.map(a=a, b=b))
+                g.add_output(f"sum{i}", values[-1])
+            g.add_output("both", values[4])
+            g.add_output("count", m.CountComputes(x=m.ScratchCount(x=r[0])))
+            g.add_output("sample", m.EventLogger(log=s[1].trigger_like(m.Pulse(input=q[0]))))
+            gathered = Tensor.from_1d([p[2], p[0], p[1]])
+            g.add_output("reverse", m.ReverseThree(x=gathered))
+
+        board = lower_board(g, registry)
+        result: dict[tuple[str, Method | Copy], EventId | None] = {}
+
+        def visit(group: str, items: tuple[ExecutionItem, ...], event: EventId | None) -> None:
+            for item in items:
+                if isinstance(item, ExecutionFrame):
+                    visit(group, item.items, item.event_id)
+                elif isinstance(item, NodeItem):
+                    op = board.calls[item.node_id]
+                    if isinstance(op, Copy) or isinstance(op, Method) and op.instance not in inside:
+                        result[group, op] = event
+
+        for name, entry in board.entries.items():
+            visit(name, entry.plan.root, None)
+        return result
+
+    for seed in range(12):
+        assert events(seed, True) == events(seed, False), seed
+
+
+def test_map_expr_next_to_the_same_operator(tmp_path: Path, registry: RegistrySpec) -> None:
+    m = bindings(tmp_path, registry)
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (3,))
+        y = m.ReverseThree(x=m.Add.map(a=x, b=x))
+        total = map_expr(lambda a, b: m.Add(a=m.Add(a=a, b=a), b=b), x, y)
+        g.add_output("total", total)
+    with run_board(tmp_path, g, registry) as board:
+        board.set(x=[1, 5, 7])
+        board.call()
+        assert board.get("total") == [16, 20, 16]
+
+
+def test_map_expr_later_reads_broadcast_and_transpose(
+    tmp_path: Path, registry: RegistrySpec,
+) -> None:
+    m = bindings(tmp_path, registry)
+
+    def signal(a: Any, b: Any, c: Any) -> Any:
+        first = m.Add(a=a, b=a)
+        column = m.Add(a=b, b=b)
+        return m.Add(a=m.Add(a=first, b=column), b=c)
+
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (2, 3))
+        y = m.F64.external_tensor("y", (2, 1))
+        z = m.F64.external_tensor("z", (3, 2))
+        g.add_output("signal", map_expr(signal, x, y, z.T))
+    with run_board(tmp_path, g, registry) as board:
+        board.set(x=[1, 2, 3, 4, 5, 6], y=[10, 20], z=[1, 2, 3, 4, 5, 6])
+        board.call()
+        assert board.get("signal") == [23, 48, 28, 53, 33, 58]
+        board.set(y=[0, 1])
+        board.call()
+        assert board.get("signal") == [3, 10, 8, 15, 13, 20]
+
+
+def test_map_expr_rejects_indexed_feedback(tmp_path: Path, registry: RegistrySpec) -> None:
+    m = bindings(tmp_path, registry)
+    with Graph() as g:
+        x = m.F64.external_tensor("x", (3,))
+        doubled = m.Add.map(a=x, b=x)
+        g.add_output("total", m.Add.map(a=doubled, b=doubled[2]))
+    wire = json.loads(g.to_json())
+    for node in wire["nodes"]:
+        if node["kind"] == "NodeCall":
+            node["map_expr"] = 0
+    with pytest.raises(ValueError, match="fused call .* must read all of .* in order"):
+        lower_board(load_graph_json(json.dumps(wire)), registry)
 
 
 def test_shared_scalar_preserves_per_element_validity(

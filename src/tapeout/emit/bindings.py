@@ -24,6 +24,7 @@ from tapeout.registry import (
     coerce_structural_value,
     coerce_value_type_input,
     map_error,
+    map_expr_error,
     mapped_node_spec,
     resolve_port_shape,
     resolve_port_type,
@@ -150,6 +151,11 @@ class Method:
 
 
 @dataclass(frozen=True)
+class Fused:
+    methods: tuple[Method, ...]
+
+
+@dataclass(frozen=True)
 class Copy:
     source: Ref
     target: Ref
@@ -172,7 +178,7 @@ class BoardSpec:
     instances: Mapping[int, Instance]
     externals: Mapping[str, ValueType | str | Buffer]
     buffers: Mapping[BufferRef, Buffer]
-    calls: Mapping[NodeId, Method | Copy | None]
+    calls: Mapping[NodeId, Method | Fused | Copy | None]
     events: Mapping[EventId, Endpoint]
     outputs: Mapping[str, Ref]
     entries: Mapping[str, Entry]
@@ -188,6 +194,8 @@ class BoardSpec:
 class BoundBoard:
     nodes: Mapping[int, NodeSpec]
     methods: Mapping[NodeId, MethodSpec]
+    fused: Mapping[NodeId, tuple[MethodSpec, ...]]
+    loop_locals: frozenset[OutputRef]
     access: Mapping[NodeId, Access | None]
     candidates: Mapping[OutputRef, ValueType | TensorSlot]
     types: Mapping[_Root, ValueType]
@@ -292,7 +300,7 @@ def _check_schedule(spec: BoardSpec, board: BoundBoard) -> None:
     for key, call in spec.calls.items():
         if key in complete or call is None:
             continue
-        if isinstance(call, Copy) or board.methods[key].kind == "compute":
+        if isinstance(call, (Copy, Fused)) or board.methods[key].kind == "compute":
             raise ValueError(f"propagation missing call {key}: {call}")
 
 
@@ -472,14 +480,70 @@ def _check_instance_nttp_args(
     return normalized
 
 
+def _loop_locals(
+    spec: BoardSpec, candidates: dict[OutputRef, ValueType | TensorSlot],
+) -> frozenset[OutputRef]:
+    owners = {
+        m.instance: key for key, call in spec.calls.items()
+        if isinstance(call, Fused) for m in call.methods
+    }
+    if not owners:
+        return frozenset()
+    local = {root for root in candidates if root.node_id in owners}
+    for i, instance in spec.instances.items():
+        for source in instance.reads.values():
+            # List members have already been removed from candidates.
+            if (
+                isinstance(source, Ref) and isinstance(source.base, OutputRef)
+                and (source.index is not None or owners.get(i) != owners.get(source.base.node_id))
+            ):
+                local.discard(source.base)
+    for call in spec.calls.values():
+        if isinstance(call, Copy) and isinstance(call.source.base, OutputRef):
+            local.discard(call.source.base)
+    for root in local:
+        del candidates[root]
+    return frozenset(local)
+
+
+def _check_fused(key: NodeId, call: Fused, spec: BoardSpec, board: BoundBoard) -> None:
+    shape = spec.instances[call.methods[0].instance].map_shape
+    positions = {m.instance: j for j, m in enumerate(call.methods)}
+    for j, m in enumerate(call.methods):
+        i = m.instance
+        instance = spec.instances[i]
+        if reason := map_expr_error(board.nodes[i]):
+            raise ValueError(f"fused call {key}: instance {i} {reason}")
+        if instance.map_shape is None or instance.map_shape != shape:
+            raise ValueError(
+                f"fused call {key}: instance {i} maps {instance.map_shape}, expected {shape}"
+            )
+        for ref in instance.reads.values():
+            assert isinstance(ref, Ref)
+            if not isinstance(ref.base, OutputRef) or ref.base.node_id not in positions:
+                continue
+            if positions[ref.base.node_id] >= j:
+                raise ValueError(f"fused call {key} reads {ref} before its writer")
+            if ref.index is not None:
+                raise ValueError(f"fused call {key} must read all of {ref.base} in order")
+
+
 def _bind_calls(
     spec: BoardSpec, board: BoundBoard, events: Mapping[Endpoint, EventId],
-    methods: dict[NodeId, MethodSpec], access: dict[NodeId, Access | None],
+    methods: dict[NodeId, MethodSpec], fused: dict[NodeId, tuple[MethodSpec, ...]],
+    access: dict[NodeId, Access | None],
 ) -> None:
     runtime = {
         Method(i, m.name): m for i, node in board.nodes.items()
         for m in node.methods if m.kind in ("compute", "event")
     }
+
+    def take(key: NodeId, m: Method) -> MethodSpec:
+        method = runtime.pop(m, None)
+        if method is None:
+            raise ValueError(f"call {key} has unknown or duplicate runtime method {m}")
+        return method
+
     for key, call in spec.calls.items():
         if call is None:
             access[key] = None
@@ -488,24 +552,34 @@ def _bind_calls(
             root = board.resolve(call.source).base
             access[key] = Access((root,) if isinstance(root, OutputRef) else ())
             continue
-        method = runtime.pop(call, None)
-        if method is None:
-            raise ValueError(f"call {key} has unknown or duplicate runtime method {call}")
-        methods[key] = method
-        instance = spec.instances[call.instance]
+        if isinstance(call, Fused):
+            members = call.methods
+            specs = fused[key] = tuple(take(key, m) for m in members)
+            _check_fused(key, call, spec, board)
+        else:
+            members = (call,)
+            methods[key] = take(key, call)
+            specs = (methods[key],)
         reads: list[OutputRef] = []
         writes: list[OutputRef] = []
-        for port in methods[key].ports:
-            if port.access == "write":
-                output = OutputRef(call.instance, port.name)
-                if output not in spec.in_place:
-                    writes.append(output)
-            elif not port.is_param:
-                source = instance.reads[port.name]
-                for member in source if isinstance(source, tuple) else (source,):
-                    root = board.resolve(member).base
-                    if isinstance(root, OutputRef):
-                        reads.append(root)
+        for m, method in zip(members, specs, strict=True):
+            instance = spec.instances[m.instance]
+            for port in method.ports:
+                if port.access == "write":
+                    output = OutputRef(m.instance, port.name)
+                    if output not in spec.in_place:
+                        writes.append(output)
+                elif not port.is_param:
+                    source = instance.reads[port.name]
+                    for member in source if isinstance(source, tuple) else (source,):
+                        root = board.resolve(member).base
+                        if isinstance(root, OutputRef):
+                            reads.append(root)
+        if isinstance(call, Fused):
+            # Storage planning sees the whole loop as one read-before-write operation.
+            internal = set(writes)
+            reads = [ref for ref in reads if ref not in internal]
+            writes = [ref for ref in writes if ref not in board.loop_locals]
         fired = tuple(events[w] for w in writes if w in events)
         access[key] = Access(tuple(reads), tuple(writes), fired)
     for ref, remaining in runtime.items():
@@ -550,6 +624,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
     nodes: dict[int, NodeSpec] = {}
     map_sizes: dict[int, int] = {}
     methods: dict[NodeId, MethodSpec] = {}
+    fused: dict[NodeId, tuple[MethodSpec, ...]] = {}
     access: dict[NodeId, Access | None] = {}
     candidates: dict[OutputRef, ValueType | TensorSlot] = {}
     port_types: dict[tuple[int, str], ValueType] = {}
@@ -616,8 +691,18 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
         if name not in spec.outputs or trigger not in triggers:
             raise ValueError(f"invalid output event {name!r}: {trigger}")
 
+    for exported in spec.outputs.values():
+        if isinstance(exported.base, OutputRef):
+            candidates.pop(exported.base, None)
+    for instance in spec.instances.values():
+        for source in instance.reads.values():
+            if isinstance(source, tuple):
+                for ref in source:
+                    if isinstance(ref.base, OutputRef):
+                        candidates.pop(ref.base, None)
     board = BoundBoard(
-        MappingProxyType(nodes), MappingProxyType(methods), MappingProxyType(access),
+        MappingProxyType(nodes), MappingProxyType(methods), MappingProxyType(fused),
+        _loop_locals(spec, candidates), MappingProxyType(access),
         MappingProxyType(candidates), MappingProxyType(names),
         MappingProxyType(dict(spec.in_place)), MappingProxyType(buffers),
         MappingProxyType(
@@ -629,15 +714,7 @@ def check_board(registry: RegistrySpec, spec: BoardSpec) -> BoundBoard:
     )
     for exported in spec.outputs.values():
         board.type_of(exported)
-        if isinstance(exported.base, OutputRef):
-            candidates.pop(exported.base, None)
-    for instance in spec.instances.values():
-        for source in instance.reads.values():
-            if isinstance(source, tuple):
-                for ref in source:
-                    if isinstance(ref.base, OutputRef):
-                        candidates.pop(ref.base, None)
     _check_construction(spec, board, types)
-    _bind_calls(spec, board, events, methods, access)
+    _bind_calls(spec, board, events, methods, fused, access)
     _check_schedule(spec, board)
     return board

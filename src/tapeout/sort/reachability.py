@@ -158,6 +158,10 @@ def restrict_to(graph: ExecutionGraph, keep: AbstractSet[NodeId]) -> ExecutionGr
             raise ValueError(f"restrict_to: node {node_id} is not present in ExecutionGraph")
         out.nodes[node_id] = [dep for dep in graph.nodes[node_id] if dep in keep]
 
+    for node_id, waits in graph.order_after.items():
+        if node_id in keep:
+            out.order_after[node_id] = waits.intersection(keep)
+
     out.events = {
         event_id: producer
         for event_id, producer in sorted(graph.events.items())

@@ -80,7 +80,7 @@ A scalar or literal is shared by all elements. Tapeout runs the handwritten oper
 
 A named `MagicSpec` method such as `prices.clamp(0.0, limit)` runs per element when `prices` is a tensor. `limit` can be a scalar or a tensor. For a scalar receiver, use the node's `.map()` instead. Type checkers see `Tensor[Any, shape]` because the method names and return types depend on the library. Existing tensor attributes take precedence.
 
-Use `tapeout.map_expr` to group several scalar operations:
+Use `tapeout.map_expr` to run several scalar operations in one loop:
 
 ```python
 def signal(a, b, off):
@@ -97,6 +97,10 @@ Tapeout shares identical `map_expr` calls on the same inputs. It keeps full-shap
 Nodes with runtime parameters can't run in the loop. Pass a `RuntimeConstant` such as `RuntimeConstantF64(value=2.0)` as an argument, or call the parameterized node's `.map()` outside `map_expr`.
 
 Tensor arguments broadcast like `.map()`. Scalars and numbers are shared. Return a plain scalar or a tuple of them, each computed at the full broadcast shape. Operations at that shape must be stateless and have only a `compute` method. Smaller operations, such as doubling a `(3, 1)` input before adding a `(3, 4)` matrix, run separately.
+
+The loop runs whenever any of its operations would run separately. In the example, changing only `offset` also recomputes `spread`. A node that reads only `spread` keeps the same events and trigger groups as with separate `.map()` calls.
+
+Use `map_expr` for chains of operations over a few inputs. A single loop that reads dozens of tensors can be much slower than separate loops.
 
 With a scalar on the left, Python and type checkers look at the tensor's reflected operator. Give an operator `reflected=` in the `MagicSpec` so that mypy accepts `price - prices`. A comparison has no separate reflection. `s < t` runs the element's `>` function, or its `<` if it has no `>`. mypy accepts `s < t` only if the element has `__gt__`. For an overloaded operator, type checkers use only the first signature. See the [operator tests](../../../tests/test_elementwise.py) and [type checks](../../../tests/test_magic_spec.py).
 

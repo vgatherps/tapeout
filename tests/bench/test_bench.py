@@ -24,7 +24,7 @@ def build(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def test_run(build: Path) -> None:
     cases = [
         "tree:8", "fanout:4", "streams:4x3", "grid:2x3x2", "hourglass:8", "handlers", "mapped:4",
-        "events:4", "pulse:3", "cleanup:3", "cleanupall:3",
+        "signal:4", "fused:4", "events:4", "pulse:3", "cleanup:3", "cleanupall:3",
         "transpose:3", "rowbroadcast:3", "rowslice:4", "shortruns:3", "gather:5", "gatherrep:4",
     ]
     output = StringIO()

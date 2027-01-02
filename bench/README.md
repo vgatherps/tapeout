@@ -30,6 +30,8 @@ Their times show how well the sorter finds and orders parallel work.
 - `hourglass`: four roots feed a wide layer of adds and multiplies before a reduction.
 - `handlers`: decay reads the reset input but must run before reset.
 - `mapped`: a vector passes through 64 elementwise adds, each with its own vector.
+- `signal` and `fused`: eight adds and multiplies over two vectors and a shared
+  offset. Compare separate mapped loops with one `map_expr` loop.
 - `events`: nested listeners feed stateful readers at the root of the plan.
 - `pulse`: only calls that mark a counter's trigger should advance it.
 - `cleanup`: each node sums trades for one update and resets its total in cleanup.

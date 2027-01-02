@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from itertools import batched
 
 from tapeout.emit.abi import abi_files, chunk_functions
-from tapeout.emit.bindings import BoardSpec, Method
+from tapeout.emit.bindings import BoardSpec, Fused, Method
 from tapeout.emit.render import Render
 from tapeout.emit.storage import Chunk
 from tapeout.registry import RegistrySpec
@@ -146,9 +146,10 @@ def _chunk_file(
         for item in chunk:
             if isinstance(item, NodeItem):
                 op = render.spec.calls[item.node_id]
-                if isinstance(op, Method):
-                    headers.add(render.node_headers[op.instance])
-                    headers.update(render.nttp_headers[op.instance])
+                if isinstance(op, (Method, Fused)):
+                    for m in op.methods if isinstance(op, Fused) else (op,):
+                        headers.add(render.node_headers[m.instance])
+                        headers.update(render.nttp_headers[m.instance])
                 lines.append(indent + render.invoke(item.node_id, i))
             elif item is None:
                 indent = indent[:-4]
