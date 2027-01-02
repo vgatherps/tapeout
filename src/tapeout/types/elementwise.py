@@ -12,6 +12,7 @@ import numpy as np
 from tapeout.ir.graph import Graph, _scratch_graph
 from tapeout.ir.nodes import FieldAccess, NodeCall, TensorSpec
 from tapeout.ir.refs import Endpoint, ExternalRef, OutputRef
+from tapeout.ir.tensor_view import tensor_view
 from tapeout.registry import map_error
 from tapeout.registry.contracts import _transitive_type_contracts
 from tapeout.types.edge import ensure_same_graph
@@ -312,6 +313,10 @@ def _apply(symbol: str, op: Callable[..., object], *args: object) -> Tensor[Any,
         and (handler := getattr(
             lhs.element_type, "_to_tensor_" + op.__name__.rstrip("_"), None
         )) is not None
+        and all(
+            tensor_view(graph.nodes, x._to_data).contiguous_offset() is not None
+            for x in args if isinstance(x, Tensor)
+        )
     ):
         # The stand-ins expose only the operands' relative order and whether they alias.
         first, last = keys[0], keys[len(args) - 1]

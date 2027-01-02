@@ -41,6 +41,16 @@ from tapeout.sort.types import NodeId, NodeItem
 type Root = ExternalRef | OutputRef | BufferRef
 
 
+def _map_offset(ref: Ref) -> str:
+    if ref.strides is None:
+        return "map_index"
+    axes = ("map_index",) if len(ref.strides) == 1 else ("map_r", "map_c")
+    return " + ".join(
+        var if step == 1 else f"{var} * {step}"
+        for var, step in zip(axes, ref.strides, strict=True) if step
+    ) or "0"
+
+
 def _render_scalar_literal(val: StructuralScalar) -> str:
     match val.kind:
         case "f64":
@@ -692,6 +702,20 @@ class Render:
     def _loop(self, i: int, pointers: str, statement: str) -> str:
         if i not in self.bound.map_sizes:
             return statement
+        instance = self.spec.instances[i]
+        shape = instance.map_shape
+        assert shape is not None
+        # Cleanup has no tensor arguments, even when compute reads a transpose.
+        if pointers and len(shape) == 2 and any(
+            isinstance(ref, Ref) and ref.strides is not None for ref in instance.reads.values()
+        ):
+            rows, cols = shape
+            return (
+                f"{{ {pointers}for (std::size_t map_c = 0; map_c < {cols}; ++map_c) "
+                f"for (std::size_t map_r = 0; map_r < {rows}; ++map_r) "
+                f"{{ [[maybe_unused]] const std::size_t map_index = map_c * {rows} + map_r; "
+                f"{statement} }} }}"
+            )
         size = self.bound.map_sizes[i]
         return (
             f"{{ {pointers}for (std::size_t map_index = 0; map_index < {size}; ++map_index) "
@@ -705,6 +729,7 @@ class Render:
         pointers = ""
         args: list[str] = []
         for port in method.ports:
+            offset = "map_index"
             if port.is_param:
                 value = f"params.p{i}"
             elif port.access == "write":
@@ -721,11 +746,12 @@ class Render:
                 value = self.value(ref, entry)
                 if port.is_tensor and ref.index is not None:
                     value = f"std::addressof({value})"
+                    offset = _map_offset(ref)
             if port.is_tensor and i in self.bound.map_sizes:
                 # A scratch write starts the whole array's lifetime, exactly once.
                 name = f"map_arg{len(args)}"
                 pointers += f"auto* const {name} = {value}; "
-                value = f"{name}[map_index]"
+                value = f"{name}[{offset}]"
             args.append(f"{self._port_wrapper_type(i, port)}{{{value}}}")
         index = node.methods.index(method)
         pointer = f"{self.node_cpp_type(i)}::tapeout_methods::pointer<{index}>"

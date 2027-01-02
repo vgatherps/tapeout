@@ -64,7 +64,8 @@ def _view_name(view: TensorView) -> str:
 
 
 def _resolve_ref(
-    validated: ValidatedGraph, ep: GatherSource, views: dict[Endpoint, TensorView], port: str
+    validated: ValidatedGraph, ep: GatherSource, views: dict[Endpoint, TensorView], port: str,
+    *, strided: bool = False,
 ) -> Ref:
     """Resolve a gather source or data endpoint to an emit ``Ref``."""
     nodes = validated.snapshot.nodes
@@ -96,6 +97,8 @@ def _resolve_ref(
     shape = node.shape if isinstance(node, TensorReshape) else node.output_shape
     offset = view.contiguous_offset()
     if offset is None:
+        if strided and (layout := view.strides(shape)) is not None:
+            return Ref(root, layout[0], shape=shape, strides=layout[1])
         raise ValueError(
             f"{port}: non-contiguous tensor view {_view_name(view)}; "
             "use a node that reorders the data or gather the elements"
@@ -124,11 +127,13 @@ def _build_instance(
         reads[port_name] = _resolve_ref(validated, ev_link.data, views, port_name)
     for port_name, tensor in node.tensor_inputs:
         reads[port_name] = _resolve_ref(
-            validated, tensor.ref, views, f"{node.definition}.{port_name}"
+            validated, tensor.ref, views, f"{node.definition}.{port_name}",
+            strided=node.map_shape is not None,
         )
     for port_name, event in node.tensor_events:
         reads[port_name] = _resolve_ref(
-            validated, event.ref.data, views, f"{node.definition}.{port_name}"
+            validated, event.ref.data, views, f"{node.definition}.{port_name}",
+            strided=node.map_shape is not None,
         )
     resolved = dict(validated.resolved_nttp_args.get(nid, {}))
     if node.map_shape is None:

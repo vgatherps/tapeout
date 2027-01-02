@@ -81,7 +81,7 @@ MAGIC_SPEC = MagicSpec(
 
 The scalar operator must work on plain values in a mapped loop and return a plain value. A binary operator must accept its own type on the right. The example also accepts `float` so `prices + 1.0` works. An override applies only to the operator as written. Define and override `__lt__` and `__gt__` separately to cover both `<` and `>`.
 
-The handler takes one plain tensor or two plain tensors of the same element type and shape, without event triggers. Tapeout calls it with their graph active. Return a plain tensor of the same shape with the scalar operator's result type, or `NotImplemented` to keep the mapped loop. With mypy, annotate a handler that can decline as `def add_vectors(a: Tensor[F64], b: Tensor[F64]) -> object`. A supported scalar or literal operand always uses the mapped loop.
+The handler takes one plain tensor or two plain tensors of the same element type and shape, without event triggers. Tapeout calls it with their graph active. Return a plain tensor of the same shape with the scalar operator's result type, or `NotImplemented` to keep the mapped loop. With mypy, annotate a handler that can decline as `def add_vectors(a: Tensor[F64], b: Tensor[F64]) -> object`. A supported scalar or literal operand, or a non-contiguous tensor, always uses the mapped loop. Mapped nodes read dense slices and transposes in place when each axis has a fixed non-negative storage step.
 
 Tapeout checks the scalar operator first and remembers its result type within each graph. It materializes lazy operands in caller order before dispatch so the scalar operator sees the same payload order and sharing. For a commutative operator, call `a, b = tapeout.order(a, b)` in the handler so `a + b` and `b + a` share a node.
 
@@ -97,7 +97,7 @@ def matmul(a: Tensor2D[F64], b: Tensor2D[F64]) -> Tensor2D[F64]:
 
 Tapeout passes two matrices without event triggers and calls the handler with their graph active. Return a plain matrix, even when one or both operands are vectors.
 
-As in NumPy, `@` treats a vector on the left as a row and one on the right as a column. It removes those extra dimensions from the result, so `x @ x` for a vector `x` gives a scalar. Type checkers need to know each operand's rank (`Tensor1D` or `Tensor2D`). Node inputs must be contiguous. For example, `m.T @ x` fails when lowering the graph if the transpose reorders elements. See the [board test](../../../tests/emit/test_tensor_board.py).
+As in NumPy, `@` treats a vector on the left as a row and one on the right as a column. It removes those extra dimensions from the result, so `x @ x` for a vector `x` gives a scalar. Type checkers need to know each operand's rank (`Tensor1D` or `Tensor2D`). Whole-tensor nodes need contiguous inputs, so `m.T @ x` fails when lowering the graph if the transpose reorders elements. Use `Tensor.hstack([m.T]) @ x` to pack the transpose first. See the [board test](../../../tests/emit/test_tensor_board.py).
 
 ## Tensor output shapes
 

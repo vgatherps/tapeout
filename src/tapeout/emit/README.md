@@ -64,6 +64,8 @@ Calls to native tensor ports include the graph's exact dimensions, for example `
 
 For a [mapped scalar node](../../../tests/emit/test_mapped_board.py), the board calls the original scalar method in a loop over the tensor. Each element has its own state and runs `init` with its own inputs. One event fires the handler for every element, in column-major order. If an initializer throws, the board destroys only the states it finished constructing, in reverse order.
 
+Mapped inputs can read slices and transposes in place when each axis has a fixed step. Native tensor ports and exports require consecutive elements in column-major order.
+
 For outputs with a [shape function](../codegen/README.md#tensor-output-shapes), the board allocates the number of elements recorded in the graph.
 
 ## Execution and storage

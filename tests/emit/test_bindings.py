@@ -403,10 +403,30 @@ SEED = NodeSpec(
     name="Seed", cpp_type="Seed",
     methods=(MethodSpec(
         kind="init", name="init",
-        ports=(PortSpec(name="seed", access="read", kind="scalar", type="F64"),),
+        ports=(
+            PortSpec(name="seed", access="read", kind="scalar", type="F64"),
+            PortSpec(name="out", access="write", kind="scalar", type="F64"),
+        ),
     ),),
 )
 WITH_SEED = REGISTRY.model_copy(update={"nodes": (*REGISTRY.nodes, SEED)})
+
+
+def test_strides_only_on_mapped_reads() -> None:
+    spec = _copy_board()
+    prices = Ref(PRICES, 1, shape=(2,), strides=(2,))
+    seed = Instance("Seed", {"seed": prices})
+    with pytest.raises(ValueError, match="only a mapped input can read with strides"):
+        check_board(WITH_SEED, replace(spec, instances={**spec.instances, 9: seed}))
+    with pytest.raises(ValueError, match="only a mapped input can read with strides"):
+        check_board(REGISTRY, replace(spec, outputs={"prices": prices}))
+
+    mapped = replace(seed, map_shape=(2,), mapped_ports=frozenset({"seed"}))
+    with pytest.raises(ValueError, match="init of instance 9 .*before construction"):
+        check_board(WITH_SEED, replace(spec, instances={9: mapped, **spec.instances}))
+    bad = replace(mapped, reads={"seed": replace(prices, strides=(3,))})
+    with pytest.raises(ValueError, match="slice out of bounds"):
+        check_board(WITH_SEED, replace(spec, instances={9: bad, **spec.instances}))
 
 
 def test_init_can_read_a_copied_buffer_but_not_a_later_instance() -> None:

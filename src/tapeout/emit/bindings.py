@@ -2,7 +2,7 @@
 
 import math
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import KW_ONLY, dataclass, field
 from itertools import chain
 from types import MappingProxyType
@@ -57,10 +57,16 @@ class Ref:
     index: int | None = None
     fields: tuple[str, ...] = ()
     shape: tuple[int, ...] | None = None
+    strides: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.shape is not None:
             object.__setattr__(self, "shape", _buffer_shape(self.shape))
+        if self.strides is not None and (
+            self.shape is None or len(self.strides) != len(self.shape)
+            or any(type(s) is not int or s < 0 for s in self.strides)
+        ):
+            raise ValueError(f"invalid strides {self.strides} for shape {self.shape}")
 
 
 @dataclass(frozen=True, init=False)
@@ -206,13 +212,19 @@ class BoundBoard:
         buffer = self.buffers.get(ref.base)
         return buffer.shape if buffer is not None else None
 
-    def type_of(self, ref: Ref, *, scalar: bool = False) -> ValueType:
+    def type_of(self, ref: Ref, *, scalar: bool = False, strided: bool = False) -> ValueType:
+        if ref.strides is not None and not strided:
+            raise ValueError(f"only a mapped input can read with strides: {ref}")
         buffer = self.buffers.get(ref.base)
         if ref.index is not None:
             if buffer is None or type(ref.index) is not int or not 0 <= ref.index < buffer.size:
                 raise ValueError(f"invalid element index for {ref}")
-            if ref.shape is not None and ref.index + math.prod(ref.shape) > buffer.size:
-                raise ValueError(f"slice out of bounds for {ref}")
+            if ref.shape is not None:
+                last = math.prod(ref.shape) - 1 if ref.strides is None else sum(
+                    (n - 1) * s for n, s in zip(ref.shape, ref.strides, strict=True)
+                )
+                if ref.index + last >= buffer.size:
+                    raise ValueError(f"slice out of bounds for {ref}")
         elif ref.shape is not None:
             raise ValueError(f"missing slice offset for {ref}")
         if (scalar or ref.fields) and self.shape_of(ref) is not None:
@@ -342,6 +354,18 @@ def _claim_storage(
     return ready
 
 
+def _offsets(ref: Ref, shape: tuple[int, ...]) -> Iterator[int]:
+    start = ref.index or 0
+    if ref.strides is None:
+        yield from range(start, start + math.prod(shape))
+        return
+    row_step = ref.strides[0]
+    col_step = ref.strides[1] if len(shape) == 2 else 0
+    for col in range(shape[1] if col_step else 1):
+        for row in range(shape[0] if row_step else 1):
+            yield start + col * col_step + row * row_step
+
+
 def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, TypeSpec]) -> None:
     # None: declared but not constructed. False: constructed without an init writer.
     # Unclaimed elements and externals already hold the type's invalid value.
@@ -349,10 +373,8 @@ def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, 
 
     def initialized(source: Ref, context: str) -> bool:
         if isinstance(source.base, BufferRef) and (shape := board.shape_of(source)) is not None:
-            start = source.index or 0
             return all(
-                initialized(Ref(source.base, j), context)
-                for j in range(start, start + math.prod(shape))
+                initialized(Ref(source.base, j), context) for j in _offsets(source, shape)
             )
         if isinstance(source.base, OutputRef) and source.index is not None:
             source = Ref(source.base)
@@ -408,7 +430,9 @@ def _check_construction(spec: BoardSpec, board: BoundBoard, types: Mapping[str, 
                                 raise ValueError(
                                     f"input {i}:{name} expects shape {port.dims}, got {shape}"
                                 )
-                        if board.type_of(ref, scalar=not port.is_tensor) != expected:
+                        if board.type_of(
+                            ref, scalar=not port.is_tensor, strided=i in board.map_sizes,
+                        ) != expected:
                             raise ValueError(
                                 f"input {i}:{name} expects {expected.format_display()}, got {ref}"
                             )

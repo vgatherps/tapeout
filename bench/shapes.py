@@ -230,6 +230,12 @@ def transpose(nodes: ModuleType, n: int) -> Shape:
         return _copy(nodes, g, copy, n * n, [k // n + (k % n) * n for k in range(n * n)])
 
 
+def transposemap(nodes: ModuleType, n: int) -> Shape:
+    with Graph() as g:
+        x = nodes.F64.external_tensor("x", (n, n))
+        return _copy(nodes, g, x.T, n * n, [k // n + (k % n) * n for k in range(n * n)])
+
+
 def rowslice(nodes: ModuleType, n: int) -> Shape:
     with Graph() as g:
         x = nodes.F64.external_tensor("x", (4, n))

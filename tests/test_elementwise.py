@@ -212,7 +212,8 @@ def test_tensor_handler_replaces_same_shape_operator(monkeypatch: pytest.MonkeyP
     exec(_render_typed_ops(m.__name__), vars(m))
 
     def add_vectors(a: Any, b: Any) -> object:
-        if a.ndim != 1 or a.shape[0] < 4:
+        assert a.ndim == 1
+        if a.shape[0] < 4:
             return NotImplemented
         return m.AddVectors(a=a, b=b)
 
@@ -226,6 +227,14 @@ def test_tensor_handler_replaces_same_shape_operator(monkeypatch: pytest.MonkeyP
         assert (big + big2).ref == m.AddVectors(a=big, b=big2).ref
         assert (small + small2).ref == m.Add.map(a=small, b=small2).ref
         assert (big + 1.0).ref == m.Add.map(a=big, b=m.ConstantF64(1)).ref
+
+        matrix = m.F64.external_tensor("matrix", (2, 4))
+        row = matrix[1, :]
+        assert (row + big).ref == (big + row).ref == m.Add.map(a=big, b=row).ref
+        segment = matrix.reshape(8)[1:5]
+        assert (big + segment).ref == m.AddVectors(a=big, b=segment).ref
+        other = m.F64.external_tensor("other", (4, 2))
+        assert (matrix.T + other).ref == m.Add.map(a=other, b=matrix.T).ref
 
         with pytest.raises(TypeError, match="unsupported operand type.*-.*'F64' and 'F64'"):
             _ = big - big
