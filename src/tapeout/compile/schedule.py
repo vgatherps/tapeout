@@ -309,6 +309,7 @@ def lower_schedule(
     extra_immovable: Iterable[Link] = (),
     scheduler: SchedulerFactory | None = None,
     cut_config: CutConfig | None = None,
+    groups_cold: bool = False,
 ) -> LoweredSchedule:
     """Lower ``prepared`` (+ gather plan) into construction order and sorted ``ExecutionPlan``s."""
     validated = prepared.validated
@@ -586,18 +587,21 @@ def lower_schedule(
     runtime = full_plan
     if init_only:
         runtime = _run_sort(restrict_to(graph, graph.nodes.keys() - init_only))
-    entries: dict[str, Entry] = {"all": Entry(runtime, all_externals)}
-    if snapshot.trigger_groups:
-        reach = ReachabilityIndex.from_graph(graph)
-        for group_name, ext_names in snapshot.trigger_groups:
-            seed_evs = [
-                event_ids[ExternalRef(name)]
-                for name in ext_names
-                if ExternalRef(name) in event_ids
-            ]
-            keep = forward_closure(graph, seed_events=seed_evs, index=reach)
-            sub_graph = restrict_to(graph, keep)
-            entries[group_name] = Entry(_run_sort(sub_graph), ext_names)
+    all_slow = groups_cold or any(group.name == "all" for group in snapshot.trigger_groups)
+    entries = {"all": Entry(runtime, all_externals, slow=all_slow)}
+    reach = None
+    for trigger in snapshot.trigger_groups:
+        if trigger.name == "all":
+            continue
+        if reach is None:
+            reach = ReachabilityIndex.from_graph(graph)
+        seed_evs = [
+            event_ids[ext] for name in trigger.externals if (ext := ExternalRef(name)) in event_ids
+        ]
+        keep = forward_closure(graph, seed_events=seed_evs, index=reach)
+        entries[trigger.name] = Entry(
+            _run_sort(restrict_to(graph, keep)), trigger.externals, slow=groups_cold or trigger.slow
+        )
 
     return LoweredSchedule(
         prepared=prepared,

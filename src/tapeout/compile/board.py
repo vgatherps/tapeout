@@ -162,12 +162,15 @@ def _assemble_board(
     scheduler: SchedulerFactory | None,
     cut_config: CutConfig | None,
     require_contracts: bool,
+    groups_cold: bool,
 ) -> tuple[RegistrySpec, BoardSpec]:
     node_reg = registry if isinstance(registry, NodeRegistry) else index_registry(registry)
     prepared = prepare_graph(
         graph, node_reg, extra_roots=extra_roots, require_contracts=require_contracts
     )
-    sched = lower_schedule(prepared, scheduler=scheduler, cut_config=cut_config)
+    sched = lower_schedule(
+        prepared, scheduler=scheduler, cut_config=cut_config, groups_cold=groups_cold
+    )
     validated = prepared.validated
     snapshot = validated.snapshot
 
@@ -258,6 +261,7 @@ def lower_board(
     scheduler: SchedulerFactory | None = None,
     cut_config: CutConfig | None = None,
     require_contracts: bool = False,
+    groups_cold: bool = False,
 ) -> BoardSpec:
     """Lower a graph into a ``BoardSpec`` and validate its physical bindings and schedule."""
     reg_spec, spec = _assemble_board(
@@ -267,6 +271,7 @@ def lower_board(
         scheduler=scheduler,
         cut_config=cut_config,
         require_contracts=require_contracts,
+        groups_cold=groups_cold,
     )
     check_board(reg_spec, spec)
     return spec
@@ -284,6 +289,7 @@ def compile_board(
     scheduler: SchedulerFactory | None = None,
     cut_config: CutConfig | None = None,
     require_contracts: bool = False,
+    groups_cold: bool = False,
 ) -> dict[str, str]:
     """Compile a ``Graph`` or ``GraphSnapshot`` end-to-end into a C++20 board source bundle."""
     reg_spec, spec = _assemble_board(
@@ -293,6 +299,7 @@ def compile_board(
         scheduler=scheduler,
         cut_config=cut_config,
         require_contracts=require_contracts,
+        groups_cold=groups_cold,
     )
     return emit_board(
         reg_spec,

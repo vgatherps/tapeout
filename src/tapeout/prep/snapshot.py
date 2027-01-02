@@ -31,6 +31,7 @@ from tapeout.ir.nodes import (
     TensorSlice,
     TensorSpec,
     TensorTranspose,
+    TriggerGroupDecl,
 )
 from tapeout.ir.refs import EventRef, ExternalRef, OutputRef, invalid_node_id_message
 from tapeout.prep.errors import GraphLoadError
@@ -62,7 +63,7 @@ class GraphSnapshot:
     tags: Mapping[int, frozenset[str]]
     unique_names: Mapping[int, tuple[str, ...]]
     outputs: tuple[OutputDecl, ...]
-    trigger_groups: tuple[tuple[str, tuple[str, ...]], ...]
+    trigger_groups: tuple[TriggerGroupDecl, ...]
     dead_params: frozenset[int] = frozenset()
     contracts: GraphContracts = field(default_factory=GraphContracts)
     externals_by_name: Mapping[str, ExternalDecl] = field(init=False)
@@ -73,6 +74,11 @@ class GraphSnapshot:
             if ext.name in by_name:
                 raise GraphLoadError(f"duplicate external {ext.name!r}")
             by_name[ext.name] = ext
+        seen_groups: set[str] = set()
+        for group in self.trigger_groups:
+            if group.name in seen_groups:
+                raise GraphLoadError(f"duplicate trigger group {group.name!r}")
+            seen_groups.add(group.name)
         for nid in chain(self.nodes, self.dead_params):
             if isinstance(nid, bool) or not isinstance(nid, int) or not 0 <= nid <= U64_MAX:
                 raise GraphLoadError(invalid_node_id_message(nid))
@@ -105,7 +111,7 @@ def snapshot_from_graph(graph: Graph) -> GraphSnapshot:
         tags=tags,
         unique_names=unique_names,
         outputs=tuple(graph.outputs.values()),
-        trigger_groups=tuple((name, tuple(exts)) for name, exts in graph.trigger_groups.items()),
+        trigger_groups=tuple(graph.trigger_groups.values()),
         contracts=graph.contracts,
     )
 
@@ -465,6 +471,7 @@ class _WireOutput(_WireModel):
 class _WireTriggerGroup(_WireModel):
     name: _NonEmptyStr
     externals: list[_NonEmptyStr]
+    slow: bool
 
 
 class _WireGraph(_WireModel):
@@ -522,13 +529,10 @@ def load_graph_dict(data: Mapping[str, object]) -> GraphSnapshot:
             seen_outputs.add(out.name)
             outputs.append(out.to_ir())
 
-        trigger_groups: list[tuple[str, tuple[str, ...]]] = []
-        seen_groups: set[str] = set()
-        for group in wire.trigger_groups:
-            if group.name in seen_groups:
-                raise GraphLoadError(f"duplicate trigger group {group.name!r}")
-            seen_groups.add(group.name)
-            trigger_groups.append((group.name, tuple(group.externals)))
+        trigger_groups = tuple(
+            TriggerGroupDecl(group.name, tuple(group.externals), group.slow)
+            for group in wire.trigger_groups
+        )
     except GraphLoadError:
         raise
     except (ValueError, TypeError, IndexError) as exc:
@@ -540,7 +544,7 @@ def load_graph_dict(data: Mapping[str, object]) -> GraphSnapshot:
         tags=tags,
         unique_names=unique_names,
         outputs=tuple(outputs),
-        trigger_groups=tuple(trigger_groups),
+        trigger_groups=trigger_groups,
         contracts=contracts,
     )
 

@@ -19,6 +19,7 @@ from tapeout.ir.nodes import (
     TensorReshape,
     TensorSlice,
     TensorTranspose,
+    TriggerGroupDecl,
 )
 from tapeout.ir.refs import EventRef, ExternalRef, Link, OutputRef, data_of
 from tapeout.ir.tags import MutableNodeState
@@ -124,7 +125,7 @@ class Graph:
         self._unique_name_handles: dict[str, object] = {}
         self._outputs: dict[str, OutputDecl] = {}
         self._ref_to_output_name: dict[Link, str] = {}
-        self._trigger_groups: dict[str, tuple[str, ...]] = {}
+        self._trigger_groups: dict[str, TriggerGroupDecl] = {}
         self._namespace_stack: list[str] = []
         self._type_contracts: dict[str, ValueFamilyContract] = {}
         self._node_contracts: dict[str, NodeFamilyContract] = {}
@@ -174,7 +175,7 @@ class Graph:
         return dict(self._outputs)
 
     @property
-    def trigger_groups(self) -> dict[str, tuple[str, ...]]:
+    def trigger_groups(self) -> dict[str, TriggerGroupDecl]:
         return dict(self._trigger_groups)
 
     @property
@@ -425,25 +426,24 @@ class Graph:
         """Return the first registered output name for ``ref``, or None if not registered."""
         return self._ref_to_output_name.get(ref)
 
-    def declare_trigger_group(self, name: str, externals: Sequence[str]) -> None:
+    def declare_trigger_group(
+        self, name: str, externals: Sequence[str], *, slow: bool = False
+    ) -> None:
         self._check_ambient()
-        if not name:
-            raise ValueError("trigger group name must be non-empty")
+        decl = TriggerGroupDecl(name, tuple(externals), slow)
+        decl.validate(self._externals)
         if name in self._trigger_groups:
-            raise ValueError(f"trigger group {name!r} already exists")
-        ext_tuple = tuple(externals)
-        if not ext_tuple:
-            raise ValueError(f"trigger group {name!r} must contain at least one external")
-        seen: set[str] = set()
-        for ext_name in ext_tuple:
-            if ext_name in seen:
-                raise ValueError(
-                    f"trigger group {name!r} lists duplicate external {ext_name!r}"
-                )
-            seen.add(ext_name)
-            if ext_name not in self._externals:
-                raise ValueError(f"trigger group {name!r} references unknown external {ext_name!r}")
-        self._trigger_groups[name] = ext_tuple
+            raise ValueError(f"duplicate trigger group {name!r}")
+        self._trigger_groups[name] = decl
+
+    def set_all_group_slow(self, slow: bool = True) -> None:
+        """Run the default group through tables, or restore compiled execution."""
+        self._check_ambient()
+        decl = TriggerGroupDecl("all", (), slow)
+        if slow:
+            self._trigger_groups["all"] = decl
+        else:
+            self._trigger_groups.pop("all", None)
 
     # ------------------------------------------------------------------
     # Typed external, output & trigger group helpers (open over ANY generated type!)
@@ -580,7 +580,9 @@ class Graph:
             return None
         return self.output_name_for_ref(edge.ref)
 
-    def add_trigger_group(self, name: str, externals: Sequence[Edge[External]]) -> None:
+    def add_trigger_group(
+        self, name: str, externals: Sequence[Edge[External]], *, slow: bool = False
+    ) -> None:
         """Register a named trigger group from typed external handles."""
         from tapeout.types.edge import Edge
         from tapeout.types.links import External
@@ -589,7 +591,7 @@ class Graph:
         for ext in externals:
             if not isinstance(ext, Edge):
                 raise TypeError(
-                    f"add_trigger_group expects External Edge handles, got {type(ext).__name__}"
+                    f"trigger group {name!r} expects external handles, got {type(ext).__name__}"
                 )
             if ext.graph is not self:
                 raise ValueError(
@@ -600,7 +602,7 @@ class Graph:
                     f"trigger group {name!r} requires external handles, got non-external edge"
                 )
             names.append(ext._binding.trigger.name)
-        self.declare_trigger_group(name, names)
+        self.declare_trigger_group(name, names, slow=slow)
 
     def to_dict(self) -> _GraphRecord:
         from tapeout.ir.serialize import serialize_graph

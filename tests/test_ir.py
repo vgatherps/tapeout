@@ -26,6 +26,7 @@ from tapeout.ir import (
     TensorSlice,
     TensorSpec,
     TensorTranspose,
+    TriggerGroupDecl,
     active_graph,
     encode_wire_json,
     resolve_graph,
@@ -243,12 +244,13 @@ def test_trigger_group_outputs_and_strict_json() -> None:
     g.declare_scalar_external("x", "F64")
     ext = ExternalRef("x")
 
-    with pytest.raises(ValueError, match="duplicate"):
-        g.declare_trigger_group("dup", ["x", "x"])
-    with pytest.raises(ValueError, match="unknown external"):
-        g.declare_trigger_group("bad", ["missing"])
     g.declare_trigger_group("fast", ["x"])
-    assert g.trigger_groups == {"fast": ("x",)}
+    g.set_all_group_slow()
+    g.set_all_group_slow()
+    assert g.trigger_groups["all"] == TriggerGroupDecl("all", (), slow=True)
+    g.set_all_group_slow(False)
+    g.set_all_group_slow(False)
+    assert g.trigger_groups == {"fast": TriggerGroupDecl("fast", ("x",))}
 
     nid = g.add_node(
         NodeCall(

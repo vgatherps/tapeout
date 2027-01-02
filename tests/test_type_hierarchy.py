@@ -75,7 +75,7 @@ def test_open_set_covariant_link_subtyping_and_real_user_ergonomics() -> None:
         graph.add_trigger_group("quotes", exts)
 
     register_group(g, [bid, ask, tick])
-    assert g.trigger_groups == {"quotes": ("bid", "ask", "tick")}
+    assert g.trigger_groups["quotes"].externals == ("bid", "ask", "tick")
 
     with pytest.raises(TypeError, match="requires external handles"):
         g.add_trigger_group("bad", [re_triggered])  # type: ignore[list-item]
@@ -161,7 +161,7 @@ def test_struct_field_access_and_external_tensor_over_arbitrary_user_types() -> 
         rate = Price.external("rate")
         assert_type(rate, Price[External])
         assert rate.graph is g
-        g.add_trigger_group("all", [lvl, m, levels, rate])
+        g.add_trigger_group("quotes", [lvl, m, levels, rate])
 
 
 def test_node_outputs_caching_unique_names_and_hierarchical_namespaces() -> None:

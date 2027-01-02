@@ -23,6 +23,7 @@ from tapeout.ir.nodes import (
     TensorSlice,
     TensorSpec,
     TensorTranspose,
+    TriggerGroupDecl,
 )
 from tapeout.ir.refs import EventRef, ExternalRef, OutputRef
 from tapeout.prep import DecodedParamStruct, GraphSnapshot, load_graph_json
@@ -30,7 +31,7 @@ from tapeout.registry import RegistrySpec, StructuralScalar, load_registry_schem
 from tapeout.types import Scalar, Tensor
 from tests.emit import REGISTRY_PATH, dump_registry, registry_with_constant_f64
 from tests.emit._generated import generate_and_load
-from tests.emit.server import BoardError, PreparedServer, build_server, run_board
+from tests.emit.server import BoardError, JsonObject, PreparedServer, build_server, run_board
 from tests.prep.builders import (
     import_generated_basic_module,
     make_registry,
@@ -42,6 +43,47 @@ from tests.prep.builders import (
 
 def _registry_with_constant_f64() -> RegistrySpec:
     return registry_with_constant_f64()
+
+
+@pytest.mark.usefixtures("explicit_groups")
+def test_slow_groups_match_compiled_replies(tmp_path: Path) -> None:
+    registry = load_registry_schema(REGISTRY_PATH)
+    m = generate_and_load(tmp_path, registry)
+    commands: list[JsonObject] = [
+        {"cmd": "set_external", "name": "x", "value": 2},
+        {"cmd": "set_external", "name": "y", "value": 3},
+        {"cmd": "call_group", "name": "prices"},
+        {"cmd": "get_output", "name": "sum"},
+        {"cmd": "set_external", "name": "y", "value": 7},
+        {"cmd": "call"},
+        {"cmd": "get_output", "name": "sum"},
+        {"cmd": "set_external", "name": "y", "value": 9},
+        {"cmd": "call_group", "name": "sizes"},
+        {"cmd": "get_output", "name": "sum"},
+    ]
+
+    def run(mode: str, fast_groups: set[str]) -> list[JsonObject]:
+        with Graph() as g:
+            x, y = m.F64.external("x"), m.F64.external("y")
+            g.add_output("sum", m.Add(a=x, b=y))
+            g.add_trigger_group("prices", [x], slow=mode == "mixed")
+            g.add_trigger_group("sizes", [y])
+            if mode == "mixed":
+                g.set_all_group_slow()
+        snapshot = load_graph_json(g.to_json())
+        spec = lower_board(snapshot, registry, groups_cold=mode == "cold")
+        assert {name for name, entry in spec.entries.items() if not entry.slow} == fast_groups
+        files = compile_board(snapshot, registry, groups_cold=mode == "cold", chunks_per_tu=1)
+        # This graph has one call per group, so each compiled group needs one file.
+        assert sum(name.startswith("chunks_") for name in files) == len(fast_groups)
+        directory = tmp_path / mode
+        directory.mkdir()
+        return build_server(directory, files).exchange(commands)
+
+    expected = run("normal", {"all", "prices", "sizes"})
+    assert [expected[i]["data"] for i in (3, 6, 9)] == [5, 9, 11]
+    assert run("mixed", {"sizes"}) == expected
+    assert run("cold", set()) == expected
 
 
 def test_end_to_end_generated_dsl_to_compiled_board_live_and_wire(tmp_path: Path) -> None:
@@ -576,7 +618,7 @@ def test_native_indexed_views_keep_physical_slots_and_projected_fields(tmp_path:
             OutputDecl("selected", selected, "F64"),
             OutputDecl("positive", EventRef(pulse, pulse), "Unit"),
         ),
-        trigger_groups=(("other_only", ("other",)),),
+        trigger_groups=(TriggerGroupDecl("other_only", ("other",)),),
     )
     registry = load_registry_schema(REGISTRY_PATH)
     spec = lower_board(snap, registry)
@@ -646,7 +688,7 @@ def test_end_to_end_out_of_order_wire_snapshot_and_shared_dso(tmp_path: Path) ->
             OutputDecl("copied", OutputRef(8, "value"), "F64", (1,)),
             OutputDecl("clocked", EventRef(clocked, clocked), "Unit"),
         ),
-        trigger_groups=(("other_only", ("other",)),),
+        trigger_groups=(TriggerGroupDecl("other_only", ("other",)),),
     )
 
     bundle = compile_board(snap, registry, name="dso_board", shared=True)

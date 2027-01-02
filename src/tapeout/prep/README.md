@@ -82,7 +82,10 @@ Two calls of the same node can map different inputs or use different shapes.
 See the [mapping errors](../../../tests/prep/test_mapping.py).
 
 `PreparedGraph.external_events` includes inputs named only in a trigger group.
-Read the group names and members from `prepared.validated.snapshot.trigger_groups`.
+Each declaration in `prepared.validated.snapshot.trigger_groups` has a `name`,
+`externals` and a boolean `slow` flag. Graph JSON requires all three fields.
+The default `all` group can only be declared to [make it slow](../compile/README.md).
+It must list either no externals or every external. Other groups need at least one.
 
 `NodeCall.output_shapes` records the result for every output with a
 [shape function](../codegen/README.md#tensor-output-shapes). Prep checks those shapes
